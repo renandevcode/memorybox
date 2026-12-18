@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: memorybox-postgres-16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-memorybox}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-memorybox_superuser_dev}
+      MEMORYBOX_MIGRATOR_PASSWORD: ${MEMORYBOX_MIGRATOR_PASSWORD:-memorybox_migrator_dev}
+      MEMORYBOX_APP_PASSWORD: ${MEMORYBOX_APP_PASSWORD:-memorybox_app_dev}
+    ports:
+      - '${MEMORYBOX_PG_PORT:-5433}:5432'
+    volumes:
+      - memorybox_pg16_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-memorybox}']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  memorybox_pg16_data:

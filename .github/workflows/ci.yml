@@ -43,3 +43,66 @@ jobs:
 
       - name: Run Golden 30 eval (Kill Gate)
         run: pnpm eval
+
+  sync-hub-postgres:
+    name: Sync Hub PostgreSQL 16 Integration
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: memorybox
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: memorybox_superuser_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d memorybox"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspaces
+        run: pnpm build
+
+      - name: Provision separated PostgreSQL roles (migrator vs app)
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGPASSWORD: memorybox_superuser_ci
+          POSTGRES_USER: postgres
+          POSTGRES_DB: memorybox
+          MEMORYBOX_MIGRATOR_PASSWORD: memorybox_migrator_ci
+          MEMORYBOX_APP_PASSWORD: memorybox_app_ci
+        run: sh infra/postgres/init/01-roles.sh
+
+      - name: Run Sync Hub migrations (and verify idempotency)
+        env:
+          MIGRATOR_DATABASE_URL: postgres://memorybox_migrator:memorybox_migrator_ci@127.0.0.1:5432/memorybox
+        run: |
+          pnpm --filter @memorybox/sync-hub migrate
+          pnpm --filter @memorybox/sync-hub migrate
+
+      - name: Run PostgreSQL 16 integration tests
+        env:
+          APP_DATABASE_URL: postgres://memorybox_app:memorybox_app_ci@127.0.0.1:5432/memorybox
+          MIGRATOR_DATABASE_URL: postgres://memorybox_migrator:memorybox_migrator_ci@127.0.0.1:5432/memorybox
+          POSTGRES_SUPERUSER_URL: postgres://postgres:memorybox_superuser_ci@127.0.0.1:5432/memorybox
+        run: pnpm test:sync-hub:pg
