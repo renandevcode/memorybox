@@ -100,7 +100,14 @@ export {
   type HandoffMetadataProvider,
   type RepoHandoffMetadata,
 } from './repo-context.js';
-export { ContextCompiler, type ContextCompilerOptions } from './context-compiler.js';
+export {
+  ContextCompiler,
+  DEFAULT_BOOTSTRAP_SECTION_BUDGETS,
+  type BootstrapSectionBudgets,
+  type ContextCompilerOptions,
+  type PendingNotificationsContext,
+  type PendingNotificationsProvider,
+} from './context-compiler.js';
 export { ToolRouter, type ToolRouterOptions } from './tool-router.js';
 export {
   MAX_UDS_FRAME_BYTES,

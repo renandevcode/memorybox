@@ -14,11 +14,15 @@ import {
   LocalDatabase,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,
+  type BootstrapActiveCard,
   type ContestedFilter,
   type IndexedPersonalEntry,
+  type InvalidatedItemsFilter,
+  type InvalidatedMemoryRef,
   type MemorySearchQuery,
   type ReadAccessFilter,
   type RecentActiveCardsFilter,
+  type RecentMemoryReceiptsFilter,
   type RejectMemoryItemInput,
   type RejectMemoryItemResult,
   type ReviewQueueFilter,
@@ -134,6 +138,18 @@ export class LocalStorage {
     return this.db.listRecentActiveCards(filter);
   }
 
+  public listActiveCardsForBootstrap(
+    filter: RecentActiveCardsFilter,
+  ): Result<BootstrapActiveCard[], StorageError> {
+    return this.db.listActiveCardsForBootstrap(filter);
+  }
+
+  public listInvalidatedItemsByIds(
+    filter: InvalidatedItemsFilter,
+  ): Result<InvalidatedMemoryRef[], StorageError> {
+    return this.db.listInvalidatedItemsByIds(filter);
+  }
+
   public listReviewQueue(filter: ReviewQueueFilter): Result<ReviewQueueItem[], StorageError> {
     return this.db.listReviewQueue(filter);
   }
@@ -234,6 +250,12 @@ export class LocalStorage {
 
   public getLatestMemoryReceipt(repoId: string): Result<MemoryReceipt | null, StorageError> {
     return this.db.getLatestMemoryReceipt(repoId);
+  }
+
+  public listRecentMemoryReceipts(
+    filter: RecentMemoryReceiptsFilter,
+  ): Result<MemoryReceipt[], StorageError> {
+    return this.db.listRecentMemoryReceipts(filter);
   }
 
   public close(): void {

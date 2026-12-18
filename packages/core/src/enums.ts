@@ -14,6 +14,43 @@ export const EPISTEMIC_TYPES = [
 export const EpistemicTypeSchema = z.enum(EPISTEMIC_TYPES);
 export type EpistemicType = z.infer<typeof EpistemicTypeSchema>;
 
+/**
+ * Bootstrap priority tier for epistemic types:
+ * Tier 1: constraint / gotcha (highest operational urgency)
+ * Tier 2: decision
+ * Tier 3: proposal / observation
+ */
+export function getEpistemicPriorityTier(type: EpistemicType): 1 | 2 | 3 {
+  switch (type) {
+    case 'constraint':
+    case 'gotcha':
+      return 1;
+    case 'decision':
+      return 2;
+    case 'proposal':
+    case 'observation':
+      return 3;
+  }
+}
+
+/**
+ * Deterministic tie-break order within the same epistemic tier and timestamp.
+ */
+export function getEpistemicTieBreakOrder(type: EpistemicType): 1 | 2 | 3 | 4 | 5 {
+  switch (type) {
+    case 'constraint':
+      return 1;
+    case 'gotcha':
+      return 2;
+    case 'decision':
+      return 3;
+    case 'proposal':
+      return 4;
+    case 'observation':
+      return 5;
+  }
+}
+
 export const LIFECYCLE_STATES = [
   'proposed',
   'active',

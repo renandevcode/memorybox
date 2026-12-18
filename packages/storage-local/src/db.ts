@@ -15,6 +15,7 @@ import {
   ok,
   scanFieldsForSecrets,
   transitionLifecycle,
+  type AgentKind,
   type EpistemicType,
   type HandoffPacket,
   type MemoryCard,
@@ -77,6 +78,45 @@ export interface RecentActiveCardsFilter {
   readonly projectId?: string | null;
   readonly includeGlobalPersonal?: boolean;
   readonly updatedAfter?: string;
+  readonly updatedAfterId?: string;
+  readonly limit?: number;
+}
+
+export interface BootstrapActiveCard {
+  readonly card: MemoryCard;
+  readonly updated_at: string;
+}
+
+export type InvalidatedLifecycle = 'superseded' | 'expired' | 'rejected' | 'contested';
+
+export interface InvalidatedItemsFilter {
+  readonly ids: readonly string[];
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly updatedAfter?: string;
+  readonly updatedAfterId?: string;
+  readonly alwaysIncludeContested?: boolean;
+}
+
+export interface InvalidatedMemoryRef {
+  readonly id: string;
+  readonly scope: Scope;
+  readonly epistemic_type: EpistemicType;
+  readonly lifecycle: InvalidatedLifecycle;
+  readonly title: string;
+  readonly updated_at: string;
+  readonly replaced_by_id: string | null;
+}
+
+export interface RecentMemoryReceiptsFilter {
+  readonly repoId: string;
+  readonly agent?: AgentKind;
+  readonly sessionId?: string;
+  readonly upToCreatedAt?: string;
+  readonly upToId?: string;
+  readonly excludeReceiptId?: string;
   readonly limit?: number;
 }
 
@@ -159,6 +199,20 @@ interface MemoryCardRow {
   summary: string;
   valid_from: string;
   provenance_json: string;
+}
+
+interface BootstrapActiveCardRow extends MemoryCardRow {
+  updated_at: string;
+}
+
+interface InvalidatedMemoryRow {
+  id: string;
+  scope: string;
+  epistemic_type: string;
+  lifecycle: string;
+  title: string;
+  updated_at: string;
+  replaced_by_id: string | null;
 }
 
 interface HandoffPacketRow {
@@ -859,6 +913,16 @@ export class LocalDatabase {
   public listRecentActiveCards(
     filter: RecentActiveCardsFilter,
   ): Result<MemoryCard[], StorageError> {
+    const entries = this.listActiveCardsForBootstrap(filter);
+    if (!entries.ok) {
+      return entries;
+    }
+    return ok(entries.value.map((entry) => entry.card));
+  }
+
+  public listActiveCardsForBootstrap(
+    filter: RecentActiveCardsFilter,
+  ): Result<BootstrapActiveCard[], StorageError> {
     const limit = filter.limit ?? 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       return err(
@@ -883,7 +947,9 @@ export class LocalDatabase {
         whereClauses.push('m.project_id IS NULL');
       } else if (filter.includeGlobalPersonal === true) {
         params.push(filter.projectId);
-        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+        whereClauses.push(
+          "(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL) OR (m.scope = 'org' AND m.project_id IS NULL))",
+        );
       } else {
         params.push(filter.projectId);
         whereClauses.push('m.project_id = ?');
@@ -891,8 +957,13 @@ export class LocalDatabase {
     }
 
     if (filter.updatedAfter !== undefined) {
-      params.push(filter.updatedAfter);
-      whereClauses.push('m.updated_at > ?');
+      if (filter.updatedAfterId !== undefined) {
+        params.push(filter.updatedAfter, filter.updatedAfter, filter.updatedAfterId);
+        whereClauses.push('(m.updated_at > ? OR (m.updated_at = ? AND m.id > ?))');
+      } else {
+        params.push(filter.updatedAfter);
+        whereClauses.push('m.updated_at > ?');
+      }
     }
 
     params.push(limit);
@@ -907,35 +978,153 @@ export class LocalDatabase {
         m.title,
         m.summary,
         m.valid_from,
-        m.provenance_json
+        m.provenance_json,
+        m.updated_at
       FROM memory_items AS m
       WHERE ${whereClauses.join(' AND ')}
       ORDER BY
         CASE m.epistemic_type
           WHEN 'constraint' THEN 1
+          WHEN 'gotcha' THEN 1
           WHEN 'decision' THEN 2
-          WHEN 'gotcha' THEN 3
-          WHEN 'observation' THEN 4
-          ELSE 5
+          WHEN 'proposal' THEN 3
+          WHEN 'observation' THEN 3
+          ELSE 4
         END ASC,
         m.updated_at DESC,
+        CASE m.epistemic_type
+          WHEN 'constraint' THEN 1
+          WHEN 'gotcha' THEN 2
+          WHEN 'decision' THEN 3
+          WHEN 'proposal' THEN 4
+          WHEN 'observation' THEN 5
+          ELSE 6
+        END ASC,
         m.id DESC
       LIMIT ?
     `;
 
     try {
-      const rows = this.db.prepare(sql).all(...params) as MemoryCardRow[];
-      const cards: MemoryCard[] = [];
+      const rows = this.db.prepare(sql).all(...params) as BootstrapActiveCardRow[];
+      const entries: BootstrapActiveCard[] = [];
       for (const row of rows) {
         const mapped = mapRowToMemoryCard(row);
         if (!mapped.ok) {
           return mapped;
         }
-        cards.push(mapped.value);
+        entries.push({
+          card: mapped.value,
+          updated_at: row.updated_at,
+        });
       }
-      return ok(cards);
+      return ok(entries);
     } catch (cause) {
       return err(new StorageError('SQLITE_ERROR', 'Failed to list recent active cards', { cause }));
+    }
+  }
+
+  public listInvalidatedItemsByIds(
+    filter: InvalidatedItemsFilter,
+  ): Result<InvalidatedMemoryRef[], StorageError> {
+    const uniqueIds = [...new Set(filter.ids)].filter((id) => id.length > 0);
+    if (uniqueIds.length === 0) {
+      return ok([]);
+    }
+
+    const params: unknown[] = [];
+    const idPlaceholders = uniqueIds.map(() => '?').join(', ');
+    params.push(...uniqueIds);
+
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    const whereClauses: string[] = [
+      `m.id IN (${idPlaceholders})`,
+      "m.lifecycle IN ('superseded', 'expired', 'rejected', 'contested')",
+      scopeTenantClause,
+    ];
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else if (filter.includeGlobalPersonal === true) {
+        params.push(filter.projectId);
+        whereClauses.push(
+          "(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL) OR (m.scope = 'org' AND m.project_id IS NULL))",
+        );
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push("(m.project_id = ? OR (m.scope = 'org' AND m.project_id IS NULL))");
+      }
+    }
+
+    if (filter.updatedAfter !== undefined) {
+      let timeClause: string;
+      if (filter.updatedAfterId !== undefined) {
+        params.push(filter.updatedAfter, filter.updatedAfter, filter.updatedAfterId);
+        timeClause = '(m.updated_at > ? OR (m.updated_at = ? AND m.id > ?))';
+      } else {
+        params.push(filter.updatedAfter);
+        timeClause = 'm.updated_at > ?';
+      }
+
+      if (filter.alwaysIncludeContested === true) {
+        whereClauses.push(`(m.lifecycle = 'contested' OR ${timeClause})`);
+      } else {
+        whereClauses.push(timeClause);
+      }
+    }
+
+    const sql = `
+      SELECT
+        m.id,
+        m.scope,
+        m.epistemic_type,
+        m.lifecycle,
+        m.title,
+        m.updated_at,
+        (
+          SELECT r.id
+          FROM memory_items AS r
+          WHERE r.replaces_id = m.id
+            AND r.lifecycle = 'active'
+            AND r.scope = m.scope
+            AND ((r.tenant_id IS NULL AND m.tenant_id IS NULL) OR r.tenant_id = m.tenant_id)
+          ORDER BY r.updated_at DESC, r.id DESC
+          LIMIT 1
+        ) AS replaced_by_id
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY
+        CASE m.lifecycle
+          WHEN 'contested' THEN 1
+          WHEN 'superseded' THEN 2
+          WHEN 'expired' THEN 3
+          WHEN 'rejected' THEN 4
+          ELSE 5
+        END ASC,
+        m.updated_at DESC,
+        m.id DESC
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as InvalidatedMemoryRow[];
+      const refs: InvalidatedMemoryRef[] = rows.map((row) => ({
+        id: row.id,
+        scope: row.scope as Scope,
+        epistemic_type: row.epistemic_type as EpistemicType,
+        lifecycle: row.lifecycle as InvalidatedLifecycle,
+        title: row.title,
+        updated_at: row.updated_at,
+        replaced_by_id: row.replaced_by_id,
+      }));
+      return ok(refs);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list invalidated items by IDs', { cause }),
+      );
     }
   }
 
@@ -1232,6 +1421,95 @@ export class LocalDatabase {
         new StorageError('SQLITE_ERROR', `Failed to read latest MemoryReceipt for "${repoId}"`, {
           cause,
         }),
+      );
+    }
+  }
+
+  public listRecentMemoryReceipts(
+    filter: RecentMemoryReceiptsFilter,
+  ): Result<MemoryReceipt[], StorageError> {
+    const limit = filter.limit ?? 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          'listRecentMemoryReceipts limit must be an integer between 1 and 100',
+          { details: { limit } },
+        ),
+      );
+    }
+
+    const params: unknown[] = [filter.repoId];
+    const whereClauses: string[] = ['repo_id = ?'];
+
+    if (filter.agent !== undefined) {
+      params.push(filter.agent);
+      whereClauses.push('agent = ?');
+    }
+
+    if (filter.sessionId !== undefined) {
+      params.push(filter.sessionId);
+      whereClauses.push('session_id = ?');
+    }
+
+    if (filter.excludeReceiptId !== undefined) {
+      params.push(filter.excludeReceiptId);
+      whereClauses.push('id != ?');
+    }
+
+    if (filter.upToCreatedAt !== undefined) {
+      if (filter.upToId !== undefined) {
+        params.push(filter.upToCreatedAt, filter.upToCreatedAt, filter.upToId);
+        whereClauses.push('(created_at < ? OR (created_at = ? AND id <= ?))');
+      } else {
+        params.push(filter.upToCreatedAt);
+        whereClauses.push('created_at <= ?');
+      }
+    }
+
+    params.push(limit);
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM memory_receipts WHERE ${whereClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ?`,
+        )
+        .all(...params) as MemoryReceiptRow[];
+
+      const receipts: MemoryReceipt[] = [];
+      for (const row of rows) {
+        const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
+        if (!injectedIds.ok) {
+          return injectedIds;
+        }
+        const parsed = MemoryReceiptSchema.safeParse({
+          id: row.id,
+          session_id: row.session_id,
+          agent: row.agent,
+          repo_id: row.repo_id,
+          injected_item_ids: injectedIds.value,
+          token_count: row.token_count,
+          bootstrap_hash: row.bootstrap_hash,
+          created_at: row.created_at,
+        });
+        if (!parsed.success) {
+          return err(
+            new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
+              details: { issues: parsed.error.issues },
+            }),
+          );
+        }
+        receipts.push(parsed.data);
+      }
+
+      return ok(receipts);
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `Failed to list recent MemoryReceipts for "${filter.repoId}"`,
+          { cause },
+        ),
       );
     }
   }

@@ -145,6 +145,7 @@ export class ToolRouter {
     });
     this.contextCompiler = new ContextCompiler({
       storage: options.storage,
+      tokenStore: options.tokenStore,
       constitutionHashProvider: options.constitutionHashProvider,
     });
   }
