@@ -1,0 +1,9 @@
+dist
+node_modules
+coverage
+pnpm-lock.yaml
+AGENTS.md
+CLAUDE.md
+ARCHITECTURE.md
+DATA_AND_SYNC_SPEC.md
+DEVELOPMENT_PLAN.md

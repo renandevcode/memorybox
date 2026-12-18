@@ -1,0 +1,20 @@
+AGENTS.md
+CLAUDE.md
+ARCHITECTURE.md
+DATA_AND_SYNC_SPEC.md
+DEVELOPMENT_PLAN.md
+
+# Dependencies & build
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local runtime & SQLite artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.memorybox/HANDOFF.local.md
+
+# OS / Editor
+.DS_Store
