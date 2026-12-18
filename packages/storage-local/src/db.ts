@@ -111,13 +111,30 @@ export interface InvalidatedMemoryRef {
 }
 
 export interface RecentMemoryReceiptsFilter {
-  readonly repoId: string;
+  readonly repoId?: string;
+  readonly allowedRepoIds?: readonly string[] | null;
   readonly agent?: AgentKind;
   readonly sessionId?: string;
   readonly upToCreatedAt?: string;
   readonly upToId?: string;
   readonly excludeReceiptId?: string;
   readonly limit?: number;
+}
+
+export interface ActiveItemsForLintFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly epistemicTypes?: readonly EpistemicType[];
+  readonly limit?: number;
+}
+
+export interface ReceiptAuditAccessFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
 }
 
 export interface ReviewQueueFilter {
@@ -237,6 +254,7 @@ interface MemoryReceiptRow {
   session_id: string;
   agent: string;
   repo_id: string;
+  handoff_id: string | null;
   injected_item_ids_json: string;
   token_count: number;
   bootstrap_hash: string;
@@ -451,6 +469,75 @@ function mapRowToReviewAuditEvent(
   return ok(parsed.data);
 }
 
+function mapRowToHandoffPacket(row: HandoffPacketRow): Result<HandoffPacket, StorageError> {
+  const modifiedFiles = parseJsonColumn(row.modified_files_json, 'modified_files_json');
+  if (!modifiedFiles.ok) return modifiedFiles;
+  const failingChecks = parseJsonColumn(row.failing_checks_json, 'failing_checks_json');
+  if (!failingChecks.ok) return failingChecks;
+  const nextSteps = parseJsonColumn(row.next_steps_json, 'next_steps_json');
+  if (!nextSteps.ok) return nextSteps;
+  const openQuestions = parseJsonColumn(row.open_questions_json, 'open_questions_json');
+  if (!openQuestions.ok) return openQuestions;
+  const blockers = parseJsonColumn(row.blockers_json, 'blockers_json');
+  if (!blockers.ok) return blockers;
+
+  const parsed = HandoffPacketSchema.safeParse({
+    id: row.id,
+    repo_id: row.repo_id,
+    agent_from: row.agent_from,
+    branch: row.branch,
+    head_sha: row.head_sha,
+    diff_stat: row.diff_stat,
+    modified_files: modifiedFiles.value,
+    failing_checks: failingChecks.value,
+    summary: row.summary,
+    next_steps: nextSteps.value,
+    open_questions: openQuestions.value,
+    blockers: blockers.value,
+    checksum: row.checksum,
+    created_at: row.created_at,
+  });
+
+  if (!parsed.success) {
+    return err(
+      new StorageError('SQLITE_ERROR', `Stored HandoffPacket "${row.id}" failed validation`, {
+        details: { issues: parsed.error.issues },
+      }),
+    );
+  }
+
+  return ok(parsed.data);
+}
+
+function mapRowToMemoryReceipt(row: MemoryReceiptRow): Result<MemoryReceipt, StorageError> {
+  const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
+  if (!injectedIds.ok) {
+    return injectedIds;
+  }
+
+  const parsed = MemoryReceiptSchema.safeParse({
+    id: row.id,
+    session_id: row.session_id,
+    agent: row.agent,
+    repo_id: row.repo_id,
+    handoff_id: row.handoff_id ?? null,
+    injected_item_ids: injectedIds.value,
+    token_count: row.token_count,
+    bootstrap_hash: row.bootstrap_hash,
+    created_at: row.created_at,
+  });
+
+  if (!parsed.success) {
+    return err(
+      new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
+        details: { issues: parsed.error.issues },
+      }),
+    );
+  }
+
+  return ok(parsed.data);
+}
+
 function resolveSupersededValidTo(validFrom: string, nowIso: string): string {
   const fromMs = Date.parse(validFrom);
   const nowMs = Date.parse(nowIso);
@@ -570,6 +657,7 @@ export class LocalDatabase {
       }
 
       db.exec(LOCAL_SCHEMA_DDL);
+      instance.ensureSchemaMigrations();
       return ok(instance);
     } catch (cause) {
       try {
@@ -582,6 +670,13 @@ export class LocalDatabase {
           cause,
         }),
       );
+    }
+  }
+
+  private ensureSchemaMigrations(): void {
+    const receiptColumns = this.getTableColumns('memory_receipts');
+    if (!receiptColumns.includes('handoff_id')) {
+      this.db.exec('ALTER TABLE memory_receipts ADD COLUMN handoff_id TEXT');
     }
   }
 
@@ -1244,6 +1339,23 @@ export class LocalDatabase {
     }
   }
 
+  public getHandoffPacketById(id: string): Result<HandoffPacket | null, StorageError> {
+    try {
+      const row = this.db.prepare('SELECT * FROM handoff_packets WHERE id = ? LIMIT 1').get(id) as
+        HandoffPacketRow | undefined;
+
+      if (row === undefined) {
+        return ok(null);
+      }
+
+      return mapRowToHandoffPacket(row);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to read HandoffPacket "${id}"`, { cause }),
+      );
+    }
+  }
+
   public getLatestHandoffPacket(repoId: string): Result<HandoffPacket | null, StorageError> {
     try {
       const row = this.db
@@ -1256,43 +1368,7 @@ export class LocalDatabase {
         return ok(null);
       }
 
-      const modifiedFiles = parseJsonColumn(row.modified_files_json, 'modified_files_json');
-      if (!modifiedFiles.ok) return modifiedFiles;
-      const failingChecks = parseJsonColumn(row.failing_checks_json, 'failing_checks_json');
-      if (!failingChecks.ok) return failingChecks;
-      const nextSteps = parseJsonColumn(row.next_steps_json, 'next_steps_json');
-      if (!nextSteps.ok) return nextSteps;
-      const openQuestions = parseJsonColumn(row.open_questions_json, 'open_questions_json');
-      if (!openQuestions.ok) return openQuestions;
-      const blockers = parseJsonColumn(row.blockers_json, 'blockers_json');
-      if (!blockers.ok) return blockers;
-
-      const parsed = HandoffPacketSchema.safeParse({
-        id: row.id,
-        repo_id: row.repo_id,
-        agent_from: row.agent_from,
-        branch: row.branch,
-        head_sha: row.head_sha,
-        diff_stat: row.diff_stat,
-        modified_files: modifiedFiles.value,
-        failing_checks: failingChecks.value,
-        summary: row.summary,
-        next_steps: nextSteps.value,
-        open_questions: openQuestions.value,
-        blockers: blockers.value,
-        checksum: row.checksum,
-        created_at: row.created_at,
-      });
-
-      if (!parsed.success) {
-        return err(
-          new StorageError('SQLITE_ERROR', `Stored HandoffPacket "${row.id}" failed validation`, {
-            details: { issues: parsed.error.issues },
-          }),
-        );
-      }
-
-      return ok(parsed.data);
+      return mapRowToHandoffPacket(row);
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', `Failed to read latest HandoffPacket for "${repoId}"`, {
@@ -1317,10 +1393,10 @@ export class LocalDatabase {
       this.db
         .prepare(
           `INSERT INTO memory_receipts (
-            id, session_id, agent, repo_id, injected_item_ids_json,
+            id, session_id, agent, repo_id, handoff_id, injected_item_ids_json,
             token_count, bootstrap_hash, created_at
           ) VALUES (
-            @id, @session_id, @agent, @repo_id, @injected_item_ids_json,
+            @id, @session_id, @agent, @repo_id, @handoff_id, @injected_item_ids_json,
             @token_count, @bootstrap_hash, @created_at
           )`,
         )
@@ -1329,6 +1405,7 @@ export class LocalDatabase {
           session_id: r.session_id,
           agent: r.agent,
           repo_id: r.repo_id,
+          handoff_id: r.handoff_id,
           injected_item_ids_json: JSON.stringify(r.injected_item_ids),
           token_count: r.token_count,
           bootstrap_hash: r.bootstrap_hash,
@@ -1351,29 +1428,7 @@ export class LocalDatabase {
         return ok(null);
       }
 
-      const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
-      if (!injectedIds.ok) return injectedIds;
-
-      const parsed = MemoryReceiptSchema.safeParse({
-        id: row.id,
-        session_id: row.session_id,
-        agent: row.agent,
-        repo_id: row.repo_id,
-        injected_item_ids: injectedIds.value,
-        token_count: row.token_count,
-        bootstrap_hash: row.bootstrap_hash,
-        created_at: row.created_at,
-      });
-
-      if (!parsed.success) {
-        return err(
-          new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
-            details: { issues: parsed.error.issues },
-          }),
-        );
-      }
-
-      return ok(parsed.data);
+      return mapRowToMemoryReceipt(row);
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', `Failed to read MemoryReceipt "${id}"`, { cause }),
@@ -1393,29 +1448,7 @@ export class LocalDatabase {
         return ok(null);
       }
 
-      const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
-      if (!injectedIds.ok) return injectedIds;
-
-      const parsed = MemoryReceiptSchema.safeParse({
-        id: row.id,
-        session_id: row.session_id,
-        agent: row.agent,
-        repo_id: row.repo_id,
-        injected_item_ids: injectedIds.value,
-        token_count: row.token_count,
-        bootstrap_hash: row.bootstrap_hash,
-        created_at: row.created_at,
-      });
-
-      if (!parsed.success) {
-        return err(
-          new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
-            details: { issues: parsed.error.issues },
-          }),
-        );
-      }
-
-      return ok(parsed.data);
+      return mapRowToMemoryReceipt(row);
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', `Failed to read latest MemoryReceipt for "${repoId}"`, {
@@ -1439,8 +1472,22 @@ export class LocalDatabase {
       );
     }
 
-    const params: unknown[] = [filter.repoId];
-    const whereClauses: string[] = ['repo_id = ?'];
+    const params: unknown[] = [];
+    const whereClauses: string[] = [];
+
+    if (filter.repoId !== undefined) {
+      params.push(filter.repoId);
+      whereClauses.push('repo_id = ?');
+    }
+
+    if (filter.allowedRepoIds !== undefined && filter.allowedRepoIds !== null) {
+      if (filter.allowedRepoIds.length === 0) {
+        return ok([]);
+      }
+      const placeholders = filter.allowedRepoIds.map(() => '?').join(', ');
+      params.push(...filter.allowedRepoIds);
+      whereClauses.push(`repo_id IN (${placeholders})`);
+    }
 
     if (filter.agent !== undefined) {
       params.push(filter.agent);
@@ -1469,37 +1516,22 @@ export class LocalDatabase {
 
     params.push(limit);
 
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
     try {
       const rows = this.db
         .prepare(
-          `SELECT * FROM memory_receipts WHERE ${whereClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ?`,
+          `SELECT * FROM memory_receipts ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?`,
         )
         .all(...params) as MemoryReceiptRow[];
 
       const receipts: MemoryReceipt[] = [];
       for (const row of rows) {
-        const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
-        if (!injectedIds.ok) {
-          return injectedIds;
+        const mapped = mapRowToMemoryReceipt(row);
+        if (!mapped.ok) {
+          return mapped;
         }
-        const parsed = MemoryReceiptSchema.safeParse({
-          id: row.id,
-          session_id: row.session_id,
-          agent: row.agent,
-          repo_id: row.repo_id,
-          injected_item_ids: injectedIds.value,
-          token_count: row.token_count,
-          bootstrap_hash: row.bootstrap_hash,
-          created_at: row.created_at,
-        });
-        if (!parsed.success) {
-          return err(
-            new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
-              details: { issues: parsed.error.issues },
-            }),
-          );
-        }
-        receipts.push(parsed.data);
+        receipts.push(mapped.value);
       }
 
       return ok(receipts);
@@ -1507,9 +1539,156 @@ export class LocalDatabase {
       return err(
         new StorageError(
           'SQLITE_ERROR',
-          `Failed to list recent MemoryReceipts for "${filter.repoId}"`,
+          `Failed to list recent MemoryReceipts${filter.repoId !== undefined ? ` for "${filter.repoId}"` : ''}`,
           { cause },
         ),
+      );
+    }
+  }
+
+  public listActiveItemsForLint(
+    filter: ActiveItemsForLintFilter,
+  ): Result<MemoryItem[], StorageError> {
+    const limit = filter.limit ?? 500;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 2000) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          'listActiveItemsForLint limit must be an integer between 1 and 2000',
+          { details: { limit } },
+        ),
+      );
+    }
+
+    if (filter.scopes.length === 0) {
+      return ok([]);
+    }
+
+    if (filter.epistemicTypes !== undefined && filter.epistemicTypes.length === 0) {
+      return ok([]);
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    // Invariant 6: Enforce lifecycle='active', scope/tenant, and project ACL strictly in SQL WHERE.
+    const whereClauses: string[] = ["m.lifecycle = 'active'", scopeTenantClause];
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else if (filter.includeGlobalPersonal === true) {
+        params.push(filter.projectId);
+        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('m.project_id = ?');
+      }
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    if (filter.epistemicTypes !== undefined && filter.epistemicTypes.length > 0) {
+      const typePlaceholders = filter.epistemicTypes.map(() => '?').join(', ');
+      params.push(...filter.epistemicTypes);
+      whereClauses.push(`m.epistemic_type IN (${typePlaceholders})`);
+    }
+
+    params.push(limit);
+
+    const sql = `
+      SELECT m.*
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY
+        CASE m.epistemic_type
+          WHEN 'gotcha' THEN 1
+          WHEN 'decision' THEN 2
+          WHEN 'constraint' THEN 3
+          WHEN 'proposal' THEN 4
+          ELSE 5
+        END ASC,
+        m.updated_at DESC,
+        m.id DESC
+      LIMIT ?
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as MemoryItemRow[];
+      const items: MemoryItem[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        items.push(mapped.value);
+      }
+      return ok(items);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list active items for commit lint', { cause }),
+      );
+    }
+  }
+
+  public getItemsForReceiptAudit(
+    ids: readonly string[],
+    access: ReceiptAuditAccessFilter,
+  ): Result<Map<string, MemoryItem>, StorageError> {
+    const uniqueIds = [...new Set(ids)];
+    if (uniqueIds.length === 0 || access.scopes.length === 0) {
+      return ok(new Map());
+    }
+
+    const params: unknown[] = [...uniqueIds];
+    const idPlaceholders = uniqueIds.map(() => '?').join(', ');
+    const scopeTenantClause = buildScopeTenantWhereClause(access.scopes, access.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok(new Map());
+    }
+
+    const whereClauses: string[] = [`m.id IN (${idPlaceholders})`, scopeTenantClause];
+
+    if (access.allowedProjectIds !== undefined && access.allowedProjectIds !== null) {
+      if (access.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = access.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...access.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    try {
+      const rows = this.db
+        .prepare(`SELECT m.* FROM memory_items AS m WHERE ${whereClauses.join(' AND ')}`)
+        .all(...params) as MemoryItemRow[];
+
+      const result = new Map<string, MemoryItem>();
+      for (const row of rows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        result.set(mapped.value.id, mapped.value);
+      }
+      return ok(result);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to load memory items for receipt audit', {
+          cause,
+        }),
       );
     }
   }

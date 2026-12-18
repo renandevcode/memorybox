@@ -8,6 +8,8 @@ export {
   type DoctorCheckStatus,
 } from './commands/doctor.js';
 export { runHandoffCommand } from './commands/handoff.js';
+export { runLintCommand } from './commands/lint.js';
+export { runReceiptsCommand } from './commands/receipts.js';
 export { runReindexCommand } from './commands/reindex.js';
 export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 export { runSessionCommand } from './commands/session.js';
@@ -90,6 +92,9 @@ export {
 export {
   callDaemonHandoff,
   callDaemonHealth,
+  callDaemonLintRepo,
+  callDaemonReceiptGet,
+  callDaemonReceiptList,
   callDaemonReindex,
   callDaemonReviewApprove,
   callDaemonReviewList,

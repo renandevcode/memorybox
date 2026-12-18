@@ -1,11 +1,14 @@
 import {
   CliHandoffInputSchema,
   ContextBootstrapInputSchema,
+  LintRepoInputSchema,
   MemoryGetInputSchema,
   MemoryHandoffInputSchema,
   MemoryItemSchema,
   MemoryProposeInputSchema,
   MemorySearchInputSchema,
+  ReceiptGetInputSchema,
+  ReceiptListInputSchema,
   ReindexInputSchema,
   ReviewApproveInputSchema,
   ReviewListInputSchema,
@@ -25,11 +28,14 @@ import {
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
   type DaemonMethod,
+  type LintRepoOutput,
   type MemoryGetOutput,
   type MemoryHandoffOutput,
   type MemoryItem,
   type MemoryProposeOutput,
   type MemorySearchOutput,
+  type ReceiptGetOutput,
+  type ReceiptListOutput,
   type ReindexOutput,
   type Result,
   type ReviewApproveOutput,
@@ -55,6 +61,8 @@ import type { SessionRecord, TokenStore } from './auth/token-store.js';
 import { ContextCompiler } from './context-compiler.js';
 import { DaemonError } from './errors.js';
 import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/index.js';
+import { lintRepositoryMemory, resolveGitHeadSha } from './lint/index.js';
+import { inspectMemoryReceiptForAudit, listMemoryReceiptsForAudit } from './receipt-audit.js';
 import {
   deriveRepoId,
   type ConstitutionHashProvider,
@@ -178,6 +186,12 @@ export class ToolRouter {
         return this.handleSessionTaint(session, params);
       case 'session_untaint':
         return this.handleSessionUntaint(session, params);
+      case 'receipt_list':
+        return this.handleReceiptList(session, params);
+      case 'receipt_get':
+        return this.handleReceiptGet(session, params);
+      case 'lint_repo':
+        return this.handleLintRepo(session, params);
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -765,6 +779,125 @@ export class ToolRouter {
     });
   }
 
+  private handleReceiptList(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<ReceiptListOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `receipt_list is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReceiptListInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid receipt_list parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const repoId =
+      parsed.data.repo_id ??
+      (parsed.data.repo_path !== undefined ? deriveRepoId(parsed.data.repo_path) : undefined);
+
+    const projectCheck = assertProjectAllowed(session, repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    return listMemoryReceiptsForAudit({
+      storage: this.storage,
+      repoId,
+      allowedRepoIds: session.allowed_project_ids,
+      agent: parsed.data.agent,
+      sessionId: parsed.data.session_id,
+      limit: parsed.data.limit,
+    });
+  }
+
+  private handleReceiptGet(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<ReceiptGetOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `receipt_get is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReceiptGetInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid receipt_get parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    return inspectMemoryReceiptForAudit({
+      storage: this.storage,
+      id: parsed.data.id,
+      scopes: session.allowed_scopes,
+      tenantId: session.tenant_id,
+      allowedProjectIds: session.allowed_project_ids,
+    });
+  }
+
+  private async handleLintRepo(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<LintRepoOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `lint_repo is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = LintRepoInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid lint_repo parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const effectiveScopes = resolveEffectiveSearchScopes(session, parsed.data.scope);
+    if (!effectiveScopes.ok) {
+      return effectiveScopes;
+    }
+
+    const resolvedProjectId = parsed.data.project_id ?? deriveRepoId(parsed.data.repo_path);
+    const projectCheck = assertProjectAllowed(session, resolvedProjectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    return lintRepositoryMemory({
+      storage: this.storage,
+      repoPath: parsed.data.repo_path,
+      projectId: resolvedProjectId,
+      scopes: effectiveScopes.value,
+      tenantId: session.tenant_id,
+      allowedProjectIds: session.allowed_project_ids,
+      epistemicTypes: parsed.data.epistemic_types,
+      allTypes: parsed.data.all_types,
+      includeGlobalPersonal: parsed.data.include_global_personal,
+      includeWorkingTree: parsed.data.include_working_tree,
+    });
+  }
+
   private async handleContextBootstrap(
     session: SessionRecord,
     params: unknown,
@@ -954,13 +1087,12 @@ export class ToolRouter {
       return scopeCheck;
     }
 
+    const effectiveRepoPath =
+      parsed.data.repo_path ?? this.lastRepoPathByTokenId.get(session.token_id) ?? null;
+
     const resolvedProjectId =
       parsed.data.project_id ??
-      (parsed.data.repo_path !== undefined
-        ? deriveRepoId(parsed.data.repo_path)
-        : this.lastRepoPathByTokenId.has(session.token_id)
-          ? deriveRepoId(this.lastRepoPathByTokenId.get(session.token_id)!)
-          : null);
+      (effectiveRepoPath !== null ? deriveRepoId(effectiveRepoPath) : null);
 
     const projectCheck = assertProjectAllowed(session, resolvedProjectId);
     if (!projectCheck.ok) {
@@ -1027,6 +1159,14 @@ export class ToolRouter {
       body_md: parsed.data.body_md,
     });
 
+    // Auto-capture current Git HEAD commit SHA only when not explicitly supplied (never blocks write).
+    const resolvedCommitSha =
+      parsed.data.commit_sha !== undefined
+        ? parsed.data.commit_sha.toLowerCase()
+        : effectiveRepoPath !== null
+          ? await resolveGitHeadSha(effectiveRepoPath)
+          : null;
+
     const itemCandidate: MemoryItem = {
       id,
       tenant_id: tenantId,
@@ -1042,7 +1182,7 @@ export class ToolRouter {
       valid_to: null,
       replaces_id: replacesId,
       related_paths: relatedPaths,
-      commit_sha: null,
+      commit_sha: resolvedCommitSha,
       provenance: {
         author_id: session.user_id,
         source_ref: parsed.data.source_ref ?? `mcp:${session.client_kind}`,

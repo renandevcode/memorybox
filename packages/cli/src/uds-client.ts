@@ -6,6 +6,9 @@ import {
   CliHandoffOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
+  LintRepoOutputSchema,
+  ReceiptGetOutputSchema,
+  ReceiptListOutputSchema,
   ReindexOutputSchema,
   ReviewApproveOutputSchema,
   ReviewListOutputSchema,
@@ -20,6 +23,12 @@ import {
   type DaemonHealthOutput,
   type DaemonMethod,
   type DaemonRequest,
+  type LintRepoInput,
+  type LintRepoOutput,
+  type ReceiptGetInput,
+  type ReceiptGetOutput,
+  type ReceiptListInput,
+  type ReceiptListOutput,
   type ReindexInput,
   type ReindexOutput,
   type Result,
@@ -438,4 +447,45 @@ export async function callDaemonSessionUntaint(
     SessionUntaintOutputSchema,
     timeoutMs,
   );
+}
+
+export async function callDaemonReceiptList(
+  socketPath: string,
+  token: string,
+  params: ReceiptListInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReceiptListOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'receipt_list',
+    params,
+    ReceiptListOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonReceiptGet(
+  socketPath: string,
+  token: string,
+  params: ReceiptGetInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReceiptGetOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'receipt_get',
+    params,
+    ReceiptGetOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonLintRepo(
+  socketPath: string,
+  token: string,
+  params: LintRepoInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<LintRepoOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'lint_repo', params, LintRepoOutputSchema, timeoutMs);
 }

@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS memory_receipts (
   session_id TEXT NOT NULL,
   agent TEXT NOT NULL,
   repo_id TEXT NOT NULL,
+  handoff_id TEXT,
   injected_item_ids_json TEXT NOT NULL,
   token_count INTEGER NOT NULL,
   bootstrap_hash TEXT NOT NULL,

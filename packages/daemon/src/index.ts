@@ -101,6 +101,23 @@ export {
   type RepoHandoffMetadata,
 } from './repo-context.js';
 export {
+  DEFAULT_LINT_COMMIT_EPISTEMIC_TYPES,
+  checkGitCommitExists,
+  getChangedPathsSinceCommit,
+  lintRepositoryMemory,
+  resolveGitHeadSha,
+  resolveGitRepoRoot,
+  validateRelatedPath,
+  type LintRepositoryOptions,
+  type RelatedPathValidationResult,
+} from './lint/index.js';
+export {
+  inspectMemoryReceiptForAudit,
+  listMemoryReceiptsForAudit,
+  type AuditReceiptGetOptions,
+  type AuditReceiptListOptions,
+} from './receipt-audit.js';
+export {
   ContextCompiler,
   DEFAULT_BOOTSTRAP_SECTION_BUDGETS,
   type BootstrapSectionBudgets,

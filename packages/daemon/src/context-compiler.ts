@@ -595,6 +595,7 @@ export class ContextCompiler {
       session_id: session.token_id,
       agent,
       repo_id: repoId,
+      handoff_id: validatedOutput.data.handoff?.id ?? null,
       injected_item_ids: validatedOutput.data.delta_items.map((card) => card.id),
       token_count: validatedOutput.data.token_estimate,
       bootstrap_hash: bootstrapHash,

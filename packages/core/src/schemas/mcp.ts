@@ -10,7 +10,7 @@ import { ContentHashSchema } from '../hash.js';
 import { UlidSchema } from '../ulid.js';
 import { HandoffPacketSchema } from './handoff-packet.js';
 import { MemoryCardSchema, MemoryItemSchema } from './memory-item.js';
-import { BOOTSTRAP_MAX_TOKENS } from './memory-receipt.js';
+import { BOOTSTRAP_MAX_TOKENS, MemoryReceiptSchema } from './memory-receipt.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema, ProvenanceSchema } from './provenance.js';
 
 export const CLIENT_KINDS = ['claude-code', 'codex', 'cli'] as const;
@@ -120,6 +120,7 @@ export const MemoryProposeInputSchema = z
     summary: z.string().trim().min(1).max(280).optional(),
     replaces_id: UlidSchema.optional(),
     related_paths: z.array(z.string().min(1)).optional(),
+    commit_sha: CommitShaSchema.optional(),
     source_ref: z.string().trim().min(1).optional(),
     repo_path: z.string().trim().min(1).optional(),
     project_id: z.string().trim().min(1).optional(),
@@ -404,6 +405,117 @@ export const SessionUntaintOutputSchema = z.object({
 });
 export type SessionUntaintOutput = z.infer<typeof SessionUntaintOutputSchema>;
 
+// Daemon receipt auditing (internal UDS methods for CLI only, never exposed as MCP tools)
+export const ReceiptInjectedItemSummarySchema = z.discriminatedUnion('found', [
+  z.object({
+    id: UlidSchema,
+    found: z.literal(true),
+    scope: ScopeSchema,
+    epistemic_type: EpistemicTypeSchema,
+    lifecycle: LifecycleSchema,
+    title: z.string().trim().min(1).max(200),
+    summary: z.string().trim().min(1).max(280),
+  }),
+  z.object({
+    id: UlidSchema,
+    found: z.literal(false),
+  }),
+]);
+export type ReceiptInjectedItemSummary = z.infer<typeof ReceiptInjectedItemSummarySchema>;
+
+export const ReceiptListInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1).optional(),
+    repo_id: z.string().trim().min(1).optional(),
+    agent: AgentKindSchema.optional(),
+    session_id: z.string().trim().min(1).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+export type ReceiptListInput = z.infer<typeof ReceiptListInputSchema>;
+
+export const ReceiptListOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  receipts: z.array(MemoryReceiptSchema),
+});
+export type ReceiptListOutput = z.infer<typeof ReceiptListOutputSchema>;
+
+export const ReceiptGetInputSchema = z
+  .object({
+    id: UlidSchema,
+  })
+  .strict();
+export type ReceiptGetInput = z.infer<typeof ReceiptGetInputSchema>;
+
+export const ReceiptGetOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  receipt: MemoryReceiptSchema,
+  injected_items: z.array(ReceiptInjectedItemSummarySchema),
+  handoff: HandoffSummarySchema.nullable(),
+});
+export type ReceiptGetOutput = z.infer<typeof ReceiptGetOutputSchema>;
+
+// Daemon commit-verified context lint (internal UDS method for CLI only, never exposed as MCP tool)
+export const LINT_FINDING_CODES = [
+  'stale_related_paths',
+  'expired_valid_to',
+  'invalid_related_path',
+  'unknown_commit_sha',
+  'not_a_git_repo',
+  'unborn_head',
+] as const;
+export const LintFindingCodeSchema = z.enum(LINT_FINDING_CODES);
+export type LintFindingCode = z.infer<typeof LintFindingCodeSchema>;
+
+export const LINT_SEVERITIES = ['error', 'warning'] as const;
+export const LintSeveritySchema = z.enum(LINT_SEVERITIES);
+export type LintSeverity = z.infer<typeof LintSeveritySchema>;
+
+export const LintFindingSchema = z.object({
+  code: LintFindingCodeSchema,
+  severity: LintSeveritySchema,
+  item_id: UlidSchema.nullable(),
+  scope: ScopeSchema.optional(),
+  epistemic_type: EpistemicTypeSchema.optional(),
+  title: z.string().min(1).optional(),
+  commit_sha: CommitShaSchema.nullable().optional(),
+  valid_to: IsoUtcDatetimeSchema.nullable().optional(),
+  affected_paths: z.array(z.string().min(1)).default([]),
+  invalid_paths: z.array(z.string().min(1)).default([]),
+  message: z.string().min(1),
+});
+export type LintFinding = z.infer<typeof LintFindingSchema>;
+
+export const LintRepoInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1),
+    project_id: z.string().trim().min(1).optional(),
+    scope: SearchScopeSchema.optional(),
+    epistemic_types: z.array(EpistemicTypeSchema).min(1).optional(),
+    all_types: z.boolean().optional(),
+    include_global_personal: z.boolean().optional(),
+    include_working_tree: z.boolean().optional(),
+  })
+  .strict();
+export type LintRepoInput = z.infer<typeof LintRepoInputSchema>;
+
+export const LintRepoOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  repo_path: z.string().min(1),
+  repo_id: z.string().min(1),
+  is_git_repo: z.boolean(),
+  git_root: z.string().min(1).nullable(),
+  head_sha: CommitShaSchema.nullable(),
+  checked_items_count: z.number().int().nonnegative(),
+  stale_count: z.number().int().nonnegative(),
+  expired_count: z.number().int().nonnegative(),
+  invalid_path_count: z.number().int().nonnegative(),
+  warning_count: z.number().int().nonnegative(),
+  error_count: z.number().int().nonnegative(),
+  findings: z.array(LintFindingSchema),
+});
+export type LintRepoOutput = z.infer<typeof LintRepoOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
@@ -415,6 +527,9 @@ export const DAEMON_METHODS = [
   'session_status',
   'session_taint',
   'session_untaint',
+  'receipt_list',
+  'receipt_get',
+  'lint_repo',
   'context_bootstrap',
   'memory_search',
   'memory_get',

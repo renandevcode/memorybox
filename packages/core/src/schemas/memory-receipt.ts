@@ -11,6 +11,7 @@ export const MemoryReceiptSchema = z.object({
   session_id: z.string().min(1),
   agent: AgentKindSchema,
   repo_id: z.string().min(1),
+  handoff_id: UlidSchema.nullable().default(null),
   injected_item_ids: z.array(UlidSchema),
   token_count: z.number().int().min(0).max(BOOTSTRAP_MAX_TOKENS),
   bootstrap_hash: ContentHashSchema,

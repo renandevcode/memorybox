@@ -3,6 +3,8 @@ import { runConnectCommand } from './commands/connect.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctorCommand } from './commands/doctor.js';
 import { runHandoffCommand } from './commands/handoff.js';
+import { runLintCommand } from './commands/lint.js';
+import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 import { runSessionCommand } from './commands/session.js';
@@ -25,6 +27,8 @@ Commands:
   review     List proposed and contested shared memory items awaiting human review
   approve    Approve a quarantined memory item (proposed -> active, handles replaces_id)
   reject     Reject a quarantined memory item (proposed | contested -> rejected)
+  receipts   Inspect MemoryReceipt audit records persisted by context_bootstrap
+  lint       Check active memory items for Git commit drift, expiration, or unsafe paths
   session    Inspect or manage session taint state (status | taint | untaint)
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
@@ -83,6 +87,10 @@ export async function runCli(
       return runApproveCommand(rest, io);
     case 'reject':
       return runRejectCommand(rest, io);
+    case 'receipts':
+      return runReceiptsCommand(rest, io);
+    case 'lint':
+      return runLintCommand(rest, io);
     case 'session':
       return runSessionCommand(rest, io);
     case 'reindex':

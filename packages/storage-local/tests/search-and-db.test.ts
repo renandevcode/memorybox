@@ -130,6 +130,7 @@ describe('LocalDatabase PRAGMAs, schema & FTS5 search', () => {
       session_id: 'sess_42',
       agent: 'codex',
       repo_id: 'repo-alpha',
+      handoff_id: packet.id,
       injected_item_ids: [generateUlid()],
       token_count: 420,
       bootstrap_hash: computeSha256('bootstrap-payload'),

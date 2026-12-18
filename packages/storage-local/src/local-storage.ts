@@ -12,6 +12,7 @@ import {
 } from '@memorybox/core';
 import {
   LocalDatabase,
+  type ActiveItemsForLintFilter,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,
   type BootstrapActiveCard,
@@ -21,6 +22,7 @@ import {
   type InvalidatedMemoryRef,
   type MemorySearchQuery,
   type ReadAccessFilter,
+  type ReceiptAuditAccessFilter,
   type RecentActiveCardsFilter,
   type RecentMemoryReceiptsFilter,
   type RejectMemoryItemInput,
@@ -236,6 +238,10 @@ export class LocalStorage {
     return this.db.saveHandoffPacket(packet);
   }
 
+  public getHandoffPacketById(id: string): Result<HandoffPacket | null, StorageError> {
+    return this.db.getHandoffPacketById(id);
+  }
+
   public getLatestHandoffPacket(repoId: string): Result<HandoffPacket | null, StorageError> {
     return this.db.getLatestHandoffPacket(repoId);
   }
@@ -256,6 +262,19 @@ export class LocalStorage {
     filter: RecentMemoryReceiptsFilter,
   ): Result<MemoryReceipt[], StorageError> {
     return this.db.listRecentMemoryReceipts(filter);
+  }
+
+  public listActiveItemsForLint(
+    filter: ActiveItemsForLintFilter,
+  ): Result<MemoryItem[], StorageError> {
+    return this.db.listActiveItemsForLint(filter);
+  }
+
+  public getItemsForReceiptAudit(
+    ids: readonly string[],
+    access: ReceiptAuditAccessFilter,
+  ): Result<Map<string, MemoryItem>, StorageError> {
+    return this.db.getItemsForReceiptAudit(ids, access);
   }
 
   public close(): void {
