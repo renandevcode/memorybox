@@ -27,7 +27,7 @@ Subcommands:
   untaint    Clear taint status for a session (out-of-band human confirmation)
 
 Options:
-      --agent <kind>       Filter/target by client kind (claude-code | codex | cli)
+      --agent <kind>       Filter/target by client kind (claude-code | codex | antigravity | cli)
       --token-id <ulid>    Filter/target by specific session token ULID
       --all                Clear taint on all tainted sessions (untaint only)
       --reason <text>      Reason for tainting (required for taint; optional for untaint)
@@ -124,7 +124,7 @@ export async function runSessionCommand(args: readonly string[], io: CliIo): Pro
     const parsedKind = parseClientKindFlag(values['agent']);
     if (parsedKind === null) {
       io.stderr(
-        `Invalid --agent value "${values['agent']}": expected "claude-code", "codex", or "cli".\n`,
+        `Invalid --agent value "${values['agent']}": expected "claude-code", "codex", "antigravity", or "cli".\n`,
       );
       return EXIT_USAGE;
     }

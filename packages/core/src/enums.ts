@@ -66,7 +66,7 @@ export const ORIGINS = ['human', 'agent'] as const;
 export const OriginSchema = z.enum(ORIGINS);
 export type Origin = z.infer<typeof OriginSchema>;
 
-export const AGENT_KINDS = ['claude-code', 'codex'] as const;
+export const AGENT_KINDS = ['claude-code', 'codex', 'antigravity'] as const;
 export const AgentKindSchema = z.enum(AGENT_KINDS);
 export type AgentKind = z.infer<typeof AgentKindSchema>;
 

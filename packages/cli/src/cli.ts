@@ -3,6 +3,8 @@ import { runConnectCommand } from './commands/connect.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctorCommand } from './commands/doctor.js';
 import { runHandoffCommand } from './commands/handoff.js';
+import { runHookCommand } from './commands/hook.js';
+import { runInitCommand } from './commands/init.js';
 import { runLintCommand } from './commands/lint.js';
 import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
@@ -19,10 +21,12 @@ const ROOT_HELP = `Memory Box CLI (mb) v${CLI_VERSION}
 Usage: mb <command> [options]
 
 Commands:
-  connect    Safely connect Claude Code and/or OpenAI Codex (with --dry-run & backups)
+  init       One-time idempotent repo onboarding (.memorybox, AGENTS/CLAUDE, hooks, handoff)
+  connect    Safely connect Claude Code, Codex, and/or Antigravity CLI (with --dry-run & backups)
   uninstall  Restore configs or surgically remove Memory Box (preserves personal vault)
   doctor     Verify Node, Daemon socket 0600, SQLite WAL/FTS5, tokens and agent configs
   daemon     Control the single local Daemon process (start | stop | status)
+  hook       Lightweight fail-open agent lifecycle hook handler (session-start | stop)
   compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
   handoff    Capture or inspect a deterministic passive HandoffPacket via Git
   review     List proposed and contested shared memory items awaiting human review
@@ -71,6 +75,8 @@ export async function runCli(
   }
 
   switch (command) {
+    case 'init':
+      return runInitCommand(rest, io);
     case 'connect':
       return runConnectCommand(rest, io);
     case 'uninstall':
@@ -79,6 +85,8 @@ export async function runCli(
       return runDoctorCommand(rest, io);
     case 'daemon':
       return runDaemonCommand(rest, io);
+    case 'hook':
+      return runHookCommand(rest, io);
     case 'compile':
       return runCompileCommand(rest, io);
     case 'handoff':

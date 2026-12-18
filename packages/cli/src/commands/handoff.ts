@@ -17,7 +17,7 @@ Delegates via UDS when the local Daemon is running (Invariant 1).
 Options:
       --repo <dir>              Repository path (default: current working directory)
       --show                    Inspect the latest stored HandoffPacket without capturing
-      --from <agent>            Override agent_from ("claude-code" or "codex")
+      --from <agent>            Override agent_from ("claude-code", "codex", or "antigravity")
       --summary <text>          Optional explicit handoff summary
       --next-step <text>        Add a next step (repeatable)
       --open-question <text>    Add an open question (repeatable)
@@ -131,7 +131,9 @@ export async function runHandoffCommand(args: readonly string[], io: CliIo): Pro
   if (typeof values['from'] === 'string') {
     const parsedAgent = AgentKindSchema.safeParse(values['from'].trim());
     if (!parsedAgent.success) {
-      io.stderr(`Invalid --from value "${values['from']}": expected "claude-code" or "codex"\n`);
+      io.stderr(
+        `Invalid --from value "${values['from']}": expected "claude-code", "codex", or "antigravity"\n`,
+      );
       return EXIT_USAGE;
     }
     agentFrom = parsedAgent.data;

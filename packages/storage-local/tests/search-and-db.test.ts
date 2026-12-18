@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type BetterSqlite3 from 'better-sqlite3';
 import {
   computeHandoffChecksum,
   computeMemoryContentHash,
@@ -506,5 +508,116 @@ describe('LocalDatabase PRAGMAs, schema & FTS5 search', () => {
     expect(noMatch.ok).toBe(true);
     if (!noMatch.ok) return;
     expect(noMatch.value).toEqual([]);
+  });
+
+  it('migrates legacy handoff_packets CHECK constraint to allow antigravity while preserving existing rows', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'mb-legacy-handoff-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'index.sqlite');
+
+    const require = createRequire(import.meta.url);
+    const DatabaseConstructor = require('better-sqlite3') as typeof BetterSqlite3;
+    const rawDb = new DatabaseConstructor(dbPath);
+    const legacyId = generateUlid();
+    const legacyInput = {
+      repo_id: 'repo-legacy',
+      agent_from: 'claude-code' as const,
+      branch: 'main',
+      head_sha: 'abcdef1',
+      diff_stat: '1 file changed',
+      modified_files: ['README.md'],
+      failing_checks: [],
+      summary: 'Legacy handoff before Antigravity support',
+      next_steps: ['Continue work'],
+      open_questions: [],
+      blockers: [],
+    };
+    const legacyChecksum = computeHandoffChecksum(legacyInput);
+    rawDb.exec(`
+      CREATE TABLE handoff_packets (
+        id TEXT PRIMARY KEY,
+        repo_id TEXT NOT NULL,
+        agent_from TEXT NOT NULL CHECK (agent_from IN ('claude-code', 'codex')),
+        branch TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        diff_stat TEXT NOT NULL,
+        modified_files_json TEXT NOT NULL,
+        failing_checks_json TEXT NOT NULL DEFAULT '[]',
+        summary TEXT NOT NULL,
+        next_steps_json TEXT NOT NULL DEFAULT '[]',
+        open_questions_json TEXT NOT NULL DEFAULT '[]',
+        blockers_json TEXT NOT NULL DEFAULT '[]',
+        checksum TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    rawDb
+      .prepare(
+        `INSERT INTO handoff_packets (
+          id, repo_id, agent_from, branch, head_sha, diff_stat,
+          modified_files_json, failing_checks_json, summary,
+          next_steps_json, open_questions_json, blockers_json,
+          checksum, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        legacyId,
+        legacyInput.repo_id,
+        legacyInput.agent_from,
+        legacyInput.branch,
+        legacyInput.head_sha,
+        legacyInput.diff_stat,
+        JSON.stringify(legacyInput.modified_files),
+        '[]',
+        legacyInput.summary,
+        JSON.stringify(legacyInput.next_steps),
+        '[]',
+        '[]',
+        legacyChecksum,
+        '2026-12-18T01:00:00Z',
+      );
+    rawDb.close();
+
+    // Open via LocalDatabase -> triggers automatic transactional migration
+    const opened = LocalDatabase.open(dbPath);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    openDbs.push(opened.value);
+
+    // Existing row preserved
+    const preserved = opened.value.getLatestHandoffPacket('repo-legacy');
+    expect(preserved.ok).toBe(true);
+    if (preserved.ok) {
+      expect(preserved.value?.id).toBe(legacyId);
+      expect(preserved.value?.agent_from).toBe('claude-code');
+    }
+
+    // New antigravity handoff succeeds cleanly
+    const agyInput = {
+      repo_id: 'repo-legacy',
+      agent_from: 'antigravity' as const,
+      branch: 'feat/agy',
+      head_sha: '1234567',
+      diff_stat: '2 files changed',
+      modified_files: ['src/index.ts'],
+      failing_checks: [],
+      summary: 'Handoff from Antigravity CLI',
+      next_steps: ['Review in Claude Code'],
+      open_questions: [],
+      blockers: [],
+    };
+    const agyPacket: HandoffPacket = {
+      id: generateUlid(),
+      ...agyInput,
+      checksum: computeHandoffChecksum(agyInput),
+      created_at: '2026-12-18T02:00:00Z',
+    };
+    expect(opened.value.saveHandoffPacket(agyPacket).ok).toBe(true);
+    const latest = opened.value.getLatestHandoffPacket('repo-legacy');
+    expect(latest.ok).toBe(true);
+    if (latest.ok) {
+      expect(latest.value?.agent_from).toBe('antigravity');
+      expect(latest.value?.id).toBe(agyPacket.id);
+    }
   });
 });

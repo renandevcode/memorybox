@@ -25,8 +25,8 @@ import {
 
 const RECEIPTS_HELP = `Usage: mb receipts [id] [options]
 
-Audit MemoryReceipt records persisted by context_bootstrap sessions for Claude Code
-and OpenAI Codex. Delegates via UDS when the local Daemon is running (Invariant 1).
+Audit MemoryReceipt records persisted by context_bootstrap sessions for Claude Code,
+OpenAI Codex, and Antigravity CLI. Delegates via UDS when the local Daemon is running (Invariant 1).
 
 Arguments:
   [id]                      Optional MemoryReceipt ULID to inspect in full detail
@@ -34,7 +34,7 @@ Arguments:
 Options:
       --repo <dir>          Filter list by repository directory (default: current directory)
       --all-repos           List receipts across all repositories (list mode only)
-      --agent <kind>        Filter by agent: claude-code | codex
+      --agent <kind>        Filter by agent: claude-code | codex | antigravity
       --session <id>        Filter by session token ULID
       --limit <n>           Maximum receipts to display (1..100, default: 20)
       --base-dir <dir>      Memory Box base directory (default: ~/.memorybox)
@@ -175,7 +175,9 @@ export async function runReceiptsCommand(args: readonly string[], io: CliIo): Pr
   if (typeof values['agent'] === 'string') {
     const parsedAgent = AgentKindSchema.safeParse(values['agent'].trim());
     if (!parsedAgent.success) {
-      io.stderr(`Invalid --agent value "${values['agent']}": expected "claude-code" or "codex"\n`);
+      io.stderr(
+        `Invalid --agent value "${values['agent']}": expected "claude-code", "codex", or "antigravity"\n`,
+      );
       return EXIT_USAGE;
     }
     agentFilter = parsedAgent.data;

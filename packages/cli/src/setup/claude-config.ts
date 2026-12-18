@@ -1,4 +1,10 @@
 import { err, ok, type Result } from '@memorybox/core';
+import {
+  DEFAULT_HOOK_TIMEOUT_SECONDS,
+  buildMemoryBoxHookCommand,
+  isMemoryBoxHookCommand,
+  type HookLifecycleEvent,
+} from './antigravity-config.js';
 
 export const MEMORYBOX_MCP_SERVER_NAME = 'memorybox';
 
@@ -25,6 +31,10 @@ export interface ClaudeMcpInspection {
 export interface ClaudeHookInspection {
   readonly configured: boolean;
   readonly command: string | null;
+  readonly sessionStartConfigured: boolean;
+  readonly stopConfigured: boolean;
+  readonly sessionStartCommand: string | null;
+  readonly stopCommand: string | null;
   readonly parseError: string | null;
 }
 
@@ -32,8 +42,18 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function shellQuotePosix(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+export function buildClaudeSessionStartHookCommand(options: {
+  readonly nodeBin: string;
+  readonly cliBin: string;
+  readonly baseDir: string;
+}): string {
+  return buildMemoryBoxHookCommand({
+    nodeBin: options.nodeBin,
+    cliBin: options.cliBin,
+    baseDir: options.baseDir,
+    event: 'session-start',
+    agent: 'claude-code',
+  });
 }
 
 export function buildClaudeStopHookCommand(options: {
@@ -41,14 +61,21 @@ export function buildClaudeStopHookCommand(options: {
   readonly cliBin: string;
   readonly baseDir: string;
 }): string {
-  return `${shellQuotePosix(options.nodeBin)} ${shellQuotePosix(options.cliBin)} handoff --from claude-code --base-dir ${shellQuotePosix(options.baseDir)}`;
+  return buildMemoryBoxHookCommand({
+    nodeBin: options.nodeBin,
+    cliBin: options.cliBin,
+    baseDir: options.baseDir,
+    event: 'stop',
+    agent: 'claude-code',
+  });
 }
 
 export function isMemoryBoxStopHookCommand(command: string): boolean {
-  return (
-    command.includes('handoff --from claude-code') &&
-    (command.includes('memorybox') || command.includes('--base-dir'))
-  );
+  return isMemoryBoxHookCommand(command, { event: 'stop', agent: 'claude-code' });
+}
+
+export function isMemoryBoxSessionStartHookCommand(command: string): boolean {
+  return isMemoryBoxHookCommand(command, { event: 'session-start', agent: 'claude-code' });
 }
 
 export function buildClaudeMcpServerEntry(options: {
@@ -172,7 +199,7 @@ export function removeClaudeMcpConfig(
   });
 }
 
-function isMemoryBoxHookRule(rule: unknown): boolean {
+function isMemoryBoxClaudeHookRule(rule: unknown, event: HookLifecycleEvent): boolean {
   if (!isPlainRecord(rule)) {
     return false;
   }
@@ -185,8 +212,146 @@ function isMemoryBoxHookRule(rule: unknown): boolean {
       isPlainRecord(hook) &&
       hook['type'] === 'command' &&
       typeof hook['command'] === 'string' &&
-      isMemoryBoxStopHookCommand(hook['command']),
+      isMemoryBoxHookCommand(hook['command'], { event, agent: 'claude-code' }),
   );
+}
+
+function upsertClaudeEventHook(
+  hooksObj: Record<string, unknown>,
+  eventKey: 'SessionStart' | 'Stop',
+  event: HookLifecycleEvent,
+  command: string,
+  timeoutSeconds: number,
+): Result<void, ClaudeConfigError> {
+  const existing = hooksObj[eventKey];
+  if (existing !== undefined && !Array.isArray(existing)) {
+    return err({
+      code: 'CLAUDE_CONFIG_INVALID_SHAPE',
+      message: `Claude settings field "hooks.${eventKey}" must be a JSON array`,
+    });
+  }
+
+  const managedRule = {
+    matcher: '',
+    hooks: [
+      {
+        type: 'command',
+        command,
+        timeout: timeoutSeconds,
+      },
+    ],
+  };
+
+  const entries = existing !== undefined ? [...existing] : [];
+  const existingIdx = entries.findIndex((rule) => isMemoryBoxClaudeHookRule(rule, event));
+  if (existingIdx >= 0) {
+    entries[existingIdx] = managedRule;
+  } else {
+    entries.push(managedRule);
+  }
+
+  hooksObj[eventKey] = entries;
+  return ok(undefined);
+}
+
+function removeClaudeEventHook(
+  hooksObj: Record<string, unknown>,
+  eventKey: 'SessionStart' | 'Stop',
+  event: HookLifecycleEvent,
+): boolean {
+  const existing = hooksObj[eventKey];
+  if (!Array.isArray(existing)) {
+    return false;
+  }
+
+  const filtered: unknown[] = [];
+  let removed = false;
+
+  for (const rule of existing) {
+    if (!isMemoryBoxClaudeHookRule(rule, event)) {
+      filtered.push(rule);
+      continue;
+    }
+
+    const ruleObj = rule as Record<string, unknown>;
+    const inner = (ruleObj['hooks'] as unknown[]).filter(
+      (hook) =>
+        !(
+          isPlainRecord(hook) &&
+          hook['type'] === 'command' &&
+          typeof hook['command'] === 'string' &&
+          isMemoryBoxHookCommand(hook['command'], { event, agent: 'claude-code' })
+        ),
+    );
+    removed = true;
+    if (inner.length > 0) {
+      filtered.push({ ...ruleObj, hooks: inner });
+    }
+  }
+
+  if (!removed) {
+    return false;
+  }
+
+  if (filtered.length === 0) {
+    delete hooksObj[eventKey];
+  } else {
+    hooksObj[eventKey] = filtered;
+  }
+  return true;
+}
+
+export function upsertClaudeHooks(
+  rawContent: string | null,
+  commands: {
+    readonly sessionStartCommand: string;
+    readonly stopCommand: string;
+    readonly timeoutSeconds?: number;
+  },
+): Result<{ readonly content: string; readonly changed: boolean }, ClaudeConfigError> {
+  const parsed = parseJsonObject(rawContent, 'Claude settings (~/.claude/settings.json)');
+  if (!parsed.ok) {
+    return parsed;
+  }
+
+  const root = parsed.value;
+  const existingHooks = root['hooks'];
+  if (existingHooks !== undefined && !isPlainRecord(existingHooks)) {
+    return err({
+      code: 'CLAUDE_CONFIG_INVALID_SHAPE',
+      message: 'Claude settings field "hooks" must be a JSON object',
+    });
+  }
+
+  const timeout = commands.timeoutSeconds ?? DEFAULT_HOOK_TIMEOUT_SECONDS;
+  const hooksObj: Record<string, unknown> = { ...(existingHooks ?? {}) };
+
+  const startRes = upsertClaudeEventHook(
+    hooksObj,
+    'SessionStart',
+    'session-start',
+    commands.sessionStartCommand,
+    timeout,
+  );
+  if (!startRes.ok) {
+    return startRes;
+  }
+
+  const stopRes = upsertClaudeEventHook(hooksObj, 'Stop', 'stop', commands.stopCommand, timeout);
+  if (!stopRes.ok) {
+    return stopRes;
+  }
+
+  const nextRoot: Record<string, unknown> = {
+    ...root,
+    hooks: hooksObj,
+  };
+
+  const nextContent = `${JSON.stringify(nextRoot, null, 2)}\n`;
+  return ok({
+    content: nextContent,
+    changed: rawContent !== nextContent,
+  });
 }
 
 export function upsertClaudeStopHook(
@@ -208,33 +373,17 @@ export function upsertClaudeStopHook(
   }
 
   const hooksObj: Record<string, unknown> = { ...(existingHooks ?? {}) };
-  const existingStop = hooksObj['Stop'];
-  if (existingStop !== undefined && !Array.isArray(existingStop)) {
-    return err({
-      code: 'CLAUDE_CONFIG_INVALID_SHAPE',
-      message: 'Claude settings field "hooks.Stop" must be a JSON array',
-    });
+  const stopRes = upsertClaudeEventHook(
+    hooksObj,
+    'Stop',
+    'stop',
+    command,
+    DEFAULT_HOOK_TIMEOUT_SECONDS,
+  );
+  if (!stopRes.ok) {
+    return stopRes;
   }
 
-  const managedRule = {
-    matcher: '',
-    hooks: [
-      {
-        type: 'command',
-        command,
-      },
-    ],
-  };
-
-  const stopEntries = existingStop !== undefined ? [...existingStop] : [];
-  const existingIdx = stopEntries.findIndex((rule) => isMemoryBoxHookRule(rule));
-  if (existingIdx >= 0) {
-    stopEntries[existingIdx] = managedRule;
-  } else {
-    stopEntries.push(managedRule);
-  }
-
-  hooksObj['Stop'] = stopEntries;
   const nextRoot: Record<string, unknown> = {
     ...root,
     hooks: hooksObj,
@@ -247,7 +396,7 @@ export function upsertClaudeStopHook(
   });
 }
 
-export function removeClaudeStopHook(
+export function removeClaudeHooks(
   rawContent: string,
 ): Result<
   { readonly content: string; readonly removed: boolean; readonly isEmptyObject: boolean },
@@ -260,42 +409,7 @@ export function removeClaudeStopHook(
 
   const root = parsed.value;
   const existingHooks = root['hooks'];
-  if (!isPlainRecord(existingHooks) || !Array.isArray(existingHooks['Stop'])) {
-    return ok({
-      content: rawContent,
-      removed: false,
-      isEmptyObject: Object.keys(root).length === 0,
-    });
-  }
-
-  const stopEntries = existingHooks['Stop'];
-  const filtered: unknown[] = [];
-  let removed = false;
-
-  for (const rule of stopEntries) {
-    if (!isMemoryBoxHookRule(rule)) {
-      filtered.push(rule);
-      continue;
-    }
-
-    // If a rule mixes our hook with other hooks, remove only our hook entry.
-    const ruleObj = rule as Record<string, unknown>;
-    const inner = (ruleObj['hooks'] as unknown[]).filter(
-      (hook) =>
-        !(
-          isPlainRecord(hook) &&
-          hook['type'] === 'command' &&
-          typeof hook['command'] === 'string' &&
-          isMemoryBoxStopHookCommand(hook['command'])
-        ),
-    );
-    removed = true;
-    if (inner.length > 0) {
-      filtered.push({ ...ruleObj, hooks: inner });
-    }
-  }
-
-  if (!removed) {
+  if (!isPlainRecord(existingHooks)) {
     return ok({
       content: rawContent,
       removed: false,
@@ -304,10 +418,15 @@ export function removeClaudeStopHook(
   }
 
   const nextHooks: Record<string, unknown> = { ...existingHooks };
-  if (filtered.length === 0) {
-    delete nextHooks['Stop'];
-  } else {
-    nextHooks['Stop'] = filtered;
+  const removedStart = removeClaudeEventHook(nextHooks, 'SessionStart', 'session-start');
+  const removedStop = removeClaudeEventHook(nextHooks, 'Stop', 'stop');
+
+  if (!removedStart && !removedStop) {
+    return ok({
+      content: rawContent,
+      removed: false,
+      isEmptyObject: Object.keys(root).length === 0,
+    });
   }
 
   const nextRoot: Record<string, unknown> = { ...root };
@@ -323,6 +442,15 @@ export function removeClaudeStopHook(
     removed: true,
     isEmptyObject: Object.keys(nextRoot).length === 0,
   });
+}
+
+export function removeClaudeStopHook(
+  rawContent: string,
+): Result<
+  { readonly content: string; readonly removed: boolean; readonly isEmptyObject: boolean },
+  ClaudeConfigError
+> {
+  return removeClaudeHooks(rawContent);
 }
 
 export function inspectClaudeMcpConfig(rawContent: string | null): ClaudeMcpInspection {
@@ -373,22 +501,16 @@ export function inspectClaudeMcpConfig(rawContent: string | null): ClaudeMcpInsp
   };
 }
 
-export function inspectClaudeStopHook(rawContent: string | null): ClaudeHookInspection {
-  if (rawContent === null) {
-    return { configured: false, command: null, parseError: null };
+function findClaudeHookCommand(
+  hooks: Record<string, unknown>,
+  eventKey: 'SessionStart' | 'Stop',
+  event: HookLifecycleEvent,
+): string | null {
+  const entries = hooks[eventKey];
+  if (!Array.isArray(entries)) {
+    return null;
   }
-
-  const parsed = parseJsonObject(rawContent, 'Claude settings');
-  if (!parsed.ok) {
-    return { configured: false, command: null, parseError: parsed.error.message };
-  }
-
-  const hooks = parsed.value['hooks'];
-  if (!isPlainRecord(hooks) || !Array.isArray(hooks['Stop'])) {
-    return { configured: false, command: null, parseError: null };
-  }
-
-  for (const rule of hooks['Stop']) {
+  for (const rule of entries) {
     if (!isPlainRecord(rule) || !Array.isArray(rule['hooks'])) {
       continue;
     }
@@ -397,12 +519,68 @@ export function inspectClaudeStopHook(rawContent: string | null): ClaudeHookInsp
         isPlainRecord(hook) &&
         hook['type'] === 'command' &&
         typeof hook['command'] === 'string' &&
-        isMemoryBoxStopHookCommand(hook['command'])
+        isMemoryBoxHookCommand(hook['command'], { event, agent: 'claude-code' })
       ) {
-        return { configured: true, command: hook['command'], parseError: null };
+        return hook['command'];
       }
     }
   }
+  return null;
+}
 
-  return { configured: false, command: null, parseError: null };
+export function inspectClaudeHooks(rawContent: string | null): ClaudeHookInspection {
+  if (rawContent === null) {
+    return {
+      configured: false,
+      command: null,
+      sessionStartConfigured: false,
+      stopConfigured: false,
+      sessionStartCommand: null,
+      stopCommand: null,
+      parseError: null,
+    };
+  }
+
+  const parsed = parseJsonObject(rawContent, 'Claude settings');
+  if (!parsed.ok) {
+    return {
+      configured: false,
+      command: null,
+      sessionStartConfigured: false,
+      stopConfigured: false,
+      sessionStartCommand: null,
+      stopCommand: null,
+      parseError: parsed.error.message,
+    };
+  }
+
+  const hooks = parsed.value['hooks'];
+  if (!isPlainRecord(hooks)) {
+    return {
+      configured: false,
+      command: null,
+      sessionStartConfigured: false,
+      stopConfigured: false,
+      sessionStartCommand: null,
+      stopCommand: null,
+      parseError: null,
+    };
+  }
+
+  const sessionStartCommand = findClaudeHookCommand(hooks, 'SessionStart', 'session-start');
+  const stopCommand = findClaudeHookCommand(hooks, 'Stop', 'stop');
+
+  return {
+    configured: stopCommand !== null,
+    command: stopCommand,
+    sessionStartConfigured: sessionStartCommand !== null,
+    stopConfigured: stopCommand !== null,
+    sessionStartCommand,
+    stopCommand,
+    parseError: null,
+  };
+}
+
+export function inspectClaudeStopHook(rawContent: string | null): ClaudeHookInspection {
+  return inspectClaudeHooks(rawContent);
 }

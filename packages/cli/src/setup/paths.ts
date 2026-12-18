@@ -82,6 +82,43 @@ export function resolveCodexConfigPath(
   return path.join(homeDir, '.codex', 'config.toml');
 }
 
+export function resolveCodexHooksPath(
+  io: Pick<CliIo, 'cwd' | 'env'>,
+  homeDir: string,
+  flag?: string,
+): string {
+  if (flag !== undefined && flag.trim().length > 0) {
+    return path.resolve(io.cwd, flag);
+  }
+  const codexHome = io.env['CODEX_HOME']?.trim();
+  if (codexHome !== undefined && codexHome.length > 0) {
+    return path.join(path.resolve(io.cwd, codexHome), 'hooks.json');
+  }
+  return path.join(homeDir, '.codex', 'hooks.json');
+}
+
+export function resolveAntigravityMcpConfigPath(
+  io: Pick<CliIo, 'cwd' | 'env'>,
+  homeDir: string,
+  flag?: string,
+): string {
+  if (flag !== undefined && flag.trim().length > 0) {
+    return path.resolve(io.cwd, flag);
+  }
+  return path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
+}
+
+export function resolveAntigravityHooksPath(
+  io: Pick<CliIo, 'cwd' | 'env'>,
+  homeDir: string,
+  flag?: string,
+): string {
+  if (flag !== undefined && flag.trim().length > 0) {
+    return path.resolve(io.cwd, flag);
+  }
+  return path.join(homeDir, '.gemini', 'config', 'hooks.json');
+}
+
 export function resolveClientTokenPath(runDir: string, clientKind: ClientKind): string {
   return path.join(runDir, `${clientKind}.token`);
 }

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
-import type { LeaseStatusSummary } from '@memorybox/core';
+import type { ClientKind, LeaseStatusSummary } from '@memorybox/core';
 import { loadSyncConfig } from '@memorybox/daemon';
 import {
   LocalStorage,
@@ -11,14 +11,20 @@ import {
 } from '@memorybox/storage-local';
 import {
   getDaemonStatus,
+  inspectAntigravityHooksConfig,
+  inspectAntigravityMcpConfig,
+  inspectClaudeHooks,
   inspectClaudeMcpConfig,
-  inspectClaudeStopHook,
   inspectClientTokens,
+  inspectCodexHooksConfig,
   inspectCodexMcpConfig,
+  resolveAntigravityHooksPath,
+  resolveAntigravityMcpConfigPath,
   resolveClaudeConfigPath,
   resolveClaudeSettingsPath,
   resolveClientTokenPath,
   resolveCodexConfigPath,
+  resolveCodexHooksPath,
   resolveDaemonPaths,
   resolveHomeDir,
   type TokenInspectionItem,
@@ -30,18 +36,21 @@ const DOCTOR_HELP = `Usage: mb doctor [options]
 
 Run local health diagnostics for Memory Box: Node.js version, Daemon UDS socket
 and 0600 permissions, SQLite WAL/FTS5 integrity (via UDS health when Daemon is
-running, respecting Invariant 1), 0600 client tokens, and Claude Code / Codex
-configuration status.
+running, respecting Invariant 1), 0600 client tokens, and Claude Code / Codex /
+Antigravity CLI configuration status.
 
 Options:
-      --base-dir <dir>          Memory Box base directory (default: ~/.memorybox)
-      --home <dir>              Home directory override (default: $HOME)
-      --claude-config <file>    Override Claude MCP config path (default: ~/.claude.json)
-      --claude-settings <file>  Override Claude settings path (default: ~/.claude/settings.json)
-      --codex-config <file>     Override Codex config path (default: ~/.codex/config.toml)
-      --strict                  Exit with non-zero status on warnings as well as failures
-      --json                    Print machine-readable JSON output
-  -h, --help                    Show this help message
+      --base-dir <dir>            Memory Box base directory (default: ~/.memorybox)
+      --home <dir>                Home directory override (default: $HOME)
+      --claude-config <file>      Override Claude MCP config path (default: ~/.claude.json)
+      --claude-settings <file>    Override Claude settings path (default: ~/.claude/settings.json)
+      --codex-config <file>       Override Codex config path (default: ~/.codex/config.toml)
+      --codex-hooks <file>        Override Codex hooks path (default: ~/.codex/hooks.json)
+      --antigravity-mcp <file>    Override Antigravity MCP config path (default: ~/.gemini/config/mcp_config.json)
+      --antigravity-hooks <file>  Override Antigravity hooks path (default: ~/.gemini/config/hooks.json)
+      --strict                    Exit with non-zero status on warnings as well as failures
+      --json                      Print machine-readable JSON output
+  -h, --help                      Show this help message
 `;
 
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
@@ -94,7 +103,7 @@ function formatDoctorHuman(checks: readonly DoctorCheckResult[], okOverall: bool
 
 function findTokenInspection(
   items: readonly TokenInspectionItem[],
-  clientKind: 'cli' | 'claude-code' | 'codex',
+  clientKind: ClientKind,
 ): TokenInspectionItem | undefined {
   return items.find((item) => item.clientKind === clientKind);
 }
@@ -112,6 +121,9 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
         'claude-config': { type: 'string' },
         'claude-settings': { type: 'string' },
         'codex-config': { type: 'string' },
+        'codex-hooks': { type: 'string' },
+        'antigravity-mcp': { type: 'string' },
+        'antigravity-hooks': { type: 'string' },
         strict: { type: 'boolean', default: false },
         json: { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
@@ -152,6 +164,21 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     io,
     homeDir,
     typeof values['codex-config'] === 'string' ? values['codex-config'] : undefined,
+  );
+  const codexHooksPath = resolveCodexHooksPath(
+    io,
+    homeDir,
+    typeof values['codex-hooks'] === 'string' ? values['codex-hooks'] : undefined,
+  );
+  const antigravityMcpPath = resolveAntigravityMcpConfigPath(
+    io,
+    homeDir,
+    typeof values['antigravity-mcp'] === 'string' ? values['antigravity-mcp'] : undefined,
+  );
+  const antigravityHooksPath = resolveAntigravityHooksPath(
+    io,
+    homeDir,
+    typeof values['antigravity-hooks'] === 'string' ? values['antigravity-hooks'] : undefined,
   );
 
   const checks: DoctorCheckResult[] = [];
@@ -202,14 +229,20 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     }
   }
 
-  // Inspect Claude & Codex config files early so token checks know which clients are connected.
+  // Inspect Claude, Codex & Antigravity config files early so token checks know which clients are connected.
   let claudeConfigRaw: string | null = null;
   let claudeSettingsRaw: string | null = null;
   let codexConfigRaw: string | null = null;
+  let codexHooksRaw: string | null = null;
+  let antigravityMcpRaw: string | null = null;
+  let antigravityHooksRaw: string | null = null;
   try {
     claudeConfigRaw = await readOptionalText(claudeConfigPath);
     claudeSettingsRaw = await readOptionalText(claudeSettingsPath);
     codexConfigRaw = await readOptionalText(codexConfigPath);
+    codexHooksRaw = await readOptionalText(codexHooksPath);
+    antigravityMcpRaw = await readOptionalText(antigravityMcpPath);
+    antigravityHooksRaw = await readOptionalText(antigravityHooksPath);
   } catch (cause) {
     checks.push({
       id: 'config_io',
@@ -220,19 +253,23 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
   }
 
   const claudeMcp = inspectClaudeMcpConfig(claudeConfigRaw);
-  const claudeHook = inspectClaudeStopHook(claudeSettingsRaw);
+  const claudeHook = inspectClaudeHooks(claudeSettingsRaw);
   const codexMcp = inspectCodexMcpConfig(codexConfigRaw);
+  const codexHook = inspectCodexHooksConfig(codexHooksRaw);
+  const antigravityMcp = inspectAntigravityMcpConfig(antigravityMcpRaw);
+  const antigravityHook = inspectAntigravityHooksConfig(antigravityHooksRaw);
 
   // 3. Tokens (0600 + store verification)
   const tokenInspection = await inspectClientTokens({
     tokenStorePath: daemonPaths.tokenStorePath,
     runDir: daemonPaths.runDir,
-    clients: ['cli', 'claude-code', 'codex'],
+    clients: ['cli', 'claude-code', 'codex', 'antigravity'],
   });
 
   const cliTokenInfo = findTokenInspection(tokenInspection.items, 'cli');
   const claudeTokenInfo = findTokenInspection(tokenInspection.items, 'claude-code');
   const codexTokenInfo = findTokenInspection(tokenInspection.items, 'codex');
+  const antigravityTokenInfo = findTokenInspection(tokenInspection.items, 'antigravity');
 
   const tokenFailures: string[] = [];
   const tokenWarnings: string[] = [];
@@ -247,9 +284,13 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     tokenFailures.push(`cli token invalid (${cliTokenInfo?.message ?? 'missing'})`);
   }
 
+  const anyAgentConnected =
+    claudeMcp.configured || codexMcp.configured || antigravityMcp.configured;
+
   for (const [label, info, isConfigured] of [
     ['claude-code', claudeTokenInfo, claudeMcp.configured],
     ['codex', codexTokenInfo, codexMcp.configured],
+    ['antigravity', antigravityTokenInfo, antigravityMcp.configured],
   ] as const) {
     if (info === undefined) {
       continue;
@@ -259,11 +300,20 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     } else if (isConfigured && !info.valid) {
       tokenFailures.push(`${label} token invalid (${info.message})`);
     } else if (!info.exists && !isConfigured) {
-      tokenWarnings.push(`${label} token not provisioned (client not connected)`);
+      if (!anyAgentConnected) {
+        tokenWarnings.push(`${label} token not provisioned (client not connected)`);
+      }
     } else if (info.exists && !info.valid) {
       tokenFailures.push(`${label} token invalid (${info.message})`);
     }
   }
+
+  const connectedTokenLabels = [
+    'cli',
+    ...(claudeMcp.configured ? ['claude-code'] : []),
+    ...(codexMcp.configured ? ['codex'] : []),
+    ...(antigravityMcp.configured ? ['antigravity'] : []),
+  ];
 
   checks.push({
     id: 'tokens',
@@ -274,7 +324,7 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
         ? tokenFailures.join('; ')
         : tokenWarnings.length > 0
           ? `Store OK (${tokenInspection.storeModeOctal ?? '0600'}); ${tokenWarnings.join('; ')}`
-          : `Store (${tokenInspection.storeModeOctal ?? '0600'}) and cli/claude-code/codex tokens valid`,
+          : `Store (${tokenInspection.storeModeOctal ?? '0600'}) and ${connectedTokenLabels.join('/')} tokens valid`,
     details: {
       store_path: daemonPaths.tokenStorePath,
       store_mode: tokenInspection.storeModeOctal,
@@ -450,8 +500,10 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     checks.push({
       id: 'claude_code',
       label: 'Claude Code config',
-      status: 'warn',
-      message: `Not connected in "${claudeConfigPath}" (run "mb connect --claude")`,
+      status: anyAgentConnected ? 'pass' : 'warn',
+      message: anyAgentConnected
+        ? `Not connected (optional — run "mb connect --claude" to enable)`
+        : `Not connected in "${claudeConfigPath}" (run "mb connect --claude")`,
       details: { config_path: claudeConfigPath, configured: false },
     });
   } else {
@@ -487,13 +539,15 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
       message:
         issues.length > 0
           ? issues.join('; ')
-          : `Connected in "${claudeConfigPath}" (Stop hook: ${claudeHook.configured ? 'installed' : 'not installed'})`,
+          : `Connected in "${claudeConfigPath}" (hooks: SessionStart=${claudeHook.sessionStartConfigured ? 'installed' : 'not installed'}, Stop=${claudeHook.stopConfigured ? 'installed' : 'not installed'})`,
       details: {
         config_path: claudeConfigPath,
         settings_path: claudeSettingsPath,
         command: claudeMcp.command,
         args: claudeMcp.args,
         hook_installed: claudeHook.configured,
+        session_start_hook_installed: claudeHook.sessionStartConfigured,
+        stop_hook_installed: claudeHook.stopConfigured,
       },
     });
   }
@@ -503,9 +557,11 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     checks.push({
       id: 'codex',
       label: 'OpenAI Codex config',
-      status: 'warn',
-      message: `Not connected in "${codexConfigPath}" (run "mb connect --codex")`,
-      details: { config_path: codexConfigPath, configured: false },
+      status: anyAgentConnected ? 'pass' : 'warn',
+      message: anyAgentConnected
+        ? `Not connected (optional — run "mb connect --codex" to enable)`
+        : `Not connected in "${codexConfigPath}" (run "mb connect --codex")`,
+      details: { config_path: codexConfigPath, hooks_path: codexHooksPath, configured: false },
     });
   } else {
     const issues: string[] = [];
@@ -529,16 +585,96 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     } else if (codexTokenInfo !== undefined && !codexTokenInfo.valid) {
       issues.push(`token invalid (${codexTokenInfo.message})`);
     }
+    if (codexHook.parseError !== null) {
+      issues.push(`hooks.json error: ${codexHook.parseError}`);
+    }
 
     checks.push({
       id: 'codex',
       label: 'OpenAI Codex config',
       status: issues.length > 0 ? 'fail' : 'pass',
-      message: issues.length > 0 ? issues.join('; ') : `Connected in "${codexConfigPath}"`,
+      message:
+        issues.length > 0
+          ? issues.join('; ')
+          : `Connected in "${codexConfigPath}" (hooks: SessionStart=${codexHook.sessionStartConfigured ? 'installed' : 'not installed'}, Stop=${codexHook.stopConfigured ? 'installed' : 'not installed'})`,
       details: {
         config_path: codexConfigPath,
+        hooks_path: codexHooksPath,
         command: codexMcp.command,
         args: codexMcp.args,
+        hook_installed: codexHook.configured,
+        session_start_hook_installed: codexHook.sessionStartConfigured,
+        stop_hook_installed: codexHook.stopConfigured,
+      },
+    });
+  }
+
+  // 8. Antigravity CLI configuration
+  if (antigravityMcp.parseError !== null) {
+    checks.push({
+      id: 'antigravity',
+      label: 'Antigravity CLI config',
+      status: 'fail',
+      message: antigravityMcp.parseError,
+      details: { config_path: antigravityMcpPath, hooks_path: antigravityHooksPath },
+    });
+  } else if (!antigravityMcp.configured) {
+    checks.push({
+      id: 'antigravity',
+      label: 'Antigravity CLI config',
+      status: anyAgentConnected ? 'pass' : 'warn',
+      message: anyAgentConnected
+        ? `Not connected (optional — run "mb connect --antigravity" to enable)`
+        : `Not connected in "${antigravityMcpPath}" (run "mb connect --antigravity")`,
+      details: {
+        config_path: antigravityMcpPath,
+        hooks_path: antigravityHooksPath,
+        configured: false,
+      },
+    });
+  } else {
+    const issues: string[] = [];
+    if (antigravityMcp.command === null || !(await fileExists(antigravityMcp.command))) {
+      issues.push(`command not found (${antigravityMcp.command ?? 'missing'})`);
+    }
+    const shimArg = antigravityMcp.args[0];
+    if (shimArg === undefined || !(await fileExists(shimArg))) {
+      issues.push(`mcp-shim not found (${shimArg ?? 'missing'})`);
+    }
+    const configuredSocket = antigravityMcp.env['MEMORYBOX_SOCKET_PATH'];
+    if (
+      configuredSocket !== undefined &&
+      path.resolve(configuredSocket) !== path.resolve(daemonPaths.socketPath)
+    ) {
+      issues.push(`socket mismatch (${configuredSocket} != ${daemonPaths.socketPath})`);
+    }
+    const configuredTokenFile = antigravityMcp.env['MEMORYBOX_TOKEN_FILE'];
+    if (configuredTokenFile === undefined || !(await fileExists(configuredTokenFile))) {
+      issues.push(`token file missing (${configuredTokenFile ?? 'unset'})`);
+    } else if (antigravityTokenInfo !== undefined && !antigravityTokenInfo.valid) {
+      issues.push(`token invalid (${antigravityTokenInfo.message})`);
+    }
+    if (antigravityHook.parseError !== null) {
+      issues.push(`hooks.json error: ${antigravityHook.parseError}`);
+    }
+
+    checks.push({
+      id: 'antigravity',
+      label: 'Antigravity CLI config',
+      status: issues.length > 0 ? 'fail' : 'pass',
+      message:
+        issues.length > 0
+          ? issues.join('; ')
+          : `Connected in "${antigravityMcpPath}" (hooks: SessionStart=${antigravityHook.sessionStartConfigured ? 'installed' : 'not installed'}, Stop=${antigravityHook.stopConfigured ? 'installed' : 'not installed'})`,
+      details: {
+        config_path: antigravityMcpPath,
+        hooks_path: antigravityHooksPath,
+        command: antigravityMcp.command,
+        args: antigravityMcp.args,
+        eager_tools: antigravityMcp.eagerTools,
+        hook_installed: antigravityHook.configured,
+        session_start_hook_installed: antigravityHook.sessionStartConfigured,
+        stop_hook_installed: antigravityHook.stopConfigured,
       },
     });
   }

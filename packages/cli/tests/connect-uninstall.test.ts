@@ -126,6 +126,7 @@ describe('mb connect & mb uninstall (isolated HOME)', () => {
     const claudePath = path.join(homeDir, '.claude.json');
     const claudeSettingsPath = path.join(homeDir, '.claude', 'settings.json');
     const codexPath = path.join(homeDir, '.codex', 'config.toml');
+    const codexHooksPath = path.join(homeDir, '.codex', 'hooks.json');
 
     const originalClaude = `${JSON.stringify(
       {
@@ -148,12 +149,22 @@ describe('mb connect & mb uninstall (isolated HOME)', () => {
       2,
     )}\n`;
     const originalCodex = `# Top comment must survive\nmodel = "o3"\nnotify = ["notify-send", "codex"]\n\n# Existing MCP server\n[mcp_servers.context7]\ncommand = "npx"\nargs = ["-y", "@upstash/context7-mcp"]\n`;
+    const originalCodexHooks = `${JSON.stringify(
+      {
+        hooks: {
+          Stop: [{ hooks: [{ type: 'command', command: 'echo codex-user-hook' }] }],
+        },
+      },
+      null,
+      2,
+    )}\n`;
 
     await fs.writeFile(claudePath, originalClaude, 'utf8');
     await fs.mkdir(path.dirname(claudeSettingsPath), { recursive: true });
     await fs.writeFile(claudeSettingsPath, originalSettings, 'utf8');
     await fs.mkdir(path.dirname(codexPath), { recursive: true });
     await fs.writeFile(codexPath, originalCodex, 'utf8');
+    await fs.writeFile(codexHooksPath, originalCodexHooks, 'utf8');
 
     // Also create a canonical personal vault note to prove uninstall NEVER deletes personal vault.
     const personalNotePath = path.join(homeDir, '.memorybox', 'personal', 'decision', 'keep-me.md');
@@ -178,7 +189,7 @@ describe('mb connect & mb uninstall (isolated HOME)', () => {
     if (backups.ok) {
       expect(backups.value).toHaveLength(1);
       const manifest = BackupManifestSchema.parse(backups.value[0]!.manifest);
-      expect(manifest.entries).toHaveLength(3);
+      expect(manifest.entries).toHaveLength(4);
       expect(manifest.entries.every((e) => e.existed && e.backup_rel_path !== null)).toBe(true);
     }
 
@@ -253,14 +264,19 @@ describe('mb connect & mb uninstall (isolated HOME)', () => {
     expect(await runCli(['uninstall', '--json'], uninstallRun.io)).toBe(EXIT_OK);
     const uninstallPayload = JSON.parse(uninstallRun.getStdout()) as {
       ok: boolean;
-      files: Array<{ action: string }>;
+      files: Array<{ target: string; action: string }>;
     };
     expect(uninstallPayload.ok).toBe(true);
-    expect(uninstallPayload.files.every((f) => f.action === 'restore_backup')).toBe(true);
+    expect(
+      uninstallPayload.files
+        .filter((f) => f.target === 'claude-code' || f.target === 'codex')
+        .every((f) => f.action === 'restore_backup'),
+    ).toBe(true);
 
     expect(await fs.readFile(claudePath, 'utf8')).toBe(originalClaude);
     expect(await fs.readFile(claudeSettingsPath, 'utf8')).toBe(originalSettings);
     expect(await fs.readFile(codexPath, 'utf8')).toBe(originalCodex);
+    expect(await fs.readFile(codexHooksPath, 'utf8')).toBe(originalCodexHooks);
     expect(await exists(personalNotePath)).toBe(true);
     expect(await exists(path.join(runDir, 'claude-code.token'))).toBe(false);
     expect(await exists(path.join(runDir, 'codex.token'))).toBe(false);

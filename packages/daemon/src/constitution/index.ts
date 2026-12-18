@@ -6,6 +6,7 @@ export {
 export {
   BEGIN_MARKER_PREFIX,
   END_MARKER,
+  MEMORYBOX_AGENT_USAGE_DIRECTIVE,
   assertNoReservedMarkers,
   formatBeginMarker,
   injectManagedBlock,

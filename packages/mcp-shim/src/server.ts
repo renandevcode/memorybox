@@ -100,7 +100,7 @@ export function createMcpShimServer(options: McpShimServerOptions): McpServer {
 
   server.tool(
     'memory_handoff',
-    'Record an explicit handoff summary and next steps for seamless Claude Code <-> Codex switching.',
+    'Record an explicit handoff summary and next steps for seamless Claude Code <-> Codex <-> Antigravity switching.',
     MemoryHandoffInputSchema.shape,
     async (args) => {
       const result = await client.memoryHandoff(args);

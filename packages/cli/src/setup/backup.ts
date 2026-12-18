@@ -11,7 +11,14 @@ import {
 } from '@memorybox/core';
 import { z } from 'zod';
 
-export const CONFIG_FILE_KINDS = ['claude-mcp', 'claude-settings', 'codex-config'] as const;
+export const CONFIG_FILE_KINDS = [
+  'claude-mcp',
+  'claude-settings',
+  'codex-config',
+  'codex-hooks',
+  'antigravity-mcp',
+  'antigravity-hooks',
+] as const;
 export const ConfigFileKindSchema = z.enum(CONFIG_FILE_KINDS);
 export type ConfigFileKind = z.infer<typeof ConfigFileKindSchema>;
 

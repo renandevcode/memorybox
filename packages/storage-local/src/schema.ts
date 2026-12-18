@@ -56,7 +56,7 @@ END;
 CREATE TABLE IF NOT EXISTS handoff_packets (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL,
-  agent_from TEXT NOT NULL CHECK (agent_from IN ('claude-code', 'codex')),
+  agent_from TEXT NOT NULL CHECK (agent_from IN ('claude-code', 'codex', 'antigravity')),
   branch TEXT NOT NULL,
   head_sha TEXT NOT NULL,
   diff_stat TEXT NOT NULL,

@@ -4,6 +4,7 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import {
   CliHandoffOutputSchema,
+  ContextBootstrapOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
   LintRepoOutputSchema,
@@ -21,6 +22,8 @@ import {
   ok,
   type CliHandoffInput,
   type CliHandoffOutput,
+  type ContextBootstrapInput,
+  type ContextBootstrapOutput,
   type DaemonHealthOutput,
   type DaemonMethod,
   type DaemonRequest,
@@ -500,4 +503,20 @@ export async function callDaemonSyncRun(
   timeoutMs = 30_000,
 ): Promise<Result<SyncRunOutput, CliUdsError>> {
   return sendDaemonRequest(socketPath, token, 'sync_run', params, SyncRunOutputSchema, timeoutMs);
+}
+
+export async function callDaemonContextBootstrap(
+  socketPath: string,
+  token: string,
+  params: ContextBootstrapInput,
+  timeoutMs = 3_500,
+): Promise<Result<ContextBootstrapOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'context_bootstrap',
+    params,
+    ContextBootstrapOutputSchema,
+    timeoutMs,
+  );
 }

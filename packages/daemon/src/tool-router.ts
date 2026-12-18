@@ -1602,11 +1602,11 @@ export class ToolRouter {
       );
     }
 
-    if (session.client_kind !== 'claude-code' && session.client_kind !== 'codex') {
+    if (session.client_kind === 'cli') {
       return err(
         new DaemonError(
           'FORBIDDEN',
-          `memory_handoff requires an authenticated agent session ("claude-code" or "codex"), got "${session.client_kind}"`,
+          `memory_handoff requires an authenticated agent session ("claude-code", "codex", or "antigravity"), got "${session.client_kind}"`,
         ),
       );
     }

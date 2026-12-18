@@ -3,23 +3,32 @@ import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import type { AgentKind, ClientKind } from '@memorybox/core';
 import {
+  buildAntigravityMcpServerEntry,
   buildClaudeMcpServerEntry,
+  buildClaudeSessionStartHookCommand,
   buildClaudeStopHookCommand,
+  buildMemoryBoxHookCommand,
   createBackupSnapshot,
   createUnifiedDiff,
   planTokenProvisioning,
   provisionClientTokens,
+  resolveAntigravityHooksPath,
+  resolveAntigravityMcpConfigPath,
   resolveClaudeConfigPath,
   resolveClaudeSettingsPath,
   resolveCliBinPath,
   resolveClientTokenPath,
   resolveCodexConfigPath,
+  resolveCodexHooksPath,
   resolveDaemonPaths,
   resolveDefaultUserId,
   resolveHomeDir,
   resolveShimBinPath,
+  upsertAntigravityHooksConfig,
+  upsertAntigravityMcpConfig,
+  upsertClaudeHooks,
   upsertClaudeMcpConfig,
-  upsertClaudeStopHook,
+  upsertCodexHooksConfig,
   upsertCodexMcpConfig,
   writeFileAtomic,
   type PlannedConfigWrite,
@@ -28,31 +37,37 @@ import {
 } from '../setup/index.js';
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from '../types.js';
 
-const CONNECT_HELP = `Usage: mb connect [--claude] [--codex] [options]
+const CONNECT_HELP = `Usage: mb connect [--claude] [--codex] [--antigravity] [--all] [options]
 
-Safely connect Claude Code and/or OpenAI Codex to the local Memory Box Daemon.
-Creates timestamped backups with a manifest in ~/.memorybox/backups/ before
-editing any existing file and provisions per-client 0600 authentication tokens.
+Safely connect Claude Code, OpenAI Codex, and/or Antigravity CLI (agy) to the
+local Memory Box Daemon. Creates timestamped backups with a manifest in
+~/.memorybox/backups/ before editing any existing file and provisions
+per-client 0600 authentication tokens.
 
 Targets (at least one required):
-      --claude                  Connect Claude Code (~/.claude.json + Stop hook)
-      --codex                   Connect OpenAI Codex (~/.codex/config.toml)
+      --claude                    Connect Claude Code (~/.claude.json + SessionStart/Stop hooks)
+      --codex                     Connect OpenAI Codex (~/.codex/config.toml + hooks.json)
+      --antigravity               Connect Antigravity CLI (~/.gemini/config/mcp_config.json + hooks.json)
+      --all                       Connect all 3 agents (--claude --codex --antigravity)
 
 Options:
-      --dry-run                 Show exact unified diffs without writing anything to disk
-      --no-hooks                Skip installing the additive Claude Code Stop hook
-      --rotate-tokens           Revoke and re-issue tokens even if valid tokens already exist
-      --user-id <id>            Local user identifier for token provenance
-      --base-dir <dir>          Memory Box base directory (default: ~/.memorybox)
-      --home <dir>              Home directory override (default: $HOME)
-      --claude-config <file>    Override Claude MCP config path (default: ~/.claude.json)
-      --claude-settings <file>  Override Claude settings path (default: ~/.claude/settings.json)
-      --codex-config <file>     Override Codex config path (default: ~/.codex/config.toml)
-      --node-bin <path>         Override Node.js executable path (default: current Node 22)
-      --shim-bin <path>         Override memorybox-mcp-shim entrypoint path
-      --cli-bin <path>          Override mb CLI entrypoint path (used in Claude hook)
-      --json                    Print machine-readable JSON output
-  -h, --help                    Show this help message
+      --dry-run                   Show exact unified diffs without writing anything to disk
+      --no-hooks                  Skip installing agent SessionStart/Stop hooks
+      --rotate-tokens             Revoke and re-issue tokens even if valid tokens already exist
+      --user-id <id>              Local user identifier for token provenance
+      --base-dir <dir>            Memory Box base directory (default: ~/.memorybox)
+      --home <dir>                Home directory override (default: $HOME)
+      --claude-config <file>      Override Claude MCP config path (default: ~/.claude.json)
+      --claude-settings <file>    Override Claude settings path (default: ~/.claude/settings.json)
+      --codex-config <file>       Override Codex config path (default: ~/.codex/config.toml)
+      --codex-hooks <file>        Override Codex hooks path (default: ~/.codex/hooks.json)
+      --antigravity-mcp <file>    Override Antigravity MCP config path (default: ~/.gemini/config/mcp_config.json)
+      --antigravity-hooks <file>  Override Antigravity hooks path (default: ~/.gemini/config/hooks.json)
+      --node-bin <path>           Override Node.js executable path (default: current Node 22)
+      --shim-bin <path>           Override memorybox-mcp-shim entrypoint path
+      --cli-bin <path>            Override mb CLI entrypoint path (used in agent hooks)
+      --json                      Print machine-readable JSON output
+  -h, --help                      Show this help message
 `;
 
 interface ReadFileState {
@@ -165,6 +180,8 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
       options: {
         claude: { type: 'boolean', default: false },
         codex: { type: 'boolean', default: false },
+        antigravity: { type: 'boolean', default: false },
+        all: { type: 'boolean', default: false },
         'dry-run': { type: 'boolean', default: false },
         'no-hooks': { type: 'boolean', default: false },
         'rotate-tokens': { type: 'boolean', default: false },
@@ -174,6 +191,9 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
         'claude-config': { type: 'string' },
         'claude-settings': { type: 'string' },
         'codex-config': { type: 'string' },
+        'codex-hooks': { type: 'string' },
+        'antigravity-mcp': { type: 'string' },
+        'antigravity-hooks': { type: 'string' },
         'node-bin': { type: 'string' },
         'shim-bin': { type: 'string' },
         'cli-bin': { type: 'string' },
@@ -195,8 +215,10 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
     return EXIT_OK;
   }
 
-  const connectClaude = values['claude'] === true;
-  const connectCodex = values['codex'] === true;
+  const connectAll = values['all'] === true;
+  const connectClaude = connectAll || values['claude'] === true;
+  const connectCodex = connectAll || values['codex'] === true;
+  const connectAntigravity = connectAll || values['antigravity'] === true;
   const dryRun = values['dry-run'] === true;
   const installHooks = values['no-hooks'] !== true;
   const rotateTokens = values['rotate-tokens'] === true;
@@ -209,9 +231,12 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
   if (connectCodex) {
     targets.push('codex');
   }
+  if (connectAntigravity) {
+    targets.push('antigravity');
+  }
 
   if (targets.length === 0) {
-    io.stderr('Specify at least one target: --claude and/or --codex.\n\n');
+    io.stderr('Specify at least one target: --claude, --codex, --antigravity, or --all.\n\n');
     io.stderr(CONNECT_HELP);
     return EXIT_USAGE;
   }
@@ -289,12 +314,20 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
           typeof values['claude-settings'] === 'string' ? values['claude-settings'] : undefined,
         );
         const settingsState = await readExistingFile(claudeSettingsPath);
-        const hookCmd = buildClaudeStopHookCommand({
+        const sessionStartCmd = buildClaudeSessionStartHookCommand({
           nodeBin,
           cliBin,
           baseDir: daemonPaths.baseDir,
         });
-        const updatedSettings = upsertClaudeStopHook(settingsState.content, hookCmd);
+        const stopCmd = buildClaudeStopHookCommand({
+          nodeBin,
+          cliBin,
+          baseDir: daemonPaths.baseDir,
+        });
+        const updatedSettings = upsertClaudeHooks(settingsState.content, {
+          sessionStartCommand: sessionStartCmd,
+          stopCommand: stopCmd,
+        });
         if (!updatedSettings.ok) {
           return emitError(
             io,
@@ -365,6 +398,151 @@ export async function runConnectCommand(args: readonly string[], io: CliIo): Pro
           afterContent: updatedCodex.value.content,
         }),
       });
+
+      if (installHooks) {
+        const codexHooksPath = resolveCodexHooksPath(
+          io,
+          homeDir,
+          typeof values['codex-hooks'] === 'string' ? values['codex-hooks'] : undefined,
+        );
+        const codexHooksState = await readExistingFile(codexHooksPath);
+        const updatedCodexHooks = upsertCodexHooksConfig(codexHooksState.content, {
+          sessionStartCommand: buildMemoryBoxHookCommand({
+            nodeBin,
+            cliBin,
+            baseDir: daemonPaths.baseDir,
+            event: 'session-start',
+            agent: 'codex',
+          }),
+          stopCommand: buildMemoryBoxHookCommand({
+            nodeBin,
+            cliBin,
+            baseDir: daemonPaths.baseDir,
+            event: 'stop',
+            agent: 'codex',
+          }),
+        });
+        if (!updatedCodexHooks.ok) {
+          return emitError(
+            io,
+            jsonOutput,
+            updatedCodexHooks.error.code,
+            updatedCodexHooks.error.message,
+          );
+        }
+
+        const codexHooksWrite: PlannedConfigWrite = {
+          target: 'codex',
+          kind: 'codex-hooks',
+          filePath: codexHooksPath,
+          existed: codexHooksState.existed,
+          beforeContent: codexHooksState.content,
+          afterContent: updatedCodexHooks.value.content,
+          originalMode: codexHooksState.mode,
+        };
+        previews.push({
+          write: codexHooksWrite,
+          changed: updatedCodexHooks.value.changed,
+          diff: createUnifiedDiff({
+            filePath: codexHooksPath,
+            beforeContent: codexHooksState.content,
+            afterContent: updatedCodexHooks.value.content,
+          }),
+        });
+      }
+    }
+
+    if (connectAntigravity) {
+      const agyMcpPath = resolveAntigravityMcpConfigPath(
+        io,
+        homeDir,
+        typeof values['antigravity-mcp'] === 'string' ? values['antigravity-mcp'] : undefined,
+      );
+      const agyMcpState = await readExistingFile(agyMcpPath);
+      const agyTokenFile = resolveClientTokenPath(daemonPaths.runDir, 'antigravity');
+      const agyEntry = buildAntigravityMcpServerEntry({
+        nodeBin,
+        shimBin,
+        baseDir: daemonPaths.baseDir,
+        socketPath: daemonPaths.socketPath,
+        tokenFilePath: agyTokenFile,
+      });
+
+      const updatedAgyMcp = upsertAntigravityMcpConfig(agyMcpState.content, agyEntry);
+      if (!updatedAgyMcp.ok) {
+        return emitError(io, jsonOutput, updatedAgyMcp.error.code, updatedAgyMcp.error.message);
+      }
+
+      const agyMcpWrite: PlannedConfigWrite = {
+        target: 'antigravity',
+        kind: 'antigravity-mcp',
+        filePath: agyMcpPath,
+        existed: agyMcpState.existed,
+        beforeContent: agyMcpState.content,
+        afterContent: updatedAgyMcp.value.content,
+        originalMode: agyMcpState.mode,
+      };
+      previews.push({
+        write: agyMcpWrite,
+        changed: updatedAgyMcp.value.changed,
+        diff: createUnifiedDiff({
+          filePath: agyMcpPath,
+          beforeContent: agyMcpState.content,
+          afterContent: updatedAgyMcp.value.content,
+        }),
+      });
+
+      if (installHooks) {
+        const agyHooksPath = resolveAntigravityHooksPath(
+          io,
+          homeDir,
+          typeof values['antigravity-hooks'] === 'string' ? values['antigravity-hooks'] : undefined,
+        );
+        const agyHooksState = await readExistingFile(agyHooksPath);
+        const updatedAgyHooks = upsertAntigravityHooksConfig(agyHooksState.content, {
+          sessionStartCommand: buildMemoryBoxHookCommand({
+            nodeBin,
+            cliBin,
+            baseDir: daemonPaths.baseDir,
+            event: 'session-start',
+            agent: 'antigravity',
+          }),
+          stopCommand: buildMemoryBoxHookCommand({
+            nodeBin,
+            cliBin,
+            baseDir: daemonPaths.baseDir,
+            event: 'stop',
+            agent: 'antigravity',
+          }),
+        });
+        if (!updatedAgyHooks.ok) {
+          return emitError(
+            io,
+            jsonOutput,
+            updatedAgyHooks.error.code,
+            updatedAgyHooks.error.message,
+          );
+        }
+
+        const agyHooksWrite: PlannedConfigWrite = {
+          target: 'antigravity',
+          kind: 'antigravity-hooks',
+          filePath: agyHooksPath,
+          existed: agyHooksState.existed,
+          beforeContent: agyHooksState.content,
+          afterContent: updatedAgyHooks.value.content,
+          originalMode: agyHooksState.mode,
+        };
+        previews.push({
+          write: agyHooksWrite,
+          changed: updatedAgyHooks.value.changed,
+          diff: createUnifiedDiff({
+            filePath: agyHooksPath,
+            beforeContent: agyHooksState.content,
+            afterContent: updatedAgyHooks.value.content,
+          }),
+        });
+      }
     }
   } catch (cause) {
     return emitError(

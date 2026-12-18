@@ -13,7 +13,7 @@ import { MemoryCardSchema, MemoryItemSchema } from './memory-item.js';
 import { BOOTSTRAP_MAX_TOKENS, MemoryReceiptSchema } from './memory-receipt.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema, ProvenanceSchema } from './provenance.js';
 
-export const CLIENT_KINDS = ['claude-code', 'codex', 'cli'] as const;
+export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli'] as const;
 export const ClientKindSchema = z.enum(CLIENT_KINDS);
 export type ClientKind = z.infer<typeof ClientKindSchema>;
 

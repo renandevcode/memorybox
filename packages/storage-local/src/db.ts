@@ -764,6 +764,53 @@ export class LocalDatabase {
     if (!receiptColumns.includes('handoff_id')) {
       this.db.exec('ALTER TABLE memory_receipts ADD COLUMN handoff_id TEXT');
     }
+
+    const handoffTableSql = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'handoff_packets'")
+      .get() as { sql: string | null } | undefined;
+    if (
+      handoffTableSql?.sql !== null &&
+      handoffTableSql?.sql !== undefined &&
+      !handoffTableSql.sql.includes("'antigravity'")
+    ) {
+      const migrateHandoffTable = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE handoff_packets_v2 (
+            id TEXT PRIMARY KEY,
+            repo_id TEXT NOT NULL,
+            agent_from TEXT NOT NULL CHECK (agent_from IN ('claude-code', 'codex', 'antigravity')),
+            branch TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            diff_stat TEXT NOT NULL,
+            modified_files_json TEXT NOT NULL,
+            failing_checks_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL,
+            next_steps_json TEXT NOT NULL DEFAULT '[]',
+            open_questions_json TEXT NOT NULL DEFAULT '[]',
+            blockers_json TEXT NOT NULL DEFAULT '[]',
+            checksum TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO handoff_packets_v2 (
+            id, repo_id, agent_from, branch, head_sha, diff_stat,
+            modified_files_json, failing_checks_json, summary,
+            next_steps_json, open_questions_json, blockers_json,
+            checksum, created_at
+          )
+          SELECT
+            id, repo_id, agent_from, branch, head_sha, diff_stat,
+            modified_files_json, failing_checks_json, summary,
+            next_steps_json, open_questions_json, blockers_json,
+            checksum, created_at
+          FROM handoff_packets;
+          DROP TABLE handoff_packets;
+          ALTER TABLE handoff_packets_v2 RENAME TO handoff_packets;
+          CREATE INDEX IF NOT EXISTS idx_handoff_repo_created
+            ON handoff_packets (repo_id, created_at DESC);
+        `);
+      });
+      migrateHandoffTable();
+    }
   }
 
   public getPragmaStatus(): SqlitePragmaStatus {

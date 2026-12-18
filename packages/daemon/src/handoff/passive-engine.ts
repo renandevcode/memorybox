@@ -4,8 +4,10 @@ import {
   HandoffPacketSchema,
   computeHandoffChecksum,
   err,
+  formatSecretScanSummary,
   generateUlid,
   ok,
+  scanFieldsForSecrets,
   type AgentKind,
   type HandoffPacket,
   type Result,
@@ -417,6 +419,26 @@ export class PassiveHandoffEngine {
       return err(
         new DaemonError('INTERNAL_ERROR', 'Constructed HandoffPacket failed validation', {
           details: { issues: validatedPacket.error.issues },
+        }),
+      );
+    }
+
+    // Defense-in-depth: block any secret in final handoff fields (including passive checks/diff/branch)
+    // before writing SQLite or .memorybox/HANDOFF.local.md.
+    const secretScan = scanFieldsForSecrets({
+      branch: validatedPacket.data.branch,
+      diff_stat: validatedPacket.data.diff_stat,
+      modified_files: validatedPacket.data.modified_files.join('\n'),
+      failing_checks: validatedPacket.data.failing_checks.join('\n'),
+      summary: validatedPacket.data.summary,
+      next_steps: validatedPacket.data.next_steps.join('\n'),
+      open_questions: validatedPacket.data.open_questions.join('\n'),
+      blockers: validatedPacket.data.blockers.join('\n'),
+    });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
         }),
       );
     }

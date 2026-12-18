@@ -5,13 +5,19 @@ import type { AgentKind, ClientKind } from '@memorybox/core';
 import {
   createUnifiedDiff,
   loadBackupManifest,
+  removeAntigravityHooksConfig,
+  removeAntigravityMcpConfig,
+  removeClaudeHooks,
   removeClaudeMcpConfig,
-  removeClaudeStopHook,
+  removeCodexHooksConfig,
   removeCodexMcpConfig,
+  resolveAntigravityHooksPath,
+  resolveAntigravityMcpConfigPath,
   resolveClaudeConfigPath,
   resolveClaudeSettingsPath,
   resolveClientTokenPath,
   resolveCodexConfigPath,
+  resolveCodexHooksPath,
   resolveDaemonPaths,
   resolveHomeDir,
   revokeClientTokens,
@@ -27,27 +33,31 @@ import { resolveCliToken } from '../uds-client.js';
 
 const UNINSTALL_HELP = `Usage: mb uninstall [options]
 
-Cleanly disconnect Memory Box from Claude Code and/or OpenAI Codex.
+Cleanly disconnect Memory Box from Claude Code, OpenAI Codex, and/or Antigravity CLI.
 Uses hybrid safe rollback by default: restores the exact byte-for-byte backup
 from ~/.memorybox/backups/ if the config file was not edited after "mb connect",
 or surgically removes only Memory Box entries when the user made later edits.
 NEVER deletes ~/.memorybox/personal/ or ~/.memorybox/backups/.
 
 Options:
-      --claude                  Uninstall Claude Code integration only
-      --codex                   Uninstall OpenAI Codex integration only
-      --dry-run                 Preview exact changes without writing or deleting anything
-      --restore-backup          Force full snapshot restore from ~/.memorybox/backups/
-      --backup-id <id>          Specific backup snapshot id to restore (implies --restore-backup)
-      --keep-tokens             Do not revoke or delete client token files
-      --stop-daemon             Stop the running Memory Box Daemon before revoking tokens
-      --base-dir <dir>          Memory Box base directory (default: ~/.memorybox)
-      --home <dir>              Home directory override (default: $HOME)
-      --claude-config <file>    Override Claude MCP config path (default: ~/.claude.json)
-      --claude-settings <file>  Override Claude settings path (default: ~/.claude/settings.json)
-      --codex-config <file>     Override Codex config path (default: ~/.codex/config.toml)
-      --json                    Print machine-readable JSON output
-  -h, --help                    Show this help message
+      --claude                    Uninstall Claude Code integration only
+      --codex                     Uninstall OpenAI Codex integration only
+      --antigravity               Uninstall Antigravity CLI integration only
+      --dry-run                   Preview exact changes without writing or deleting anything
+      --restore-backup            Force full snapshot restore from ~/.memorybox/backups/
+      --backup-id <id>            Specific backup snapshot id to restore (implies --restore-backup)
+      --keep-tokens               Do not revoke or delete client token files
+      --stop-daemon               Stop the running Memory Box Daemon before revoking tokens
+      --base-dir <dir>            Memory Box base directory (default: ~/.memorybox)
+      --home <dir>                Home directory override (default: $HOME)
+      --claude-config <file>      Override Claude MCP config path (default: ~/.claude.json)
+      --claude-settings <file>    Override Claude settings path (default: ~/.claude/settings.json)
+      --codex-config <file>       Override Codex config path (default: ~/.codex/config.toml)
+      --codex-hooks <file>        Override Codex hooks path (default: ~/.codex/hooks.json)
+      --antigravity-mcp <file>    Override Antigravity MCP config path (default: ~/.gemini/config/mcp_config.json)
+      --antigravity-hooks <file>  Override Antigravity hooks path (default: ~/.gemini/config/hooks.json)
+      --json                      Print machine-readable JSON output
+  -h, --help                      Show this help message
 `;
 
 type UninstallActionKind =
@@ -217,49 +227,34 @@ async function planFileUninstall(options: {
   }
 
   // Surgical removal preserving all user edits made after `mb connect`.
-  if (options.kind === 'claude-mcp') {
-    const removed = removeClaudeMcpConfig(current.content);
-    if (!removed.ok) {
-      return { ok: false, code: removed.error.code, message: removed.error.message };
-    }
-    if (!removed.value.removed) {
-      return {
-        ok: true,
-        step: {
-          target: options.target,
-          kind: options.kind,
-          filePath: options.filePath,
-          action: 'unchanged',
-          beforeContent: current.content,
-          afterContent: current.content,
-          restoreMode: current.mode,
-          diff: '',
-        },
-      };
-    }
-    const shouldDelete = entry?.existed === false && removed.value.isEmptyObject;
-    const afterContent = shouldDelete ? null : removed.value.content;
-    return {
-      ok: true,
-      step: {
-        target: options.target,
-        kind: options.kind,
-        filePath: options.filePath,
-        action: shouldDelete ? 'delete_created_file' : 'surgical_remove',
-        beforeContent: current.content,
-        afterContent,
-        restoreMode: current.mode,
-        diff: createUnifiedDiff({
-          filePath: options.filePath,
-          beforeContent: current.content,
-          afterContent,
-        }),
-      },
-    };
-  }
+  const jsonRemovers: Partial<
+    Record<
+      ConfigFileKind,
+      (raw: string) =>
+        | {
+            readonly ok: true;
+            readonly value: {
+              readonly content: string;
+              readonly removed: boolean;
+              readonly isEmptyObject: boolean;
+            };
+          }
+        | {
+            readonly ok: false;
+            readonly error: { readonly code: string; readonly message: string };
+          }
+    >
+  > = {
+    'claude-mcp': removeClaudeMcpConfig,
+    'claude-settings': removeClaudeHooks,
+    'codex-hooks': removeCodexHooksConfig,
+    'antigravity-mcp': removeAntigravityMcpConfig,
+    'antigravity-hooks': removeAntigravityHooksConfig,
+  };
 
-  if (options.kind === 'claude-settings') {
-    const removed = removeClaudeStopHook(current.content);
+  const jsonRemover = jsonRemovers[options.kind];
+  if (jsonRemover !== undefined) {
+    const removed = jsonRemover(current.content);
     if (!removed.ok) {
       return { ok: false, code: removed.error.code, message: removed.error.message };
     }
@@ -352,6 +347,7 @@ export async function runUninstallCommand(
       options: {
         claude: { type: 'boolean', default: false },
         codex: { type: 'boolean', default: false },
+        antigravity: { type: 'boolean', default: false },
         'dry-run': { type: 'boolean', default: false },
         'restore-backup': { type: 'boolean', default: false },
         'backup-id': { type: 'string' },
@@ -362,6 +358,9 @@ export async function runUninstallCommand(
         'claude-config': { type: 'string' },
         'claude-settings': { type: 'string' },
         'codex-config': { type: 'string' },
+        'codex-hooks': { type: 'string' },
+        'antigravity-mcp': { type: 'string' },
+        'antigravity-hooks': { type: 'string' },
         json: { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -389,9 +388,12 @@ export async function runUninstallCommand(
 
   const claudeFlag = values['claude'] === true;
   const codexFlag = values['codex'] === true;
-  const uninstallClaude = claudeFlag || !codexFlag;
-  const uninstallCodex = codexFlag || !claudeFlag;
-  const uninstallingAll = uninstallClaude && uninstallCodex;
+  const antigravityFlag = values['antigravity'] === true;
+  const anyExplicitFlag = claudeFlag || codexFlag || antigravityFlag;
+  const uninstallClaude = claudeFlag || !anyExplicitFlag;
+  const uninstallCodex = codexFlag || !anyExplicitFlag;
+  const uninstallAntigravity = antigravityFlag || !anyExplicitFlag;
+  const uninstallingAll = uninstallClaude && uninstallCodex && uninstallAntigravity;
 
   const targets: AgentKind[] = [];
   if (uninstallClaude) {
@@ -399,6 +401,9 @@ export async function runUninstallCommand(
   }
   if (uninstallCodex) {
     targets.push('codex');
+  }
+  if (uninstallAntigravity) {
+    targets.push('antigravity');
   }
 
   const homeFlag = typeof values['home'] === 'string' ? values['home'] : undefined;
@@ -454,6 +459,36 @@ export async function runUninstallCommand(
         io,
         homeDir,
         typeof values['codex-config'] === 'string' ? values['codex-config'] : undefined,
+      ),
+    });
+    fileTargets.push({
+      target: 'codex',
+      kind: 'codex-hooks',
+      filePath: resolveCodexHooksPath(
+        io,
+        homeDir,
+        typeof values['codex-hooks'] === 'string' ? values['codex-hooks'] : undefined,
+      ),
+    });
+  }
+
+  if (uninstallAntigravity) {
+    fileTargets.push({
+      target: 'antigravity',
+      kind: 'antigravity-mcp',
+      filePath: resolveAntigravityMcpConfigPath(
+        io,
+        homeDir,
+        typeof values['antigravity-mcp'] === 'string' ? values['antigravity-mcp'] : undefined,
+      ),
+    });
+    fileTargets.push({
+      target: 'antigravity',
+      kind: 'antigravity-hooks',
+      filePath: resolveAntigravityHooksPath(
+        io,
+        homeDir,
+        typeof values['antigravity-hooks'] === 'string' ? values['antigravity-hooks'] : undefined,
       ),
     });
   }

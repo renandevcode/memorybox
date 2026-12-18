@@ -34,6 +34,7 @@ export {
   DEFAULT_CONSTITUTION_MAX_TOKENS,
   DEFAULT_CONSTITUTION_TARGETS,
   END_MARKER,
+  MEMORYBOX_AGENT_USAGE_DIRECTIVE,
   assertNoReservedMarkers,
   compileConstitution,
   formatBeginMarker,
