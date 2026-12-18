@@ -1,0 +1,116 @@
+export const LOCAL_SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS memory_items (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT,
+  project_id TEXT,
+  scope TEXT NOT NULL CHECK (scope IN ('personal', 'project', 'org')),
+  epistemic_type TEXT NOT NULL CHECK (epistemic_type IN ('observation', 'proposal', 'decision', 'constraint', 'gotcha')),
+  lifecycle TEXT NOT NULL CHECK (lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
+  origin TEXT NOT NULL CHECK (origin IN ('human', 'agent')),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  body_md TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_to TEXT,
+  replaces_id TEXT,
+  related_paths_json TEXT NOT NULL DEFAULT '[]',
+  commit_sha TEXT,
+  provenance_json TEXT NOT NULL,
+  file_path TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  content_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_lookup
+  ON memory_items (scope, project_id, lifecycle, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+  id UNINDEXED,
+  title,
+  summary,
+  body_md,
+  related_paths_json,
+  content='memory_items',
+  content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
+  INSERT INTO memory_items_fts(rowid, id, title, summary, body_md, related_paths_json)
+  VALUES (new.rowid, new.id, new.title, new.summary, new.body_md, new.related_paths_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
+  INSERT INTO memory_items_fts(memory_items_fts, rowid, id, title, summary, body_md, related_paths_json)
+  VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.body_md, old.related_paths_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE ON memory_items BEGIN
+  INSERT INTO memory_items_fts(memory_items_fts, rowid, id, title, summary, body_md, related_paths_json)
+  VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.body_md, old.related_paths_json);
+  INSERT INTO memory_items_fts(rowid, id, title, summary, body_md, related_paths_json)
+  VALUES (new.rowid, new.id, new.title, new.summary, new.body_md, new.related_paths_json);
+END;
+
+CREATE TABLE IF NOT EXISTS handoff_packets (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  agent_from TEXT NOT NULL CHECK (agent_from IN ('claude-code', 'codex')),
+  branch TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  diff_stat TEXT NOT NULL,
+  modified_files_json TEXT NOT NULL,
+  failing_checks_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT NOT NULL,
+  next_steps_json TEXT NOT NULL DEFAULT '[]',
+  open_questions_json TEXT NOT NULL DEFAULT '[]',
+  blockers_json TEXT NOT NULL DEFAULT '[]',
+  checksum TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoff_repo_created
+  ON handoff_packets (repo_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_receipts (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  repo_id TEXT NOT NULL,
+  injected_item_ids_json TEXT NOT NULL,
+  token_count INTEGER NOT NULL,
+  bootstrap_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_receipts_repo_created
+  ON memory_receipts (repo_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  operation_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  expected_version INTEGER NOT NULL,
+  operation_type TEXT NOT NULL CHECK (operation_type IN ('PROPOSE_ITEM', 'SUPERSEDE_ITEM', 'SEND_NOTIFY', 'ACK_NOTIFY')),
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'failed_conflict', 'failed_unauthorized', 'acked')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lease_state (
+  tenant_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  acl_version INTEGER NOT NULL,
+  sync_cursor BIGINT NOT NULL DEFAULT 0,
+  lease_issued_at TEXT NOT NULL,
+  lease_expires_at TEXT NOT NULL,
+  last_seen_utc TEXT NOT NULL,
+  lease_signature TEXT NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0
+);
+`;

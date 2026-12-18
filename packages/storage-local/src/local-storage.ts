@@ -1,0 +1,199 @@
+import { performance } from 'node:perf_hooks';
+import {
+  err,
+  ok,
+  type HandoffPacket,
+  type MemoryCard,
+  type MemoryItem,
+  type MemoryReceipt,
+  type Result,
+} from '@memorybox/core';
+import {
+  LocalDatabase,
+  type ContestedFilter,
+  type IndexedPersonalEntry,
+  type MemorySearchQuery,
+  type ReadAccessFilter,
+  type SqlitePragmaStatus,
+} from './db.js';
+import { StorageError, type StorageErrorCode } from './errors.js';
+import { PersonalVault, type VaultWriteResult } from './personal-vault.js';
+
+export interface LocalStorageOptions {
+  readonly vaultDir: string;
+  readonly dbPath: string;
+}
+
+export interface ReindexOptions {
+  readonly strictHash?: boolean;
+  readonly failOnError?: boolean;
+}
+
+export interface ReindexFileError {
+  readonly relativePath: string;
+  readonly code: StorageErrorCode;
+  readonly message: string;
+}
+
+export interface ReindexReport {
+  readonly indexedCount: number;
+  readonly skippedCount: number;
+  readonly hashDriftFiles: readonly string[];
+  readonly errors: readonly ReindexFileError[];
+  readonly durationMs: number;
+}
+
+export class LocalStorage {
+  public readonly vault: PersonalVault;
+  public readonly db: LocalDatabase;
+
+  private constructor(vault: PersonalVault, db: LocalDatabase) {
+    this.vault = vault;
+    this.db = db;
+  }
+
+  public static open(options: LocalStorageOptions): Result<LocalStorage, StorageError> {
+    const dbResult = LocalDatabase.open(options.dbPath);
+    if (!dbResult.ok) {
+      return dbResult;
+    }
+
+    const vault = new PersonalVault(options.vaultDir);
+    return ok(new LocalStorage(vault, dbResult.value));
+  }
+
+  public getPragmaStatus(): SqlitePragmaStatus {
+    return this.db.getPragmaStatus();
+  }
+
+  public async savePersonalItem(item: MemoryItem): Promise<Result<VaultWriteResult, StorageError>> {
+    if (item.scope !== 'personal' || item.tenant_id !== null) {
+      return err(
+        new StorageError(
+          'SCOPE_VIOLATION',
+          'savePersonalItem only accepts items with scope="personal" and tenant_id=null',
+          { details: { id: item.id, scope: item.scope, tenant_id: item.tenant_id } },
+        ),
+      );
+    }
+
+    const existingPathResult = this.db.getFilePathById(item.id);
+    if (!existingPathResult.ok) {
+      return existingPathResult;
+    }
+
+    // Invariant 2: write canonical Markdown first, then update derived SQLite index.
+    const written = await this.vault.writeItem(item, existingPathResult.value);
+    if (!written.ok) {
+      return written;
+    }
+
+    const indexed = this.db.upsertMemoryItem(written.value.item, written.value.relativePath);
+    if (!indexed.ok) {
+      return indexed;
+    }
+
+    return written;
+  }
+
+  public upsertIndexedItem(
+    item: MemoryItem,
+    filePath: string | null = null,
+  ): Result<void, StorageError> {
+    return this.db.upsertMemoryItem(item, filePath);
+  }
+
+  public getById(id: string, access: ReadAccessFilter): Result<MemoryItem | null, StorageError> {
+    return this.db.getMemoryItemById(id, access);
+  }
+
+  public search(query: MemorySearchQuery): Result<MemoryCard[], StorageError> {
+    return this.db.searchMemoryCards(query);
+  }
+
+  public listContested(filter: ContestedFilter): Result<MemoryCard[], StorageError> {
+    return this.db.listContestedItems(filter);
+  }
+
+  public async reindex(options: ReindexOptions = {}): Promise<Result<ReindexReport, StorageError>> {
+    const startedAt = performance.now();
+
+    const filesResult = await this.vault.listMarkdownFiles();
+    if (!filesResult.ok) {
+      return filesResult;
+    }
+
+    const validEntries: IndexedPersonalEntry[] = [];
+    const hashDriftFiles: string[] = [];
+    const errors: ReindexFileError[] = [];
+
+    for (const relativePath of filesResult.value) {
+      const readResult = await this.vault.readItem(relativePath, {
+        strictHash: options.strictHash,
+      });
+
+      if (!readResult.ok) {
+        errors.push({
+          relativePath,
+          code: readResult.error.code,
+          message: readResult.error.message,
+        });
+        continue;
+      }
+
+      if (readResult.value.hashDrift) {
+        hashDriftFiles.push(relativePath);
+      }
+
+      validEntries.push({
+        item: readResult.value.item,
+        relativePath: readResult.value.relativePath,
+      });
+    }
+
+    if (options.failOnError === true && errors.length > 0) {
+      return err(
+        new StorageError(
+          'MARKDOWN_VALIDATION_ERROR',
+          `Reindex aborted because ${errors.length} Markdown file(s) failed validation`,
+          { details: { errors } },
+        ),
+      );
+    }
+
+    const replaceResult = this.db.replacePersonalItemsTransaction(validEntries);
+    if (!replaceResult.ok) {
+      return replaceResult;
+    }
+
+    const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+
+    return ok({
+      indexedCount: replaceResult.value,
+      skippedCount: errors.length,
+      hashDriftFiles,
+      errors,
+      durationMs,
+    });
+  }
+
+  public saveHandoffPacket(packet: HandoffPacket): Result<void, StorageError> {
+    return this.db.saveHandoffPacket(packet);
+  }
+
+  public getLatestHandoffPacket(repoId: string): Result<HandoffPacket | null, StorageError> {
+    return this.db.getLatestHandoffPacket(repoId);
+  }
+
+  public saveMemoryReceipt(receipt: MemoryReceipt): Result<void, StorageError> {
+    return this.db.saveMemoryReceipt(receipt);
+  }
+
+  public getLatestMemoryReceipt(repoId: string): Result<MemoryReceipt | null, StorageError> {
+    return this.db.getLatestMemoryReceipt(repoId);
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+}
