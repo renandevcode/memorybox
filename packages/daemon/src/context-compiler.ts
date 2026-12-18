@@ -251,6 +251,9 @@ function formatContestedCardAlert(card: MemoryCard): string {
 }
 
 function isPacketNewerThanReceipt(packet: HandoffPacket, receipt: MemoryReceipt): boolean {
+  if (receipt.handoff_id === packet.id) {
+    return false;
+  }
   if (packet.created_at > receipt.created_at) {
     return true;
   }

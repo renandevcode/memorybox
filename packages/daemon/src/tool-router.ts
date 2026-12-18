@@ -153,6 +153,7 @@ export class ToolRouter {
     this.passiveHandoffEngine = new PassiveHandoffEngine({
       storage: options.storage,
       metadataProvider: handoffMetadataProvider,
+      now: this.now,
     });
     this.contextCompiler = new ContextCompiler({
       storage: options.storage,

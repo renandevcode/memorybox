@@ -32,6 +32,7 @@ const PASSIVE_SUMMARY_PREFIX = 'Passive handoff on branch "';
 export interface PassiveHandoffEngineOptions {
   readonly storage: LocalStorage;
   readonly metadataProvider?: HandoffMetadataProvider;
+  readonly now?: () => Date;
 }
 
 export interface ExplicitHandoffCaptureInput {
@@ -149,10 +150,12 @@ async function isExistingDirectory(dirPath: string): Promise<boolean> {
 export class PassiveHandoffEngine {
   private readonly storage: LocalStorage;
   private readonly metadataProvider: HandoffMetadataProvider;
+  private readonly now: () => Date;
 
   public constructor(options: PassiveHandoffEngineOptions) {
     this.storage = options.storage;
     this.metadataProvider = options.metadataProvider ?? new GitHandoffMetadataProvider();
+    this.now = options.now ?? (() => new Date());
   }
 
   public async extractMetadata(repoPath: string | null): Promise<ExtractedBootstrapState> {
@@ -375,7 +378,7 @@ export class PassiveHandoffEngine {
     readonly mode: 'passive' | 'explicit';
     readonly writeFile: boolean;
   }): Promise<Result<HandoffCaptureResult, DaemonError>> {
-    const now = new Date().toISOString();
+    const now = this.now().toISOString();
     const id = generateUlid();
 
     const checksum = computeHandoffChecksum({
