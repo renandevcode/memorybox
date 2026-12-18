@@ -26,10 +26,12 @@ import {
   type ReviewQueueItem,
   type ReviewQueueLifecycle,
   type Scope,
+  type SyncOperationType,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
 import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
 import { LOCAL_SCHEMA_DDL } from './schema.js';
+import { validateTenantId, type LeaseStateRecord } from './security/index.js';
 
 const require = createRequire(import.meta.url);
 const DatabaseConstructor = require('better-sqlite3') as typeof BetterSqlite3;
@@ -187,6 +189,52 @@ export interface IndexedPersonalEntry {
   readonly relativePath: string;
 }
 
+export type SyncOutboxStatus =
+  'pending' | 'sending' | 'failed_conflict' | 'failed_unauthorized' | 'acked';
+
+export interface SyncOutboxRecord {
+  readonly operation_id: string;
+  readonly tenant_id: string;
+  readonly entity_id: string;
+  readonly expected_version: number;
+  readonly operation_type: SyncOperationType;
+  readonly payload: Record<string, unknown>;
+  readonly status: SyncOutboxStatus;
+  readonly attempts: number;
+  readonly last_error: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface EnqueueOutboxInput {
+  readonly operation_id?: string;
+  readonly tenant_id: string;
+  readonly entity_id: string;
+  readonly expected_version: number;
+  readonly operation_type: SyncOperationType;
+  readonly payload: Record<string, unknown>;
+  readonly now?: string;
+}
+
+export interface UpdateOutboxStatusOptions {
+  readonly incrementAttempts?: boolean;
+  readonly lastError?: string | null;
+  readonly updatedAt?: string;
+}
+
+export interface PurgeTenantRecordsOptions {
+  readonly userId?: string;
+  readonly deviceId?: string;
+  readonly now?: string;
+}
+
+export interface PurgeTenantRecordsReport {
+  readonly deletedItems: number;
+  readonly deletedAuditEvents: number;
+  readonly deletedOutboxOps: number;
+  readonly leaseMarkedRevoked: boolean;
+}
+
 interface MemoryItemRow {
   id: string;
   tenant_id: string | null;
@@ -283,6 +331,33 @@ interface ReviewAuditEventRow {
   new_lifecycle: string;
   reason: string | null;
   created_at: string;
+}
+
+interface LeaseStateRow {
+  tenant_id: string;
+  user_id: string;
+  device_id: string;
+  acl_version: number;
+  sync_cursor: number;
+  lease_issued_at: string;
+  lease_expires_at: string;
+  last_seen_utc: string;
+  lease_signature: string;
+  revoked: number;
+}
+
+interface SyncOutboxRow {
+  operation_id: string;
+  tenant_id: string;
+  entity_id: string;
+  expected_version: number;
+  operation_type: string;
+  payload_json: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 function buildScopeTenantWhereClause(
@@ -2353,6 +2428,471 @@ export class LocalDatabase {
         new StorageError('SQLITE_ERROR', `Failed to list review audit events for "${itemId}"`, {
           cause,
         }),
+      );
+    }
+  }
+
+  public getLeaseState(tenantId: string): Result<LeaseStateRecord | null, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM lease_state WHERE tenant_id = ? LIMIT 1')
+        .get(validTenant.value) as LeaseStateRow | undefined;
+
+      if (row === undefined) {
+        return ok(null);
+      }
+
+      return ok({
+        tenant_id: row.tenant_id,
+        user_id: row.user_id,
+        device_id: row.device_id,
+        acl_version: Number(row.acl_version),
+        sync_cursor: Number(row.sync_cursor),
+        lease_issued_at: row.lease_issued_at,
+        lease_expires_at: row.lease_expires_at,
+        last_seen_utc: row.last_seen_utc,
+        lease_signature: row.lease_signature,
+        revoked: Number(row.revoked),
+      });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to read lease_state for "${tenantId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public listLeaseStates(): Result<LeaseStateRecord[], StorageError> {
+    try {
+      const rows = this.db
+        .prepare('SELECT * FROM lease_state ORDER BY tenant_id ASC')
+        .all() as LeaseStateRow[];
+      return ok(
+        rows.map((row) => ({
+          tenant_id: row.tenant_id,
+          user_id: row.user_id,
+          device_id: row.device_id,
+          acl_version: Number(row.acl_version),
+          sync_cursor: Number(row.sync_cursor),
+          lease_issued_at: row.lease_issued_at,
+          lease_expires_at: row.lease_expires_at,
+          last_seen_utc: row.last_seen_utc,
+          lease_signature: row.lease_signature,
+          revoked: Number(row.revoked),
+        })),
+      );
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to list lease_state rows', { cause }));
+    }
+  }
+
+  public upsertLeaseState(record: LeaseStateRecord): Result<void, StorageError> {
+    const validTenant = validateTenantId(record.tenant_id);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO lease_state (
+            tenant_id, user_id, device_id, acl_version, sync_cursor,
+            lease_issued_at, lease_expires_at, last_seen_utc, lease_signature, revoked
+          ) VALUES (
+            @tenant_id, @user_id, @device_id, @acl_version, @sync_cursor,
+            @lease_issued_at, @lease_expires_at, @last_seen_utc, @lease_signature, @revoked
+          )
+          ON CONFLICT(tenant_id) DO UPDATE SET
+            user_id = excluded.user_id,
+            device_id = excluded.device_id,
+            acl_version = excluded.acl_version,
+            sync_cursor = excluded.sync_cursor,
+            lease_issued_at = excluded.lease_issued_at,
+            lease_expires_at = excluded.lease_expires_at,
+            last_seen_utc = excluded.last_seen_utc,
+            lease_signature = excluded.lease_signature,
+            revoked = excluded.revoked`,
+        )
+        .run({
+          tenant_id: validTenant.value,
+          user_id: record.user_id,
+          device_id: record.device_id,
+          acl_version: record.acl_version,
+          sync_cursor: record.sync_cursor,
+          lease_issued_at: record.lease_issued_at,
+          lease_expires_at: record.lease_expires_at,
+          last_seen_utc: record.last_seen_utc,
+          lease_signature: record.lease_signature,
+          revoked: record.revoked,
+        });
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to upsert lease_state for "${record.tenant_id}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public updateLeaseLastSeenUtc(tenantId: string, lastSeenUtc: string): Result<void, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    const newMs = Date.parse(lastSeenUtc);
+    if (Number.isNaN(newMs)) {
+      return err(
+        new StorageError('INVALID_QUERY', 'lastSeenUtc must be a valid ISO-8601 UTC date'),
+      );
+    }
+
+    try {
+      const existing = this.db
+        .prepare('SELECT last_seen_utc FROM lease_state WHERE tenant_id = ? LIMIT 1')
+        .get(validTenant.value) as { last_seen_utc: string } | undefined;
+
+      if (existing === undefined) {
+        return ok(undefined);
+      }
+
+      const existingMs = Date.parse(existing.last_seen_utc);
+      if (!Number.isNaN(existingMs) && newMs <= existingMs) {
+        return ok(undefined);
+      }
+
+      this.db
+        .prepare('UPDATE lease_state SET last_seen_utc = ? WHERE tenant_id = ?')
+        .run(lastSeenUtc, validTenant.value);
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to update last_seen_utc for "${tenantId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public markLeaseRevoked(
+    tenantId: string,
+    options: PurgeTenantRecordsOptions = {},
+  ): Result<boolean, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const updated = this.db
+        .prepare('UPDATE lease_state SET revoked = 1, sync_cursor = 0 WHERE tenant_id = ?')
+        .run(validTenant.value);
+
+      if (updated.changes > 0) {
+        return ok(true);
+      }
+
+      const nowIso = options.now ?? new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO lease_state (
+            tenant_id, user_id, device_id, acl_version, sync_cursor,
+            lease_issued_at, lease_expires_at, last_seen_utc, lease_signature, revoked
+          ) VALUES (?, ?, ?, 0, 0, ?, ?, ?, '', 1)`,
+        )
+        .run(
+          validTenant.value,
+          options.userId ?? 'unknown',
+          options.deviceId ?? 'unknown',
+          nowIso,
+          nowIso,
+          nowIso,
+        );
+      return ok(true);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to mark lease_state revoked for "${tenantId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public enqueueOutboxOperation(input: EnqueueOutboxInput): Result<SyncOutboxRecord, StorageError> {
+    const validTenant = validateTenantId(input.tenant_id);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    const operationId = input.operation_id ?? generateUlid();
+    const nowIso = input.now ?? new Date().toISOString();
+
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO sync_outbox (
+            operation_id, tenant_id, entity_id, expected_version, operation_type,
+            payload_json, status, attempts, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?)`,
+        )
+        .run(
+          operationId,
+          validTenant.value,
+          input.entity_id,
+          input.expected_version,
+          input.operation_type,
+          JSON.stringify(input.payload),
+          nowIso,
+          nowIso,
+        );
+
+      return ok({
+        operation_id: operationId,
+        tenant_id: validTenant.value,
+        entity_id: input.entity_id,
+        expected_version: input.expected_version,
+        operation_type: input.operation_type,
+        payload: input.payload,
+        status: 'pending',
+        attempts: 0,
+        last_error: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `Failed to enqueue sync_outbox operation "${operationId}"`,
+          {
+            cause,
+          },
+        ),
+      );
+    }
+  }
+
+  private mapOutboxRow(row: SyncOutboxRow): Result<SyncOutboxRecord, StorageError> {
+    const parsedPayload = parseJsonColumn(row.payload_json, 'payload_json');
+    if (!parsedPayload.ok) {
+      return parsedPayload;
+    }
+    if (
+      typeof parsedPayload.value !== 'object' ||
+      parsedPayload.value === null ||
+      Array.isArray(parsedPayload.value)
+    ) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `sync_outbox "${row.operation_id}" payload_json must be a JSON object`,
+        ),
+      );
+    }
+    return ok({
+      operation_id: row.operation_id,
+      tenant_id: row.tenant_id,
+      entity_id: row.entity_id,
+      expected_version: Number(row.expected_version),
+      operation_type: row.operation_type as SyncOperationType,
+      payload: parsedPayload.value as Record<string, unknown>,
+      status: row.status as SyncOutboxStatus,
+      attempts: Number(row.attempts),
+      last_error: row.last_error,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  public listPendingOutboxOperations(
+    tenantId: string,
+    limit = 200,
+  ): Result<SyncOutboxRecord[], StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM sync_outbox
+           WHERE tenant_id = ?
+             AND status IN ('pending', 'sending')
+           ORDER BY created_at ASC, operation_id ASC
+           LIMIT ?`,
+        )
+        .all(validTenant.value, limit) as SyncOutboxRow[];
+
+      const records: SyncOutboxRecord[] = [];
+      for (const row of rows) {
+        const mapped = this.mapOutboxRow(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        records.push(mapped.value);
+      }
+      return ok(records);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to list pending sync_outbox for "${tenantId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public listOutboxOperations(tenantId: string): Result<SyncOutboxRecord[], StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM sync_outbox
+           WHERE tenant_id = ?
+           ORDER BY created_at ASC, operation_id ASC`,
+        )
+        .all(validTenant.value) as SyncOutboxRow[];
+
+      const records: SyncOutboxRecord[] = [];
+      for (const row of rows) {
+        const mapped = this.mapOutboxRow(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        records.push(mapped.value);
+      }
+      return ok(records);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to list sync_outbox for "${tenantId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public updateOutboxStatus(
+    operationId: string,
+    status: SyncOutboxStatus,
+    options: UpdateOutboxStatusOptions = {},
+  ): Result<boolean, StorageError> {
+    const updatedAt = options.updatedAt ?? new Date().toISOString();
+    const incrementAttempts = options.incrementAttempts === true ? 1 : 0;
+
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE sync_outbox
+           SET status = ?,
+               attempts = attempts + ?,
+               last_error = ?,
+               updated_at = ?
+           WHERE operation_id = ?`,
+        )
+        .run(status, incrementAttempts, options.lastError ?? null, updatedAt, operationId);
+
+      return ok(res.changes > 0);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to update sync_outbox "${operationId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Atomically purges all corporate SQLite records for `tenantId` (`scope IN ('project', 'org')`),
+   * clears its outbox, and marks `lease_state.revoked = 1`.
+   * NEVER touches `scope = 'personal'` or `tenant_id IS NULL`.
+   */
+  public purgeTenantRecords(
+    tenantId: string,
+    options: PurgeTenantRecordsOptions = {},
+  ): Result<PurgeTenantRecordsReport, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    const nowIso = options.now ?? new Date().toISOString();
+    const runTx = this.db.transaction((): PurgeTenantRecordsReport => {
+      const auditDel = this.db
+        .prepare(
+          `DELETE FROM memory_review_audit
+           WHERE item_id IN (
+             SELECT id FROM memory_items
+             WHERE tenant_id = ? AND scope IN ('project', 'org')
+           )`,
+        )
+        .run(validTenant.value);
+
+      const itemsDel = this.db
+        .prepare("DELETE FROM memory_items WHERE tenant_id = ? AND scope IN ('project', 'org')")
+        .run(validTenant.value);
+
+      const outboxDel = this.db
+        .prepare('DELETE FROM sync_outbox WHERE tenant_id = ?')
+        .run(validTenant.value);
+
+      const leaseUpdated = this.db
+        .prepare('UPDATE lease_state SET revoked = 1, sync_cursor = 0 WHERE tenant_id = ?')
+        .run(validTenant.value);
+
+      if (leaseUpdated.changes === 0) {
+        this.db
+          .prepare(
+            `INSERT INTO lease_state (
+              tenant_id, user_id, device_id, acl_version, sync_cursor,
+              lease_issued_at, lease_expires_at, last_seen_utc, lease_signature, revoked
+            ) VALUES (?, ?, ?, 0, 0, ?, ?, ?, '', 1)`,
+          )
+          .run(
+            validTenant.value,
+            options.userId ?? 'unknown',
+            options.deviceId ?? 'unknown',
+            nowIso,
+            nowIso,
+            nowIso,
+          );
+      }
+
+      return {
+        deletedItems: itemsDel.changes,
+        deletedAuditEvents: auditDel.changes,
+        deletedOutboxOps: outboxDel.changes,
+        leaseMarkedRevoked: true,
+      };
+    });
+
+    try {
+      const report = runTx();
+      try {
+        this.db.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Best-effort WAL truncation; ignore if busy or in-memory.
+      }
+      return ok(report);
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `Failed to purge SQLite records for tenant "${tenantId}"`,
+          {
+            cause,
+          },
+        ),
       );
     }
   }

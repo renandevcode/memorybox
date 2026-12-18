@@ -17,10 +17,13 @@ import {
   type ApproveMemoryItemResult,
   type BootstrapActiveCard,
   type ContestedFilter,
+  type EnqueueOutboxInput,
   type IndexedPersonalEntry,
   type InvalidatedItemsFilter,
   type InvalidatedMemoryRef,
   type MemorySearchQuery,
+  type PurgeTenantRecordsOptions,
+  type PurgeTenantRecordsReport,
   type ReadAccessFilter,
   type ReceiptAuditAccessFilter,
   type RecentActiveCardsFilter,
@@ -30,9 +33,13 @@ import {
   type ReviewQueueFilter,
   type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
+  type SyncOutboxRecord,
+  type SyncOutboxStatus,
+  type UpdateOutboxStatusOptions,
 } from './db.js';
 import { StorageError, type StorageErrorCode } from './errors.js';
 import { PersonalVault, type VaultWriteResult } from './personal-vault.js';
+import type { LeaseStateRecord, LeaseStateRepository } from './security/index.js';
 
 export interface LocalStorageOptions {
   readonly vaultDir: string;
@@ -58,7 +65,7 @@ export interface ReindexReport {
   readonly durationMs: number;
 }
 
-export class LocalStorage {
+export class LocalStorage implements LeaseStateRepository {
   public readonly vault: PersonalVault;
   public readonly db: LocalDatabase;
 
@@ -275,6 +282,59 @@ export class LocalStorage {
     access: ReceiptAuditAccessFilter,
   ): Result<Map<string, MemoryItem>, StorageError> {
     return this.db.getItemsForReceiptAudit(ids, access);
+  }
+
+  public getLeaseState(tenantId: string): Result<LeaseStateRecord | null, StorageError> {
+    return this.db.getLeaseState(tenantId);
+  }
+
+  public listLeaseStates(): Result<LeaseStateRecord[], StorageError> {
+    return this.db.listLeaseStates();
+  }
+
+  public upsertLeaseState(record: LeaseStateRecord): Result<void, StorageError> {
+    return this.db.upsertLeaseState(record);
+  }
+
+  public updateLeaseLastSeenUtc(tenantId: string, lastSeenUtc: string): Result<void, StorageError> {
+    return this.db.updateLeaseLastSeenUtc(tenantId, lastSeenUtc);
+  }
+
+  public markLeaseRevoked(
+    tenantId: string,
+    options?: PurgeTenantRecordsOptions,
+  ): Result<boolean, StorageError> {
+    return this.db.markLeaseRevoked(tenantId, options);
+  }
+
+  public enqueueOutboxOperation(input: EnqueueOutboxInput): Result<SyncOutboxRecord, StorageError> {
+    return this.db.enqueueOutboxOperation(input);
+  }
+
+  public listPendingOutboxOperations(
+    tenantId: string,
+    limit?: number,
+  ): Result<SyncOutboxRecord[], StorageError> {
+    return this.db.listPendingOutboxOperations(tenantId, limit);
+  }
+
+  public listOutboxOperations(tenantId: string): Result<SyncOutboxRecord[], StorageError> {
+    return this.db.listOutboxOperations(tenantId);
+  }
+
+  public updateOutboxStatus(
+    operationId: string,
+    status: SyncOutboxStatus,
+    options?: UpdateOutboxStatusOptions,
+  ): Result<boolean, StorageError> {
+    return this.db.updateOutboxStatus(operationId, status, options);
+  }
+
+  public purgeTenantRecords(
+    tenantId: string,
+    options?: PurgeTenantRecordsOptions,
+  ): Result<PurgeTenantRecordsReport, StorageError> {
+    return this.db.purgeTenantRecords(tenantId, options);
   }
 
   public close(): void {

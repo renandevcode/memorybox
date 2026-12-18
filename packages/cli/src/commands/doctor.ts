@@ -1,7 +1,14 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
-import { LocalStorage, PersonalVault } from '@memorybox/storage-local';
+import type { LeaseStatusSummary } from '@memorybox/core';
+import { loadSyncConfig } from '@memorybox/daemon';
+import {
+  LocalStorage,
+  PersonalVault,
+  isFileKeyStoreOptIn,
+  summarizeLeaseState,
+} from '@memorybox/storage-local';
 import {
   getDaemonStatus,
   inspectClaudeMcpConfig,
@@ -536,17 +543,123 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
     });
   }
 
-  // 8. Corporate cache / lease status (Sprint 1 = local-only)
+  // 8. Corporate cache & 7-day Ed25519 lease status
   const cacheExists = await fileExists(daemonPaths.cacheDir);
-  checks.push({
-    id: 'corporate_lease',
-    label: 'Corporate lease & cache',
-    status: 'pass',
-    message: cacheExists
-      ? `Cache directory present at "${daemonPaths.cacheDir}" (Sync Hub lease activates in Sprint 3)`
-      : 'Local-only mode (no corporate tenant configured; personal vault operates offline indefinitely)',
-    details: { cache_dir: daemonPaths.cacheDir, local_only: true },
-  });
+  let leaseSummaries: LeaseStatusSummary[] = [];
+  let leaseInspectionMode: 'daemon-uds' | 'offline' = 'offline';
+  let fileKeyStoreActive = isFileKeyStoreOptIn(io.env);
+  let keystoreBackend: string | null = null;
+  let leaseInspectionError: string | null = null;
+
+  if (daemonStatus.running) {
+    leaseInspectionMode = 'daemon-uds';
+    if (daemonStatus.health !== null) {
+      leaseSummaries = daemonStatus.health.leases ?? [];
+      fileKeyStoreActive = daemonStatus.health.file_keystore_opt_in === true || fileKeyStoreActive;
+      keystoreBackend = daemonStatus.health.keystore_backend ?? null;
+    } else {
+      leaseInspectionError =
+        'Cannot inspect corporate lease state while Daemon is running without a valid CLI health response (Invariant 1)';
+    }
+  } else if (await fileExists(daemonPaths.dbPath)) {
+    const syncConfigResult = await loadSyncConfig({
+      baseDir: daemonPaths.baseDir,
+      env: io.env,
+    });
+    const hubPublicKey = syncConfigResult.ok ? syncConfigResult.value.hubPublicKeyPem : null;
+    const opened = LocalStorage.open({
+      vaultDir: daemonPaths.vaultDir,
+      dbPath: daemonPaths.dbPath,
+    });
+    if (opened.ok) {
+      try {
+        const listed = opened.value.listLeaseStates();
+        if (listed.ok) {
+          leaseSummaries = listed.value.map((record) =>
+            summarizeLeaseState(record, { hubPublicKey }),
+          );
+        } else {
+          leaseInspectionError = listed.error.message;
+        }
+      } finally {
+        opened.value.close();
+      }
+    } else {
+      leaseInspectionError = opened.error.message;
+    }
+  }
+
+  if (leaseInspectionError !== null) {
+    checks.push({
+      id: 'corporate_lease',
+      label: 'Corporate lease & cache',
+      status: 'fail',
+      message: leaseInspectionError,
+      details: {
+        mode: leaseInspectionMode,
+        cache_dir: daemonPaths.cacheDir,
+      },
+    });
+  } else if (leaseSummaries.length === 0) {
+    const baseMsg = cacheExists
+      ? `Local-only mode (no corporate lease recorded; cache dir present at "${daemonPaths.cacheDir}")`
+      : 'Local-only mode (no corporate tenant configured; personal vault operates offline indefinitely)';
+    checks.push({
+      id: 'corporate_lease',
+      label: 'Corporate lease & cache',
+      status: fileKeyStoreActive ? 'warn' : 'pass',
+      message: fileKeyStoreActive
+        ? `${baseMsg}; MEMORYBOX_ALLOW_FILE_KEYSTORE=1 opt-in file keystore active`
+        : baseMsg,
+      details: {
+        mode: leaseInspectionMode,
+        cache_dir: daemonPaths.cacheDir,
+        local_only: true,
+        file_keystore_opt_in: fileKeyStoreActive,
+        keystore_backend: keystoreBackend,
+        leases: [],
+      },
+    });
+  } else {
+    const failedLeases = leaseSummaries.filter(
+      (lease) =>
+        lease.state === 'lease_expired' ||
+        lease.state === 'lease_revoked' ||
+        lease.state === 'clock_rollback' ||
+        lease.state === 'lease_invalid',
+    );
+    const expiringLeases = leaseSummaries.filter((lease) => lease.state === 'expiring_soon');
+
+    const leaseStatus: DoctorCheckStatus =
+      failedLeases.length > 0
+        ? 'fail'
+        : expiringLeases.length > 0 || fileKeyStoreActive
+          ? 'warn'
+          : 'pass';
+
+    const parts = leaseSummaries.map((lease) => `${lease.tenant_id}: ${lease.message}`);
+    if (fileKeyStoreActive) {
+      parts.push('MEMORYBOX_ALLOW_FILE_KEYSTORE=1 opt-in file keystore active');
+    }
+    if (failedLeases.length > 0) {
+      parts.push('personal vault remains operational offline');
+    }
+
+    checks.push({
+      id: 'corporate_lease',
+      label: 'Corporate lease & cache',
+      status: leaseStatus,
+      message: parts.join('; '),
+      details: {
+        mode: leaseInspectionMode,
+        cache_dir: daemonPaths.cacheDir,
+        local_only: false,
+        file_keystore_opt_in: fileKeyStoreActive,
+        keystore_backend: keystoreBackend,
+        leases: leaseSummaries,
+      },
+    });
+  }
 
   const hasFail = checks.some((c) => c.status === 'fail');
   const hasWarn = checks.some((c) => c.status === 'warn');

@@ -16,6 +16,7 @@ import {
   SessionStatusOutputSchema,
   SessionTaintOutputSchema,
   SessionUntaintOutputSchema,
+  SyncRunOutputSchema,
   err,
   ok,
   type CliHandoffInput,
@@ -44,6 +45,8 @@ import {
   type SessionTaintOutput,
   type SessionUntaintInput,
   type SessionUntaintOutput,
+  type SyncRunInput,
+  type SyncRunOutput,
 } from '@memorybox/core';
 import type { ZodType, ZodTypeDef } from 'zod';
 
@@ -488,4 +491,13 @@ export async function callDaemonLintRepo(
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<Result<LintRepoOutput, CliUdsError>> {
   return sendDaemonRequest(socketPath, token, 'lint_repo', params, LintRepoOutputSchema, timeoutMs);
+}
+
+export async function callDaemonSyncRun(
+  socketPath: string,
+  token: string,
+  params: SyncRunInput,
+  timeoutMs = 30_000,
+): Promise<Result<SyncRunOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'sync_run', params, SyncRunOutputSchema, timeoutMs);
 }

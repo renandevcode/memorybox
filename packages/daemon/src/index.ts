@@ -122,9 +122,22 @@ export {
   DEFAULT_BOOTSTRAP_SECTION_BUDGETS,
   type BootstrapSectionBudgets,
   type ContextCompilerOptions,
+  type CorporateLeaseBlockInfo,
   type PendingNotificationsContext,
   type PendingNotificationsProvider,
 } from './context-compiler.js';
+export {
+  DEVICE_ID_FILENAME,
+  SYNC_CONFIG_FILENAME,
+  SyncClient,
+  loadSyncConfig,
+  resolveOrCreateDeviceId,
+  validateSyncHubUrl,
+  type LoadedSyncConfig,
+  type SyncClientOptions,
+  type SyncFetchFn,
+  type SyncRunRequest,
+} from './sync/index.js';
 export { ToolRouter, type ToolRouterOptions } from './tool-router.js';
 export {
   MAX_UDS_FRAME_BYTES,

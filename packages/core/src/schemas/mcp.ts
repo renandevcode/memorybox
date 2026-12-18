@@ -21,9 +21,42 @@ export const SEARCH_SCOPES = ['personal', 'project', 'org', 'all'] as const;
 export const SearchScopeSchema = z.enum(SEARCH_SCOPES);
 export type SearchScope = z.infer<typeof SearchScopeSchema>;
 
-export const STALE_REASONS = ['offline_cache', 'lease_expired'] as const;
+export const STALE_REASONS = [
+  'offline_cache',
+  'lease_expired',
+  'lease_revoked',
+  'clock_rollback',
+  'lease_invalid',
+] as const;
 export const StaleReasonSchema = z.enum(STALE_REASONS);
 export type StaleReason = z.infer<typeof StaleReasonSchema>;
+
+export const LEASE_HEALTH_STATES = [
+  'active',
+  'expiring_soon',
+  'lease_expired',
+  'lease_revoked',
+  'clock_rollback',
+  'lease_invalid',
+] as const;
+export const LeaseHealthStateSchema = z.enum(LEASE_HEALTH_STATES);
+export type LeaseHealthState = z.infer<typeof LeaseHealthStateSchema>;
+
+export const LeaseStatusSummarySchema = z.object({
+  tenant_id: z.string().min(1),
+  user_id: z.string().min(1),
+  device_id: z.string().min(1),
+  state: LeaseHealthStateSchema,
+  acl_version: z.number().int().min(0),
+  sync_cursor: z.number().int().min(0),
+  lease_issued_at: IsoUtcDatetimeSchema,
+  lease_expires_at: IsoUtcDatetimeSchema,
+  last_seen_utc: IsoUtcDatetimeSchema,
+  remaining_ms: z.number().int().nullable(),
+  revoked: z.boolean(),
+  message: z.string().min(1),
+});
+export type LeaseStatusSummary = z.infer<typeof LeaseStatusSummarySchema>;
 
 export const HandoffSummarySchema = z.object({
   id: UlidSchema,
@@ -67,6 +100,7 @@ export const ContextBootstrapOutputSchema = z.object({
   constitution_hash: ContentHashSchema,
   stale: z.boolean(),
   stale_reason: StaleReasonSchema.optional(),
+  stale_message: z.string().min(1).optional(),
   handoff: HandoffSummarySchema.optional(),
   delta_items: z.array(MemoryCardSchema),
   contested_alerts: z.array(z.string().min(1)),
@@ -91,6 +125,8 @@ export type MemorySearchInput = z.infer<typeof MemorySearchInputSchema>;
 export const MemorySearchOutputSchema = z.object({
   as_of: IsoUtcDatetimeSchema,
   stale: z.boolean(),
+  stale_reason: StaleReasonSchema.optional(),
+  stale_message: z.string().min(1).optional(),
   cards: z.array(MemoryCardSchema),
 });
 export type MemorySearchOutput = z.infer<typeof MemorySearchOutputSchema>;
@@ -106,6 +142,8 @@ export type MemoryGetInput = z.infer<typeof MemoryGetInputSchema>;
 export const MemoryGetOutputSchema = z.object({
   as_of: IsoUtcDatetimeSchema,
   stale: z.boolean(),
+  stale_reason: StaleReasonSchema.optional(),
+  stale_message: z.string().min(1).optional(),
   item: MemoryItemSchema,
 });
 export type MemoryGetOutput = z.infer<typeof MemoryGetOutputSchema>;
@@ -180,8 +218,42 @@ export const DaemonHealthOutputSchema = z.object({
     busy_timeout: z.number(),
   }),
   sqlite_integrity: SqliteIntegritySchema.optional(),
+  leases: z.array(LeaseStatusSummarySchema).optional(),
+  keystore_backend: z.string().min(1).optional(),
+  file_keystore_opt_in: z.boolean().optional(),
 });
 export type DaemonHealthOutput = z.infer<typeof DaemonHealthOutputSchema>;
+
+// Daemon sync_run (internal UDS method for CLI only, never exposed as MCP tool)
+export const SyncRunInputSchema = z
+  .object({
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+    hub_url: z.string().trim().min(1).max(1024).optional(),
+    hub_token: z.string().trim().min(1).max(4096).optional(),
+    device_id: z.string().trim().min(1).max(200).optional(),
+    pull_limit: z.number().int().min(1).max(500).optional(),
+    max_pull_pages: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+export type SyncRunInput = z.infer<typeof SyncRunInputSchema>;
+
+export const SyncRunOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  status: z.enum(['synced', 'revoked']),
+  tenant_id: z.string().min(1),
+  pushed_accepted: z.number().int().nonnegative(),
+  pushed_already_processed: z.number().int().nonnegative(),
+  pushed_conflicts: z.number().int().nonnegative(),
+  pushed_failed: z.number().int().nonnegative(),
+  pulled_events: z.number().int().nonnegative(),
+  next_cursor: z.number().int().nonnegative(),
+  acl_version: z.number().int().nonnegative(),
+  lease_expires_at: IsoUtcDatetimeSchema.nullable(),
+  purged: z.boolean(),
+  revoked_code: z.enum(['LEASE_REVOKED', 'UNAUTHORIZED_REVOKED']).optional(),
+  message: z.string().min(1),
+});
+export type SyncRunOutput = z.infer<typeof SyncRunOutputSchema>;
 
 // Daemon reindex (internal UDS method for CLI only, never exposed as MCP tool)
 export const ReindexInputSchema = z
@@ -530,6 +602,7 @@ export const DAEMON_METHODS = [
   'receipt_list',
   'receipt_get',
   'lint_repo',
+  'sync_run',
   'context_bootstrap',
   'memory_search',
   'memory_get',

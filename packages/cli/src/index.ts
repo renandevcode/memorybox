@@ -13,6 +13,7 @@ export { runReceiptsCommand } from './commands/receipts.js';
 export { runReindexCommand } from './commands/reindex.js';
 export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 export { runSessionCommand } from './commands/session.js';
+export { runSyncCommand } from './commands/sync.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
   BackupManifestEntrySchema,
@@ -102,6 +103,7 @@ export {
   callDaemonSessionStatus,
   callDaemonSessionTaint,
   callDaemonSessionUntaint,
+  callDaemonSyncRun,
   isDaemonSocketActive,
   resolveCliToken,
   type CliUdsError,

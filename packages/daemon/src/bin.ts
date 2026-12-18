@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { MemoryBoxDaemon, getDefaultDaemonPaths } from './daemon.js';
+import { loadSyncConfig } from './sync/index.js';
 
 interface PidFileRecord {
   readonly version: 1;
@@ -60,11 +61,28 @@ async function main(): Promise<void> {
   const pidFilePath =
     process.env['MEMORYBOX_PID_FILE'] ?? path.join(path.dirname(socketPath), 'daemon.pid');
 
+  const syncConfigResult = await loadSyncConfig({
+    baseDir: defaults.baseDir,
+    env: process.env,
+  });
+  if (!syncConfigResult.ok) {
+    process.stderr.write(
+      `[memorybox-daemon] Invalid sync configuration (${syncConfigResult.error.code}): ${syncConfigResult.error.message}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const daemon = new MemoryBoxDaemon({
     vaultDir: process.env['MEMORYBOX_VAULT_DIR'] ?? defaults.vaultDir,
     dbPath: process.env['MEMORYBOX_DB_PATH'] ?? defaults.dbPath,
+    cacheDir: process.env['MEMORYBOX_CACHE_DIR'] ?? defaults.cacheDir,
     socketPath,
     tokenStorePath: process.env['MEMORYBOX_TOKEN_STORE_PATH'] ?? defaults.tokenStorePath,
+    hubUrl: syncConfigResult.value.hubUrl,
+    hubPublicKeyPem: syncConfigResult.value.hubPublicKeyPem,
+    defaultTenantId: syncConfigResult.value.tenantId,
+    defaultDeviceId: syncConfigResult.value.deviceId,
   });
 
   const started = await daemon.start();

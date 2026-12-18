@@ -16,6 +16,7 @@ import {
   SessionStatusInputSchema,
   SessionTaintInputSchema,
   SessionUntaintInputSchema,
+  SyncRunInputSchema,
   computeMemoryContentHash,
   err,
   formatSecretScanSummary,
@@ -47,8 +48,16 @@ import {
   type SessionTaintOutput,
   type SessionTaintState,
   type SessionUntaintOutput,
+  type StaleReason,
+  type SyncRunOutput,
 } from '@memorybox/core';
-import type { LocalStorage, StorageError } from '@memorybox/storage-local';
+import {
+  LeaseGuard,
+  type CorporateCache,
+  type LocalStorage,
+  type StorageError,
+} from '@memorybox/storage-local';
+import * as path from 'node:path';
 import {
   assertAgentIdentity,
   assertCanWriteScope,
@@ -58,7 +67,7 @@ import {
 } from './auth/session.js';
 import { SessionTaintTracker, isUntrustedSourceRef } from './auth/taint-tracker.js';
 import type { SessionRecord, TokenStore } from './auth/token-store.js';
-import { ContextCompiler } from './context-compiler.js';
+import { ContextCompiler, type CorporateLeaseBlockInfo } from './context-compiler.js';
 import { DaemonError } from './errors.js';
 import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/index.js';
 import { lintRepositoryMemory, resolveGitHeadSha } from './lint/index.js';
@@ -68,6 +77,7 @@ import {
   type ConstitutionHashProvider,
   type HandoffMetadataProvider,
 } from './repo-context.js';
+import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
 
 function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
@@ -126,6 +136,13 @@ export interface ToolRouterOptions {
   readonly taintTracker?: SessionTaintTracker;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
+  readonly corporateCache?: CorporateCache;
+  readonly leaseGuard?: LeaseGuard;
+  readonly syncClient?: SyncClient;
+  readonly hubPublicKeyPem?: string | null;
+  readonly defaultTenantId?: string | null;
+  readonly defaultDeviceId?: string | null;
+  readonly fileKeyStoreOptIn?: boolean;
   readonly now?: () => Date;
 }
 
@@ -137,6 +154,12 @@ export class ToolRouter {
   private readonly taintTracker: SessionTaintTracker;
   private readonly passiveHandoffEngine: PassiveHandoffEngine;
   private readonly contextCompiler: ContextCompiler;
+  private readonly corporateCache?: CorporateCache;
+  private readonly leaseGuard: LeaseGuard;
+  private readonly syncClient?: SyncClient;
+  private readonly defaultTenantId: string | null;
+  private readonly defaultDeviceId: string | null;
+  private readonly fileKeyStoreOptIn: boolean;
   private readonly now: () => Date;
   private readonly writeMutex = new AsyncMutex();
   private readonly lastRepoPathByTokenId = new Map<string, string>();
@@ -148,6 +171,18 @@ export class ToolRouter {
     this.tokenStore = options.tokenStore;
     this.now = options.now ?? (() => new Date());
     this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
+    this.corporateCache = options.corporateCache;
+    this.leaseGuard =
+      options.leaseGuard ??
+      new LeaseGuard({
+        repository: options.storage,
+        hubPublicKey: options.hubPublicKeyPem ?? null,
+        now: this.now,
+      });
+    this.syncClient = options.syncClient;
+    this.defaultTenantId = options.defaultTenantId ?? null;
+    this.defaultDeviceId = options.defaultDeviceId ?? null;
+    this.fileKeyStoreOptIn = options.fileKeyStoreOptIn ?? false;
     const handoffMetadataProvider =
       options.handoffMetadataProvider ?? new GitHandoffMetadataProvider();
     this.passiveHandoffEngine = new PassiveHandoffEngine({
@@ -197,6 +232,8 @@ export class ToolRouter {
         return this.handleReceiptGet(session, params);
       case 'lint_repo':
         return this.handleLintRepo(session, params);
+      case 'sync_run':
+        return this.writeMutex.runExclusive(() => this.handleSyncRun(session, params));
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -218,7 +255,110 @@ export class ToolRouter {
       socket_path: this.socketPath,
       sqlite_pragmas: this.storage.getPragmaStatus(),
       sqlite_integrity: this.storage.checkIntegrity(),
+      leases: this.leaseGuard.inspectAllLeases(this.now()),
+      ...(this.corporateCache !== undefined
+        ? { keystore_backend: this.corporateCache.keyStore.backendName }
+        : {}),
+      file_keystore_opt_in: this.fileKeyStoreOptIn,
     };
+  }
+
+  private evaluateCorporateScopesForRead(
+    session: SessionRecord,
+    requestedScopes: readonly Scope[],
+  ): {
+    readonly allowedScopes: readonly Scope[];
+    readonly stale: boolean;
+    readonly staleReason?: StaleReason;
+    readonly staleMessage?: string;
+  } {
+    const hasSharedScope = requestedScopes.some((scope) => scope !== 'personal');
+    if (session.tenant_id === null || !hasSharedScope) {
+      return {
+        allowedScopes: requestedScopes,
+        stale: false,
+      };
+    }
+
+    const decision = this.leaseGuard.checkCorporateAccess({
+      tenantId: session.tenant_id,
+      userId: session.user_id,
+      now: this.now(),
+    });
+    if (decision.allowed) {
+      return {
+        allowedScopes: requestedScopes,
+        stale: false,
+      };
+    }
+
+    return {
+      allowedScopes: requestedScopes.filter((scope) => scope === 'personal'),
+      stale: true,
+      staleReason: decision.reason,
+      staleMessage: decision.message,
+    };
+  }
+
+  private async handleSyncRun(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<SyncRunOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `sync_run is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = SyncRunInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid sync_run parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    if (this.syncClient === undefined) {
+      return err(
+        new DaemonError(
+          'SYNC_CONFIG_ERROR',
+          'Sync client is not initialized on this Daemon instance',
+        ),
+      );
+    }
+
+    const tenantId = parsed.data.tenant_id ?? session.tenant_id ?? this.defaultTenantId;
+    if (tenantId === null || tenantId.trim().length === 0) {
+      return err(
+        new DaemonError(
+          'SYNC_CONFIG_ERROR',
+          'Corporate tenant_id is required for sync_run (provide --tenant-id, MEMORYBOX_TENANT_ID, or ~/.memorybox/sync.json)',
+        ),
+      );
+    }
+
+    const authToken = parsed.data.hub_token ?? process.env['MEMORYBOX_HUB_TOKEN'] ?? '';
+    const deviceIdResult = await resolveOrCreateDeviceId(
+      path.dirname(this.socketPath),
+      parsed.data.device_id ?? this.defaultDeviceId,
+    );
+    if (!deviceIdResult.ok) {
+      return deviceIdResult;
+    }
+
+    return this.syncClient.sync({
+      tenantId,
+      userId: session.user_id,
+      deviceId: deviceIdResult.value,
+      authToken,
+      hubUrl: parsed.data.hub_url,
+      pullLimit: parsed.data.pull_limit,
+      maxPullPages: parsed.data.max_pull_pages,
+    });
   }
 
   private async handleReindex(
@@ -942,11 +1082,23 @@ export class ToolRouter {
         return handoffResult;
       }
 
+      const leaseAccess = this.evaluateCorporateScopesForRead(session, session.allowed_scopes);
+      const corporateLeaseBlocked: CorporateLeaseBlockInfo | undefined = leaseAccess.stale
+        ? {
+            reason: leaseAccess.staleReason ?? 'lease_invalid',
+            message:
+              leaseAccess.staleMessage ??
+              'Corporate cache access is blocked. Run "mb sync" to renew your 7-day lease.',
+            allowedScopesOverride: leaseAccess.allowedScopes,
+          }
+        : undefined;
+
       return this.contextCompiler.compile(
         session,
         agentCheck.value,
         parsed.data,
         handoffResult.value,
+        corporateLeaseBlocked,
       );
     });
   }
@@ -979,9 +1131,24 @@ export class ToolRouter {
     }
 
     const asOf = this.now().toISOString();
+    const leaseAccess = this.evaluateCorporateScopesForRead(session, effectiveScopes.value);
+
+    // If corporate lease failed and no personal scope remains to query, return stale empty result immediately.
+    if (leaseAccess.allowedScopes.length === 0) {
+      return ok({
+        as_of: asOf,
+        stale: leaseAccess.stale,
+        ...(leaseAccess.staleReason !== undefined ? { stale_reason: leaseAccess.staleReason } : {}),
+        ...(leaseAccess.staleMessage !== undefined
+          ? { stale_message: leaseAccess.staleMessage }
+          : {}),
+        cards: [],
+      });
+    }
+
     const searchResult = this.storage.search({
       query: parsed.data.query,
-      scopes: effectiveScopes.value,
+      scopes: leaseAccess.allowedScopes,
       tenantId: session.tenant_id,
       projectId,
       includeGlobalPersonal: projectId !== undefined,
@@ -1014,15 +1181,19 @@ export class ToolRouter {
 
     return ok({
       as_of: asOf,
-      stale: false,
+      stale: leaseAccess.stale,
+      ...(leaseAccess.staleReason !== undefined ? { stale_reason: leaseAccess.staleReason } : {}),
+      ...(leaseAccess.staleMessage !== undefined
+        ? { stale_message: leaseAccess.staleMessage }
+        : {}),
       cards: searchResult.value,
     });
   }
 
-  private handleMemoryGet(
+  private async handleMemoryGet(
     session: SessionRecord,
     params: unknown,
-  ): Result<MemoryGetOutput, DaemonError> {
+  ): Promise<Result<MemoryGetOutput, DaemonError>> {
     const parsed = MemoryGetInputSchema.safeParse(params);
     if (!parsed.success) {
       return err(
@@ -1032,12 +1203,89 @@ export class ToolRouter {
       );
     }
 
+    const asOf = this.now().toISOString();
+
+    // 1. Personal vault operates offline indefinitely and NEVER depends on corporate lease.
+    if (session.allowed_scopes.includes('personal')) {
+      const personalResult = this.storage.getById(parsed.data.id, {
+        scopes: ['personal'],
+        tenantId: null,
+        includeInactive: false,
+        asOf,
+      });
+      if (!personalResult.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', personalResult.error.message, {
+            cause: personalResult.error,
+          }),
+        );
+      }
+
+      const personalItem = personalResult.value;
+      if (personalItem !== null) {
+        const projectCheck = assertProjectAllowed(session, personalItem.project_id);
+        if (!projectCheck.ok) {
+          return err(
+            new DaemonError(
+              'NOT_FOUND',
+              `Memory item "${parsed.data.id}" not found or inaccessible`,
+            ),
+          );
+        }
+
+        if (
+          session.client_kind !== 'cli' &&
+          isUntrustedSourceRef(personalItem.provenance.source_ref)
+        ) {
+          this.taintTracker.markTainted({
+            tokenId: session.token_id,
+            clientKind: session.client_kind,
+            reason: `Consumed untrusted memory item "${personalItem.id}" during memory_get`,
+            source: personalItem.provenance.source_ref,
+          });
+        }
+
+        return ok({
+          as_of: asOf,
+          stale: false,
+          item: personalItem,
+        });
+      }
+    }
+
+    const sharedScopes = session.allowed_scopes.filter((scope) => scope !== 'personal');
+    if (sharedScopes.length === 0) {
+      return err(
+        new DaemonError('NOT_FOUND', `Memory item "${parsed.data.id}" not found or inaccessible`),
+      );
+    }
+
+    // 2. Corporate read gate (DATA_AND_SYNC_SPEC.md §5): fail closed with LEASE_BLOCKED when tenant lease fails.
+    if (session.tenant_id !== null) {
+      const leaseDecision = this.leaseGuard.checkCorporateAccess({
+        tenantId: session.tenant_id,
+        userId: session.user_id,
+        now: this.now(),
+      });
+      if (!leaseDecision.allowed) {
+        return err(
+          new DaemonError('LEASE_BLOCKED', leaseDecision.message, {
+            details: {
+              stale: true,
+              stale_reason: leaseDecision.reason,
+              action: 'mb sync',
+            },
+          }),
+        );
+      }
+    }
+
     // Invariant 6 & 4: Enforce scope, tenant_id, lifecycle='active', and valid_to > asOf in SQL.
     const itemResult = this.storage.getById(parsed.data.id, {
-      scopes: session.allowed_scopes,
+      scopes: sharedScopes,
       tenantId: session.tenant_id,
       includeInactive: false,
-      asOf: this.now().toISOString(),
+      asOf,
     });
     if (!itemResult.ok) {
       return err(
@@ -1047,7 +1295,7 @@ export class ToolRouter {
       );
     }
 
-    const item = itemResult.value;
+    let item = itemResult.value;
     if (item === null) {
       return err(
         new DaemonError('NOT_FOUND', `Memory item "${parsed.data.id}" not found or inaccessible`),
@@ -1061,6 +1309,30 @@ export class ToolRouter {
       );
     }
 
+    // For corporate items cached in `~/.memorybox/cache/<tenant_id>/`, verify & decrypt via DEK + AAD.
+    if (session.tenant_id !== null && this.corporateCache !== undefined) {
+      const cachedResult = await this.corporateCache.readItem(session.tenant_id, item.id);
+      if (!cachedResult.ok) {
+        return err(
+          new DaemonError(
+            'LEASE_BLOCKED',
+            `Corporate cache decryption failed (${cachedResult.error.code}): ${cachedResult.error.message}`,
+            {
+              cause: cachedResult.error,
+              details: {
+                stale: true,
+                stale_reason: 'lease_invalid',
+                action: 'mb sync',
+              },
+            },
+          ),
+        );
+      }
+      if (cachedResult.value !== null) {
+        item = cachedResult.value;
+      }
+    }
+
     if (session.client_kind !== 'cli' && isUntrustedSourceRef(item.provenance.source_ref)) {
       this.taintTracker.markTainted({
         tokenId: session.token_id,
@@ -1071,7 +1343,7 @@ export class ToolRouter {
     }
 
     return ok({
-      as_of: new Date().toISOString(),
+      as_of: asOf,
       stale: false,
       item,
     });
@@ -1217,12 +1489,94 @@ export class ToolRouter {
         return err(new DaemonError('STORAGE_ERROR', saved.error.message, { cause: saved.error }));
       }
     } else {
+      // If corporate tenant lease is revoked, block new corporate writes fail-closed.
+      if (validatedItem.data.tenant_id !== null) {
+        const leaseState = this.storage.getLeaseState(validatedItem.data.tenant_id);
+        if (leaseState.ok && leaseState.value !== null && leaseState.value.revoked !== 0) {
+          return err(
+            new DaemonError(
+              'LEASE_BLOCKED',
+              'Corporate access was revoked by the Sync Hub; cannot propose corporate memory.',
+              {
+                details: {
+                  stale: true,
+                  stale_reason: 'lease_revoked',
+                  action: 'mb sync',
+                },
+              },
+            ),
+          );
+        }
+
+        if (this.corporateCache !== undefined) {
+          const cached = await this.corporateCache.writeItem(
+            validatedItem.data.tenant_id,
+            validatedItem.data,
+          );
+          if (!cached.ok) {
+            return err(
+              new DaemonError('STORAGE_ERROR', cached.error.message, { cause: cached.error }),
+            );
+          }
+        }
+      }
+
       // Shared scope items (project/org) go to local SQLite quarantine (proposed) without touching personal vault.
       const indexed = this.storage.upsertIndexedItem(validatedItem.data, null);
       if (!indexed.ok) {
         return err(
           new DaemonError('STORAGE_ERROR', indexed.error.message, { cause: indexed.error }),
         );
+      }
+
+      // Enqueue idempotent sync_outbox entry for corporate tenants so `mb sync` pushes to Sync Hub.
+      if (validatedItem.data.tenant_id !== null) {
+        const basePayload: Record<string, unknown> = {
+          scope: validatedItem.data.scope,
+          project_id: validatedItem.data.scope === 'org' ? null : validatedItem.data.project_id,
+          epistemic_type: validatedItem.data.epistemic_type,
+          origin: validatedItem.data.origin,
+          title: validatedItem.data.title,
+          summary: validatedItem.data.summary,
+          body_md: validatedItem.data.body_md,
+          valid_from: validatedItem.data.valid_from,
+          valid_to: validatedItem.data.valid_to,
+          related_paths: validatedItem.data.related_paths,
+          commit_sha: validatedItem.data.commit_sha,
+          source_ref: validatedItem.data.provenance.source_ref,
+          session_id: validatedItem.data.provenance.session_id ?? null,
+        };
+
+        if (validatedItem.data.replaces_id !== null) {
+          const targetRes = this.storage.getById(validatedItem.data.replaces_id, {
+            scopes: ['project', 'org'],
+            tenantId: validatedItem.data.tenant_id,
+            includeInactive: true,
+          });
+          const expectedVersion =
+            targetRes.ok && targetRes.value !== null ? Math.max(1, targetRes.value.version) : 1;
+
+          this.storage.enqueueOutboxOperation({
+            tenant_id: validatedItem.data.tenant_id,
+            entity_id: validatedItem.data.replaces_id,
+            expected_version: expectedVersion,
+            operation_type: 'SUPERSEDE_ITEM',
+            payload: {
+              ...basePayload,
+              replacement_id: validatedItem.data.id,
+            },
+            now,
+          });
+        } else {
+          this.storage.enqueueOutboxOperation({
+            tenant_id: validatedItem.data.tenant_id,
+            entity_id: validatedItem.data.id,
+            expected_version: 0,
+            operation_type: 'PROPOSE_ITEM',
+            payload: basePayload,
+            now,
+          });
+        }
       }
     }
 

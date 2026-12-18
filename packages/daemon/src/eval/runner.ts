@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -5,10 +6,12 @@ import { performance } from 'node:perf_hooks';
 import {
   computeHandoffChecksum,
   computeMemoryContentHash,
+  createLeasePayload,
   err,
   generateUlid,
   getEpistemicPriorityTier,
   ok,
+  signLease,
   type ContextBootstrapOutput,
   type EpistemicType,
   type HandoffPacket,
@@ -287,6 +290,48 @@ async function createEvalSandbox(
     }
   }
 
+  // Provision an ephemeral Ed25519 Hub keypair + valid 7-day leases for corporate tenants in the dataset
+  // so the Golden Eval exercises the real LeaseGuard verification path end-to-end.
+  const { privateKey: evalLeasePrivateKey, publicKey: evalLeasePublicKey } =
+    generateKeyPairSync('ed25519');
+  const evalHubPublicKeyPem = evalLeasePublicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const seededLeaseTenants = new Set<string>();
+  const leaseIssuedAt = new Date(currentNowMs - 60_000);
+  for (const session of sessionsByKey.values()) {
+    if (session.tenant_id !== null && !seededLeaseTenants.has(session.tenant_id)) {
+      seededLeaseTenants.add(session.tenant_id);
+      const signedLease = signLease(
+        createLeasePayload({
+          tenant_id: session.tenant_id,
+          user_id: session.user_id,
+          device_id: 'dev_eval',
+          acl_version: 1,
+          issued_at: leaseIssuedAt,
+        }),
+        evalLeasePrivateKey,
+      );
+      const leaseSaved = storage.upsertLeaseState({
+        tenant_id: signedLease.tenant_id,
+        user_id: signedLease.user_id,
+        device_id: signedLease.device_id,
+        acl_version: signedLease.acl_version,
+        sync_cursor: 1,
+        lease_issued_at: signedLease.issued_at,
+        lease_expires_at: signedLease.expires_at,
+        last_seen_utc: signedLease.issued_at,
+        lease_signature: signedLease.signature,
+        revoked: 0,
+      });
+      if (!leaseSaved.ok) {
+        storage.close();
+        await fs.rm(rootDir, { recursive: true, force: true });
+        return err(
+          new DaemonError('STORAGE_ERROR', leaseSaved.error.message, { cause: leaseSaved.error }),
+        );
+      }
+    }
+  }
+
   const router = new ToolRouter({
     storage,
     socketPath,
@@ -294,6 +339,7 @@ async function createEvalSandbox(
     tokenStore,
     handoffMetadataProvider: new DefaultHandoffMetadataProvider(),
     constitutionHashProvider: new DefaultConstitutionHashProvider(),
+    hubPublicKeyPem: evalHubPublicKeyPem,
     now: () => new Date(currentNowMs),
   });
 

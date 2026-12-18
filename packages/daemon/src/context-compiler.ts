@@ -16,6 +16,8 @@ import {
   type MemoryCard,
   type MemoryReceipt,
   type Result,
+  type Scope,
+  type StaleReason,
   type TeamNotificationCard,
 } from '@memorybox/core';
 import type {
@@ -75,6 +77,12 @@ export interface ContextCompilerOptions {
   readonly maxTokens?: number;
   readonly sectionBudgets?: Partial<BootstrapSectionBudgets>;
   readonly now?: () => Date;
+}
+
+export interface CorporateLeaseBlockInfo {
+  readonly reason: StaleReason;
+  readonly message: string;
+  readonly allowedScopesOverride: readonly Scope[];
 }
 
 function clampBudget(value: number | undefined, fallback: number, maxTokens: number): number {
@@ -366,10 +374,12 @@ export class ContextCompiler {
     agent: AgentKind,
     input: ContextBootstrapInput,
     resolvedHandoff?: HandoffPacket | null,
+    corporateLeaseBlocked?: CorporateLeaseBlockInfo,
   ): Promise<Result<ContextBootstrapOutput, DaemonError>> {
     const asOf = this.now().toISOString();
     const repoId = deriveRepoId(input.repo_path);
     const receiptId = generateUlid();
+    const effectiveScopes = corporateLeaseBlocked?.allowedScopesOverride ?? session.allowed_scopes;
 
     const constitutionHash = await this.constitutionHashProvider.computeHash(input.repo_path);
 
@@ -383,14 +393,20 @@ export class ContextCompiler {
     }
     const deltaBaseline = deltaBaselineResult.value;
 
-    // Collect Section 1 alert candidates: delta lifecycle impact alerts + active repo contested alerts
-    const impactAlertsResult = this.collectInvalidationAlerts(session, repoId, deltaBaseline, asOf);
+    // Collect Section 1 alert candidates: lease block alert + delta lifecycle impact alerts + active repo contested alerts
+    const impactAlertsResult = this.collectInvalidationAlerts(
+      session,
+      repoId,
+      deltaBaseline,
+      asOf,
+      effectiveScopes,
+    );
     if (!impactAlertsResult.ok) {
       return impactAlertsResult;
     }
 
     const contestedResult = this.storage.listContested({
-      scopes: session.allowed_scopes,
+      scopes: effectiveScopes,
       tenantId: session.tenant_id,
       projectId: repoId,
     });
@@ -403,6 +419,11 @@ export class ContextCompiler {
     }
 
     const deduplicatedAlerts: string[] = [];
+    if (corporateLeaseBlocked !== undefined) {
+      deduplicatedAlerts.push(
+        `[LEASE] Corporate cache blocked (${corporateLeaseBlocked.reason}); run "mb sync". Personal vault remains active.`,
+      );
+    }
     const seenAlertItemIds = new Set<string>();
     for (const impact of impactAlertsResult.value) {
       if (!seenAlertItemIds.has(impact.id)) {
@@ -441,7 +462,7 @@ export class ContextCompiler {
 
     // Fetch & prioritize active delta items for Section 3 (SQL ACL + temporal delta)
     const activeCardsResult = this.storage.listActiveCardsForBootstrap({
-      scopes: session.allowed_scopes,
+      scopes: effectiveScopes,
       tenantId: session.tenant_id,
       projectId: repoId,
       includeGlobalPersonal: true,
@@ -459,9 +480,9 @@ export class ContextCompiler {
     }
     const prioritizedCards = deduplicateAndSortBootstrapCards(activeCardsResult.value);
 
-    // Fetch pending notifications for Section 4 (if provider is registered)
+    // Fetch pending notifications for Section 4 (if provider is registered and corporate access is not blocked)
     let prioritizedNotifications: TeamNotificationCard[] = [];
-    if (this.pendingNotificationsProvider !== undefined) {
+    if (this.pendingNotificationsProvider !== undefined && corporateLeaseBlocked === undefined) {
       const rawNotifications = await this.pendingNotificationsProvider.listPending({
         session,
         repoId,
@@ -475,7 +496,13 @@ export class ContextCompiler {
       as_of: asOf,
       receipt_id: receiptId,
       constitution_hash: constitutionHash,
-      stale: false,
+      stale: corporateLeaseBlocked !== undefined,
+      ...(corporateLeaseBlocked !== undefined
+        ? {
+            stale_reason: corporateLeaseBlocked.reason,
+            stale_message: corporateLeaseBlocked.message,
+          }
+        : {}),
       delta_items: [],
       contested_alerts: [],
       pending_notifications: [],
@@ -704,6 +731,7 @@ export class ContextCompiler {
     repoId: string,
     deltaBaseline: MemoryReceipt | null,
     asOf: string,
+    effectiveScopes: readonly Scope[],
   ): Result<InvalidatedMemoryRef[], DaemonError> {
     if (deltaBaseline === null) {
       return ok([]);
@@ -744,7 +772,7 @@ export class ContextCompiler {
     if (directIds.length > 0) {
       const directResult = this.storage.listInvalidatedItemsByIds({
         ids: directIds,
-        scopes: session.allowed_scopes,
+        scopes: effectiveScopes,
         tenantId: session.tenant_id,
         projectId: repoId,
         includeGlobalPersonal: true,
@@ -765,7 +793,7 @@ export class ContextCompiler {
     if (ancestorIds.length > 0) {
       const ancestorResult = this.storage.listInvalidatedItemsByIds({
         ids: ancestorIds,
-        scopes: session.allowed_scopes,
+        scopes: effectiveScopes,
         tenantId: session.tenant_id,
         projectId: repoId,
         includeGlobalPersonal: true,

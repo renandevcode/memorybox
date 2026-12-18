@@ -1,11 +1,19 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { err, ok, type DaemonRequest, type DaemonResponse, type Result } from '@memorybox/core';
-import { LocalStorage } from '@memorybox/storage-local';
+import {
+  CorporateCache,
+  LeaseGuard,
+  LocalStorage,
+  createDefaultDekKeyStore,
+  isFileKeyStoreOptIn,
+  type DekKeyStore,
+} from '@memorybox/storage-local';
 import { SessionTaintTracker } from './auth/taint-tracker.js';
 import { FileTokenStore, type TokenStore } from './auth/token-store.js';
 import { DaemonError } from './errors.js';
 import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
+import { SyncClient, type SyncFetchFn } from './sync/index.js';
 import { ToolRouter } from './tool-router.js';
 import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
 
@@ -43,8 +51,17 @@ export interface MemoryBoxDaemonOptions {
   readonly vaultDir: string;
   readonly dbPath: string;
   readonly socketPath: string;
+  readonly cacheDir?: string;
   readonly tokenStore?: TokenStore;
   readonly tokenStorePath?: string;
+  readonly dekKeyStore?: DekKeyStore;
+  readonly hubUrl?: string | null;
+  readonly hubPublicKeyPem?: string | null;
+  readonly defaultTenantId?: string | null;
+  readonly defaultDeviceId?: string | null;
+  readonly syncFetch?: SyncFetchFn;
+  readonly allowFileKeyStore?: boolean;
+  readonly now?: () => Date;
   readonly maxFrameBytes?: number;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
@@ -54,7 +71,9 @@ export class MemoryBoxDaemon {
   public readonly socketPath: string;
   public readonly tokenStore: TokenStore;
   public readonly taintTracker: SessionTaintTracker;
+  public readonly corporateCache: CorporateCache;
   private readonly options: MemoryBoxDaemonOptions;
+  private readonly fileKeyStoreOptIn: boolean;
   private storage: LocalStorage | null = null;
   private udsServer: UdsServer | null = null;
   private toolRouter: ToolRouter | null = null;
@@ -71,6 +90,23 @@ export class MemoryBoxDaemon {
         options.tokenStorePath ?? path.join(path.dirname(this.socketPath), 'tokens.json');
       this.tokenStore = new FileTokenStore(defaultTokensPath);
     }
+
+    const baseDir = path.dirname(path.resolve(options.dbPath));
+    const cacheDir = options.cacheDir ?? path.join(baseDir, 'cache');
+    const keysDir = path.join(path.dirname(this.socketPath), 'keys');
+    this.fileKeyStoreOptIn = options.allowFileKeyStore ?? isFileKeyStoreOptIn(process.env);
+
+    const dekKeyStore =
+      options.dekKeyStore ??
+      createDefaultDekKeyStore({
+        allowFileKeyStore: this.fileKeyStoreOptIn,
+        keysDir,
+      });
+
+    this.corporateCache = new CorporateCache({
+      cacheRootDir: cacheDir,
+      keyStore: dekKeyStore,
+    });
   }
 
   public getStorage(): LocalStorage | null {
@@ -96,6 +132,21 @@ export class MemoryBoxDaemon {
 
     this.startedAtMs = Date.now();
     this.storage = storageResult.value;
+    const nowFn = this.options.now ?? (() => new Date());
+    const leaseGuard = new LeaseGuard({
+      repository: storageResult.value,
+      hubPublicKey: this.options.hubPublicKeyPem ?? null,
+      now: nowFn,
+    });
+    const syncClient = new SyncClient({
+      storage: storageResult.value,
+      corporateCache: this.corporateCache,
+      hubUrl: this.options.hubUrl ?? null,
+      hubPublicKey: this.options.hubPublicKeyPem ?? null,
+      fetchFn: this.options.syncFetch,
+      now: nowFn,
+    });
+
     this.toolRouter = new ToolRouter({
       storage: storageResult.value,
       socketPath: this.socketPath,
@@ -104,6 +155,14 @@ export class MemoryBoxDaemon {
       taintTracker: this.taintTracker,
       handoffMetadataProvider: this.options.handoffMetadataProvider,
       constitutionHashProvider: this.options.constitutionHashProvider,
+      corporateCache: this.corporateCache,
+      leaseGuard,
+      syncClient,
+      hubPublicKeyPem: this.options.hubPublicKeyPem ?? null,
+      defaultTenantId: this.options.defaultTenantId ?? null,
+      defaultDeviceId: this.options.defaultDeviceId ?? null,
+      fileKeyStoreOptIn: this.fileKeyStoreOptIn,
+      now: nowFn,
     });
 
     const server = new UdsServer({

@@ -11,7 +11,14 @@ export type StorageErrorCode =
   | 'CONFLICT_RESOLUTION_REQUIRED'
   | 'SECRET_DETECTED'
   | 'SCOPE_VIOLATION'
-  | 'PATH_TRAVERSAL';
+  | 'PATH_TRAVERSAL'
+  | 'KEYSTORE_UNAVAILABLE'
+  | 'KEYSTORE_ERROR'
+  | 'DEK_MISSING'
+  | 'INVALID_DEK'
+  | 'ENCRYPTION_FAILED'
+  | 'DECRYPTION_FAILED'
+  | 'INVALID_TENANT_ID';
 
 export class StorageError extends Error {
   public readonly code: StorageErrorCode;
