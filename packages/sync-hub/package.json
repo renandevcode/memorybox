@@ -19,7 +19,8 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "migrate": "node dist/db/migrate-bin.js",
-    "start": "node dist/bin.js"
+    "start": "node dist/bin.js",
+    "test:rls": "pnpm --workspace-root run test:rls"
   },
   "dependencies": {
     "@memorybox/core": "workspace:*",

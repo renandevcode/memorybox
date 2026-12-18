@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MIN_SESSION_SECRET_BYTES } from './auth/session-token.js';
 import { SyncHubConfigError } from './errors.js';
 
 export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
@@ -34,6 +35,11 @@ export const SyncHubEnvSchema = z.object({
   PG_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
   PG_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(100).max(60000).default(10000),
   PG_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(5000),
+  SYNC_HUB_SESSION_SECRET: z
+    .string({ required_error: 'Session secret is required' })
+    .refine((value) => Buffer.byteLength(value, 'utf8') >= MIN_SESSION_SECRET_BYTES, {
+      message: `Session secret must be at least ${MIN_SESSION_SECRET_BYTES} bytes`,
+    }),
 });
 
 export const MigratorEnvSchema = z.object({
@@ -51,6 +57,8 @@ export interface SyncHubConfig {
   readonly pgPoolMax: number;
   readonly pgStatementTimeoutMs: number;
   readonly pgConnectTimeoutMs: number;
+  /** HMAC key for session tokens. Never log this value. */
+  readonly sessionSecret: string;
 }
 
 export interface MigratorConfig {
@@ -86,6 +94,7 @@ export function parseSyncHubConfig(
     pgPoolMax: parsed.data.PG_POOL_MAX,
     pgStatementTimeoutMs: parsed.data.PG_STATEMENT_TIMEOUT_MS,
     pgConnectTimeoutMs: parsed.data.PG_CONNECT_TIMEOUT_MS,
+    sessionSecret: parsed.data.SYNC_HUB_SESSION_SECRET,
   };
 }
 

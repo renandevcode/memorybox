@@ -105,4 +105,13 @@ jobs:
           APP_DATABASE_URL: postgres://memorybox_app:memorybox_app_ci@127.0.0.1:5432/memorybox
           MIGRATOR_DATABASE_URL: postgres://memorybox_migrator:memorybox_migrator_ci@127.0.0.1:5432/memorybox
           POSTGRES_SUPERUSER_URL: postgres://postgres:memorybox_superuser_ci@127.0.0.1:5432/memorybox
+          SYNC_HUB_SESSION_SECRET: memorybox-ci-session-secret-0123456789abcdef
         run: pnpm test:sync-hub:pg
+
+      - name: Run multi-tenant RLS negative suite (fail-closed, mandatory)
+        env:
+          APP_DATABASE_URL: postgres://memorybox_app:memorybox_app_ci@127.0.0.1:5432/memorybox
+          MIGRATOR_DATABASE_URL: postgres://memorybox_migrator:memorybox_migrator_ci@127.0.0.1:5432/memorybox
+          POSTGRES_SUPERUSER_URL: postgres://postgres:memorybox_superuser_ci@127.0.0.1:5432/memorybox
+          SYNC_HUB_SESSION_SECRET: memorybox-ci-session-secret-0123456789abcdef
+        run: pnpm test:rls

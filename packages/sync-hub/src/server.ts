@@ -3,10 +3,15 @@ import type { LogLevel, SyncHubConfig } from './config.js';
 import { createPgPool } from './db/pool.js';
 import { assertNonPrivilegedRole } from './db/role-guard.js';
 import type { PgPoolLike } from './db/types.js';
+import { AccessDeniedError } from './errors.js';
+import { registerTenantAuth } from './http/tenant-auth.js';
+import { registerAuthRoutes } from './routes/auth.js';
 
 export interface SyncHubServerDeps {
   readonly pool: PgPoolLike;
   readonly roleName: string;
+  /** HMAC secret (>= 32 bytes) used to verify session tokens. */
+  readonly sessionSecret: string | Buffer;
   readonly logLevel?: LogLevel;
   readonly now?: () => Date;
 }
@@ -24,6 +29,26 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
   const server = Fastify({
     logger: deps.logLevel === 'silent' ? false : { level: deps.logLevel ?? 'info' },
   });
+
+  registerTenantAuth(server, { pool: deps.pool, sessionSecret: deps.sessionSecret, now });
+
+  server.setErrorHandler((error, request, reply) => {
+    if (error instanceof AccessDeniedError) {
+      return reply.code(error.statusCode).send({ code: error.code, message: error.message });
+    }
+    const statusCode =
+      typeof (error as { statusCode?: unknown }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+    if (statusCode >= 400 && statusCode < 500) {
+      return reply.code(statusCode).send({ code: 'BAD_REQUEST', message: 'Invalid request.' });
+    }
+    // Never forward raw database errors (they may echo keys from other tenants).
+    request.log.error({ err: error }, 'Unhandled Sync Hub error');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR', message: 'Internal server error.' });
+  });
+
+  registerAuthRoutes(server);
 
   server.get('/healthz', async (_request, reply) => {
     return reply.code(200).send({
@@ -83,6 +108,7 @@ export async function startSyncHubServer(config: SyncHubConfig): Promise<Running
   const server = createSyncHubServer({
     pool,
     roleName,
+    sessionSecret: config.sessionSecret,
     logLevel: config.logLevel,
   });
 

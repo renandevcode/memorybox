@@ -47,6 +47,49 @@ export class TenantContextError extends SyncHubError {
   }
 }
 
+/**
+ * Codes returned to HTTP clients when authentication or authorization fails.
+ * These are stable wire-level codes (DATA_AND_SYNC_SPEC.md §4).
+ */
+export type AccessDeniedCode =
+  | 'TOKEN_MISSING'
+  | 'TOKEN_INVALID'
+  | 'TOKEN_EXPIRED'
+  | 'TENANT_MISMATCH'
+  | 'NOT_A_MEMBER'
+  | 'LEASE_REVOKED'
+  | 'UNAUTHORIZED_REVOKED'
+  | 'POLICY_VERSION_STALE'
+  | 'FORBIDDEN_ROLE';
+
+export const ACCESS_DENIED_STATUS: Readonly<Record<AccessDeniedCode, 401 | 403>> = {
+  TOKEN_MISSING: 401,
+  TOKEN_INVALID: 401,
+  TOKEN_EXPIRED: 401,
+  POLICY_VERSION_STALE: 401,
+  TENANT_MISMATCH: 403,
+  NOT_A_MEMBER: 403,
+  LEASE_REVOKED: 403,
+  UNAUTHORIZED_REVOKED: 403,
+  FORBIDDEN_ROLE: 403,
+};
+
+/**
+ * Raised by session verification and the Policy Engine. Thrown inside
+ * `withTenantTx`, it forces a ROLLBACK before any business logic runs.
+ */
+export class AccessDeniedError extends Error {
+  public readonly code: AccessDeniedCode;
+  public readonly statusCode: 401 | 403;
+
+  public constructor(code: AccessDeniedCode, message: string) {
+    super(message);
+    this.name = new.target.name;
+    this.code = code;
+    this.statusCode = ACCESS_DENIED_STATUS[code];
+  }
+}
+
 export class MigrationError extends SyncHubError {
   public readonly version?: string;
 

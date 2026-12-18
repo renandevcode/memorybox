@@ -10,11 +10,14 @@ export {
   type SyncHubConfig,
 } from './config.js';
 export {
+  ACCESS_DENIED_STATUS,
+  AccessDeniedError,
   MigrationError,
   PrivilegedRoleError,
   SyncHubConfigError,
   SyncHubError,
   TenantContextError,
+  type AccessDeniedCode,
   type PrivilegedRoleDetails,
   type SyncHubErrorCode,
 } from './errors.js';
@@ -39,3 +42,43 @@ export {
   type RunningSyncHub,
   type SyncHubServerDeps,
 } from './server.js';
+export {
+  MAX_SESSION_TOKEN_LENGTH,
+  MIN_SESSION_SECRET_BYTES,
+  SESSION_TOKEN_TTL_SECONDS,
+  SessionClaimsSchema,
+  signSessionToken,
+  toSessionSecretKey,
+  verifySessionToken,
+  type SessionClaims,
+  type SessionTokenSubject,
+  type SignSessionTokenOptions,
+  type VerifySessionTokenResult,
+} from './auth/session-token.js';
+export {
+  authorizeTenantAction,
+  loadMembership,
+  type AuthorizedSession,
+  type AuthorizedTxContext,
+} from './auth/session.js';
+export {
+  MEMBERSHIP_ROLES,
+  POLICY_ACTIONS,
+  POLICY_ACTION_KIND,
+  decide,
+  isMembershipRole,
+  isPolicyAction,
+  type MembershipRole,
+  type MembershipState,
+  type PolicyAction,
+  type PolicyActionKind,
+  type PolicyDecision,
+  type PolicyInput,
+} from './policy/engine.js';
+export {
+  TENANT_HEADER,
+  createTenantAuth,
+  registerTenantAuth,
+  type TenantAuth,
+  type TenantAuthOptions,
+} from './http/tenant-auth.js';

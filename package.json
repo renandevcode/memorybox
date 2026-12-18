@@ -13,6 +13,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:sync-hub:pg": "REQUIRE_POSTGRES_TESTS=1 vitest run packages/sync-hub/tests/postgres.integration.test.ts",
+    "test:rls": "vitest run --config vitest.rls.config.ts",
     "sync-hub:migrate": "pnpm --filter @memorybox/sync-hub migrate",
     "eval": "node packages/daemon/dist/eval-bin.js",
     "lint": "eslint .",

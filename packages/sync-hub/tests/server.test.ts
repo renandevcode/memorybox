@@ -5,6 +5,7 @@ import {
   type PgPoolLike,
   type PgQueryResult,
 } from '../src/index.js';
+import { TEST_SESSION_SECRET } from './support/session-secret.js';
 
 function createHealthPool(mode: 'ok' | 'fail'): PgPoolLike {
   return {
@@ -32,6 +33,7 @@ describe('Sync Hub Fastify routes', () => {
     const app = createSyncHubServer({
       pool: createHealthPool('ok'),
       roleName: 'memorybox_app',
+      sessionSecret: TEST_SESSION_SECRET,
       logLevel: 'silent',
       now: fixedNow,
     });
@@ -62,6 +64,7 @@ describe('Sync Hub Fastify routes', () => {
     const app = createSyncHubServer({
       pool: createHealthPool('fail'),
       roleName: 'memorybox_app',
+      sessionSecret: TEST_SESSION_SECRET,
       logLevel: 'silent',
     });
 
