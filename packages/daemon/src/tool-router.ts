@@ -1,5 +1,6 @@
 import {
   CliHandoffInputSchema,
+  CliNoteInputSchema,
   ContextBootstrapInputSchema,
   LintRepoInputSchema,
   MemoryGetInputSchema,
@@ -18,6 +19,8 @@ import {
   SessionUntaintInputSchema,
   SyncRunInputSchema,
   computeMemoryContentHash,
+  deriveNoteSummary,
+  deriveNoteTitle,
   err,
   formatSecretScanSummary,
   generateUlid,
@@ -25,6 +28,7 @@ import {
   ok,
   scanFieldsForSecrets,
   type CliHandoffOutput,
+  type CliNoteOutput,
   type ClientKind,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -70,7 +74,7 @@ import type { SessionRecord, TokenStore } from './auth/token-store.js';
 import { ContextCompiler, type CorporateLeaseBlockInfo } from './context-compiler.js';
 import { DaemonError } from './errors.js';
 import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/index.js';
-import { lintRepositoryMemory, resolveGitHeadSha } from './lint/index.js';
+import { lintRepositoryMemory, resolveGitHeadSha, resolveGitRepoRoot } from './lint/index.js';
 import { inspectMemoryReceiptForAudit, listMemoryReceiptsForAudit } from './receipt-audit.js';
 import {
   deriveRepoId,
@@ -210,6 +214,8 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
       case 'cli_handoff':
         return this.handleCliHandoff(session, params);
+      case 'cli_note':
+        return this.writeMutex.runExclusive(() => this.handleCliNote(session, params));
       case 'review_list':
         return this.handleReviewList(session, params);
       case 'review_approve':
@@ -1586,6 +1592,258 @@ export class ToolRouter {
       id: validatedItem.data.id,
       lifecycle: validatedItem.data.lifecycle === 'active' ? 'active' : 'proposed',
       requires_human_approval: validatedItem.data.lifecycle === 'proposed',
+    });
+  }
+
+  private async handleCliNote(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<CliNoteOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_note is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliNoteInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_note parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const scopeCheck = assertCanWriteScope(session, input.scope);
+    if (!scopeCheck.ok) {
+      return scopeCheck;
+    }
+
+    if (input.scope === 'org' && input.project_id !== undefined) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'project_id cannot be specified when scope is "org" (omit --project or use --scope project)',
+        ),
+      );
+    }
+
+    if (
+      session.tenant_id !== null &&
+      input.tenant_id !== undefined &&
+      input.tenant_id !== session.tenant_id
+    ) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          'Requested tenant_id does not match the authenticated session tenant',
+        ),
+      );
+    }
+
+    const tenantId =
+      input.scope === 'personal'
+        ? null
+        : (session.tenant_id ?? input.tenant_id ?? this.defaultTenantId);
+
+    const gitRoot =
+      input.repo_path !== undefined ? await resolveGitRepoRoot(input.repo_path) : null;
+
+    let resolvedProjectId: string | null = null;
+    if (input.scope === 'org') {
+      resolvedProjectId = null;
+    } else if (input.project_id !== undefined) {
+      resolvedProjectId = input.project_id;
+    } else if (gitRoot !== null) {
+      resolvedProjectId = deriveRepoId(gitRoot);
+    }
+
+    if (input.scope === 'project' && tenantId !== null && resolvedProjectId === null) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'Corporate project notes require --project <id> when outside a Git repository (or use --scope org)',
+        ),
+      );
+    }
+
+    const projectCheck = assertProjectAllowed(session, resolvedProjectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const origin = deriveWriteOrigin(session);
+    // Invariant 4: Quick notes targeting shared scopes (`project` | `org`) ALWAYS start in quarantine (`proposed`).
+    const lifecycle = getInitialLifecycle(input.scope, origin, {
+      asProposal: input.scope !== 'personal',
+    });
+
+    const title = deriveNoteTitle(input.text, input.title);
+    const bodyMd = input.text;
+    const summary = deriveNoteSummary(bodyMd, title);
+    const relatedPaths = input.related_paths ?? [];
+    const sourceRef = input.source_ref ?? 'cli:note';
+
+    // ARCHITECTURE.md §3.1: Deterministic secret scanner blocks credentials across all scopes before any write.
+    const secretScan = scanFieldsForSecrets({
+      title,
+      summary,
+      body_md: bodyMd,
+      source_ref: sourceRef,
+      related_paths: relatedPaths.join('\n'),
+    });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
+        }),
+      );
+    }
+
+    const now = this.now().toISOString();
+    const id = generateUlid();
+    const contentHash = computeMemoryContentHash({
+      title,
+      summary,
+      body_md: bodyMd,
+    });
+    const resolvedCommitSha = gitRoot !== null ? await resolveGitHeadSha(gitRoot) : null;
+
+    const itemCandidate: MemoryItem = {
+      id,
+      tenant_id: tenantId,
+      project_id: resolvedProjectId,
+      scope: input.scope,
+      epistemic_type: input.epistemic_type,
+      lifecycle,
+      origin,
+      title,
+      summary,
+      body_md: bodyMd,
+      valid_from: now,
+      valid_to: null,
+      replaces_id: null,
+      related_paths: relatedPaths,
+      commit_sha: resolvedCommitSha,
+      provenance: {
+        author_id: session.user_id,
+        source_ref: sourceRef,
+        session_id: session.token_id,
+      },
+      version: 1,
+      content_hash: contentHash,
+      updated_at: now,
+    };
+
+    const validatedItem = MemoryItemSchema.safeParse(itemCandidate);
+    if (!validatedItem.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Constructed MemoryItem failed validation', {
+          details: { issues: validatedItem.error.issues },
+        }),
+      );
+    }
+
+    let filePath: string | null = null;
+    let outboxOperationId: string | null = null;
+
+    if (validatedItem.data.scope === 'personal') {
+      // Invariant 2 & 3: Canonical Markdown (0600 atomic write) first, then SQLite/FTS5 index.
+      const saved = await this.storage.savePersonalItem(validatedItem.data);
+      if (!saved.ok) {
+        return err(new DaemonError('STORAGE_ERROR', saved.error.message, { cause: saved.error }));
+      }
+      filePath = saved.value.relativePath;
+    } else {
+      if (validatedItem.data.tenant_id !== null) {
+        const leaseState = this.storage.getLeaseState(validatedItem.data.tenant_id);
+        if (leaseState.ok && leaseState.value !== null && leaseState.value.revoked !== 0) {
+          return err(
+            new DaemonError(
+              'LEASE_BLOCKED',
+              'Corporate access was revoked by the Sync Hub; cannot propose corporate memory.',
+              {
+                details: {
+                  stale: true,
+                  stale_reason: 'lease_revoked',
+                  action: 'mb sync',
+                },
+              },
+            ),
+          );
+        }
+
+        if (this.corporateCache !== undefined) {
+          const cached = await this.corporateCache.writeItem(
+            validatedItem.data.tenant_id,
+            validatedItem.data,
+          );
+          if (!cached.ok) {
+            return err(
+              new DaemonError('STORAGE_ERROR', cached.error.message, { cause: cached.error }),
+            );
+          }
+        }
+      }
+
+      const indexed = this.storage.upsertIndexedItem(validatedItem.data, null);
+      if (!indexed.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', indexed.error.message, { cause: indexed.error }),
+        );
+      }
+
+      if (validatedItem.data.tenant_id !== null) {
+        const enqueued = this.storage.enqueueOutboxOperation({
+          tenant_id: validatedItem.data.tenant_id,
+          entity_id: validatedItem.data.id,
+          expected_version: 0,
+          operation_type: 'PROPOSE_ITEM',
+          payload: {
+            scope: validatedItem.data.scope,
+            project_id: validatedItem.data.scope === 'org' ? null : validatedItem.data.project_id,
+            epistemic_type: validatedItem.data.epistemic_type,
+            origin: validatedItem.data.origin,
+            title: validatedItem.data.title,
+            summary: validatedItem.data.summary,
+            body_md: validatedItem.data.body_md,
+            valid_from: validatedItem.data.valid_from,
+            valid_to: validatedItem.data.valid_to,
+            related_paths: validatedItem.data.related_paths,
+            commit_sha: validatedItem.data.commit_sha,
+            source_ref: validatedItem.data.provenance.source_ref,
+            session_id: validatedItem.data.provenance.session_id ?? null,
+          },
+          now,
+        });
+        if (!enqueued.ok) {
+          return err(
+            new DaemonError('STORAGE_ERROR', enqueued.error.message, { cause: enqueued.error }),
+          );
+        }
+        outboxOperationId = enqueued.value.operation_id;
+      }
+    }
+
+    return ok({
+      as_of: now,
+      stale: false,
+      id: validatedItem.data.id,
+      scope: validatedItem.data.scope,
+      epistemic_type: validatedItem.data.epistemic_type,
+      lifecycle: validatedItem.data.lifecycle === 'active' ? 'active' : 'proposed',
+      requires_human_approval: validatedItem.data.lifecycle === 'proposed',
+      title: validatedItem.data.title,
+      summary: validatedItem.data.summary,
+      project_id: validatedItem.data.project_id,
+      tenant_id: validatedItem.data.tenant_id,
+      file_path: filePath,
+      outbox_operation_id: outboxOperationId,
+      queued_for_sync: outboxOperationId !== null,
     });
   }
 

@@ -18,6 +18,7 @@ export {
 } from './commands/hook.js';
 export { runInitCommand } from './commands/init.js';
 export { runLintCommand } from './commands/lint.js';
+export { runNoteCommand } from './commands/note.js';
 export { runReceiptsCommand } from './commands/receipts.js';
 export { runReindexCommand } from './commands/reindex.js';
 export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
@@ -147,6 +148,7 @@ export {
   type UnifiedDiffOptions,
 } from './setup/index.js';
 export {
+  callDaemonCliNote,
   callDaemonContextBootstrap,
   callDaemonHandoff,
   callDaemonHealth,

@@ -28,7 +28,43 @@ describe('Sync Hub configuration', () => {
       pgConnectTimeoutMs: 5000,
       sessionSecret: SECRET,
       leasePrivateKey: TEST_LEASE_PRIVATE_KEY_BASE64,
+      captureRateLimitMax: 30,
+      captureRateLimitWindowMs: 60000,
+      corsOrigins: [],
     });
+  });
+
+  it('parses capture rate limit and opt-in CORS origins while rejecting wildcard "*"', () => {
+    const base = {
+      APP_DATABASE_URL: 'postgres://memorybox_app:pw@127.0.0.1:5433/memorybox',
+      SYNC_HUB_SESSION_SECRET: SECRET,
+      SYNC_HUB_LEASE_PRIVATE_KEY: TEST_LEASE_PRIVATE_KEY_BASE64,
+    };
+
+    const parsed = parseSyncHubConfig({
+      ...base,
+      CAPTURE_RATE_LIMIT_MAX: '15',
+      CAPTURE_RATE_LIMIT_WINDOW_MS: '30000',
+      SYNC_HUB_CORS_ORIGINS: 'https://capture.example.com, http://localhost:4173',
+    });
+
+    expect(parsed.captureRateLimitMax).toBe(15);
+    expect(parsed.captureRateLimitWindowMs).toBe(30000);
+    expect(parsed.corsOrigins).toEqual(['https://capture.example.com', 'http://localhost:4173']);
+
+    expect(() =>
+      parseSyncHubConfig({
+        ...base,
+        SYNC_HUB_CORS_ORIGINS: '*',
+      }),
+    ).toThrow(SyncHubConfigError);
+
+    expect(() =>
+      parseSyncHubConfig({
+        ...base,
+        SYNC_HUB_CORS_ORIGINS: 'http://insecure.example.com',
+      }),
+    ).toThrow(SyncHubConfigError);
   });
 
   it('parses custom host, port, pool limits and optional MIGRATOR_DATABASE_URL', () => {

@@ -4,6 +4,7 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import {
   CliHandoffOutputSchema,
+  CliNoteOutputSchema,
   ContextBootstrapOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
@@ -22,6 +23,8 @@ import {
   ok,
   type CliHandoffInput,
   type CliHandoffOutput,
+  type CliNoteInput,
+  type CliNoteOutput,
   type ContextBootstrapInput,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -357,6 +360,15 @@ export async function callDaemonHandoff(
     CliHandoffOutputSchema,
     timeoutMs,
   );
+}
+
+export async function callDaemonCliNote(
+  socketPath: string,
+  token: string,
+  params: CliNoteInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliNoteOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'cli_note', params, CliNoteOutputSchema, timeoutMs);
 }
 
 export async function callDaemonReviewList(

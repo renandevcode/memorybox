@@ -2,9 +2,69 @@ import { parseEd25519PrivateKey } from '@memorybox/core';
 import { z } from 'zod';
 import { MIN_SESSION_SECRET_BYTES } from './auth/session-token.js';
 import { SyncHubConfigError } from './errors.js';
+import {
+  DEFAULT_CAPTURE_RATE_LIMIT_MAX,
+  DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS,
+} from './http/rate-limit.js';
 
 export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+export function normalizeCorsOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '*') {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return null;
+    }
+    if (parsed.pathname !== '/' || parsed.search.length > 0 || parsed.hash.length > 0) {
+      return null;
+    }
+    if (parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+    if (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const CorsOriginsEnvSchema = z.preprocess(
+  (value) => (typeof value === 'string' ? value.trim() : ''),
+  z.string().transform((raw, ctx): readonly string[] => {
+    if (raw.length === 0) {
+      return [];
+    }
+    const items = raw
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+
+    const normalized: string[] = [];
+    for (const item of items) {
+      const origin = normalizeCorsOrigin(item);
+      if (origin === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid CORS origin "${item}" (wildcard "*" is forbidden; use exact https:// or loopback http:// origins)`,
+        });
+        return z.NEVER;
+      }
+      if (!normalized.includes(origin)) {
+        normalized.push(origin);
+      }
+    }
+    return normalized;
+  }),
+);
 
 const PostgresUrlSchema = z
   .string()
@@ -54,6 +114,19 @@ export const SyncHubEnvSchema = z.object({
       },
       { message: 'Lease signing key must be a valid Ed25519 private key (PEM or base64 PEM)' },
     ),
+  CAPTURE_RATE_LIMIT_MAX: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .default(DEFAULT_CAPTURE_RATE_LIMIT_MAX),
+  CAPTURE_RATE_LIMIT_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .min(1000)
+    .max(3_600_000)
+    .default(DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS),
+  SYNC_HUB_CORS_ORIGINS: CorsOriginsEnvSchema.optional().default(''),
 });
 
 export const MigratorEnvSchema = z.object({
@@ -75,6 +148,9 @@ export interface SyncHubConfig {
   readonly sessionSecret: string;
   /** Ed25519 private key (PEM or base64 PEM) for signing 7-day offline leases. Never log this value. */
   readonly leasePrivateKey: string;
+  readonly captureRateLimitMax: number;
+  readonly captureRateLimitWindowMs: number;
+  readonly corsOrigins: readonly string[];
 }
 
 export interface MigratorConfig {
@@ -112,6 +188,9 @@ export function parseSyncHubConfig(
     pgConnectTimeoutMs: parsed.data.PG_CONNECT_TIMEOUT_MS,
     sessionSecret: parsed.data.SYNC_HUB_SESSION_SECRET,
     leasePrivateKey: parsed.data.SYNC_HUB_LEASE_PRIVATE_KEY,
+    captureRateLimitMax: parsed.data.CAPTURE_RATE_LIMIT_MAX,
+    captureRateLimitWindowMs: parsed.data.CAPTURE_RATE_LIMIT_WINDOW_MS,
+    corsOrigins: parsed.data.SYNC_HUB_CORS_ORIGINS,
   };
 }
 

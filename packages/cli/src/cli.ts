@@ -6,6 +6,7 @@ import { runHandoffCommand } from './commands/handoff.js';
 import { runHookCommand } from './commands/hook.js';
 import { runInitCommand } from './commands/init.js';
 import { runLintCommand } from './commands/lint.js';
+import { runNoteCommand } from './commands/note.js';
 import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
@@ -28,6 +29,7 @@ Commands:
   daemon     Control the single local Daemon process (start | stop | status)
   hook       Lightweight fail-open agent lifecycle hook handler (session-start | stop)
   compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
+  note       Capture a quick personal note or quarantined team proposal in <= 2s
   handoff    Capture or inspect a deterministic passive HandoffPacket via Git
   review     List proposed and contested shared memory items awaiting human review
   approve    Approve a quarantined memory item (proposed -> active, handles replaces_id)
@@ -89,6 +91,8 @@ export async function runCli(
       return runHookCommand(rest, io);
     case 'compile':
       return runCompileCommand(rest, io);
+    case 'note':
+      return runNoteCommand(rest, io);
     case 'handoff':
       return runHandoffCommand(rest, io);
     case 'review':

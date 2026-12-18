@@ -2,6 +2,7 @@ export {
   LOG_LEVELS,
   MigratorEnvSchema,
   SyncHubEnvSchema,
+  normalizeCorsOrigin,
   parseMigratorConfig,
   parseSyncHubConfig,
   redactDatabaseUrl,
@@ -94,4 +95,12 @@ export {
   type TeamReviewApproveResult,
   type TeamReviewRejectResult,
 } from './review/service.js';
+export {
+  DEFAULT_CAPTURE_RATE_LIMIT_MAX,
+  DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS,
+  SlidingWindowRateLimiter,
+  type RateLimitConfig,
+  type RateLimitDecision,
+} from './http/rate-limit.js';
+export { registerCaptureRoutes, type CaptureRoutesOptions } from './routes/capture.js';
 export { registerReviewRoutes, type ReviewRoutesOptions } from './routes/review.js';

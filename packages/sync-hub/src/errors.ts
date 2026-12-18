@@ -113,21 +113,25 @@ export type SyncRequestErrorCode =
   | 'INVALID_REFERENCE'
   | 'VERSION_CONFLICT'
   | 'CONFLICT_RESOLUTION_REQUIRED'
-  | 'INVALID_LIFECYCLE_TRANSITION';
+  | 'INVALID_LIFECYCLE_TRANSITION'
+  | 'RATE_LIMITED'
+  | 'CORS_ORIGIN_FORBIDDEN';
 
 export class SyncRequestError extends Error {
   public readonly code: SyncRequestErrorCode;
-  public readonly statusCode: 400 | 403 | 404 | 409 | 422;
+  public readonly statusCode: 400 | 403 | 404 | 409 | 422 | 429;
   public readonly findings?: readonly SecretFinding[];
   public readonly details?: Readonly<Record<string, unknown>>;
+  public readonly retryAfterSeconds?: number;
 
   public constructor(
     code: SyncRequestErrorCode,
-    statusCode: 400 | 403 | 404 | 409 | 422,
+    statusCode: 400 | 403 | 404 | 409 | 422 | 429,
     message: string,
     options?: {
       readonly findings?: readonly SecretFinding[];
       readonly details?: Readonly<Record<string, unknown>>;
+      readonly retryAfterSeconds?: number;
     },
   ) {
     super(message);
@@ -136,5 +140,6 @@ export class SyncRequestError extends Error {
     this.statusCode = statusCode;
     this.findings = options?.findings;
     this.details = options?.details;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
   }
 }

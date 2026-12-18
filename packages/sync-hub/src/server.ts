@@ -6,8 +6,10 @@ import { createPgPool } from './db/pool.js';
 import { assertNonPrivilegedRole } from './db/role-guard.js';
 import type { PgPoolLike } from './db/types.js';
 import { AccessDeniedError, SyncHubConfigError, SyncRequestError } from './errors.js';
+import type { RateLimitConfig } from './http/rate-limit.js';
 import { registerTenantAuth } from './http/tenant-auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerCaptureRoutes } from './routes/capture.js';
 import { registerReviewRoutes } from './routes/review.js';
 import { registerSyncRoutes } from './routes/sync.js';
 
@@ -20,6 +22,8 @@ export interface SyncHubServerDeps {
   readonly leasePrivateKey: string | KeyObject;
   readonly logLevel?: LogLevel;
   readonly now?: () => Date;
+  readonly captureRateLimit?: Partial<RateLimitConfig>;
+  readonly corsOrigins?: readonly string[];
 }
 
 export interface RunningSyncHub {
@@ -52,6 +56,9 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
       return reply.code(error.statusCode).send({ code: error.code, message: error.message });
     }
     if (error instanceof SyncRequestError) {
+      if (error.retryAfterSeconds !== undefined) {
+        reply.header('Retry-After', String(error.retryAfterSeconds));
+      }
       return reply.code(error.statusCode).send({
         code: error.code,
         message: error.message,
@@ -74,6 +81,11 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
   registerAuthRoutes(server);
   registerSyncRoutes(server, { leasePrivateKey, now });
   registerReviewRoutes(server, { now });
+  registerCaptureRoutes(server, {
+    now,
+    rateLimit: deps.captureRateLimit,
+    corsOrigins: deps.corsOrigins,
+  });
 
   server.get('/healthz', async (_request, reply) => {
     return reply.code(200).send({
@@ -136,6 +148,11 @@ export async function startSyncHubServer(config: SyncHubConfig): Promise<Running
     sessionSecret: config.sessionSecret,
     leasePrivateKey: config.leasePrivateKey,
     logLevel: config.logLevel,
+    captureRateLimit: {
+      maxRequests: config.captureRateLimitMax,
+      windowMs: config.captureRateLimitWindowMs,
+    },
+    corsOrigins: config.corsOrigins,
   });
 
   try {

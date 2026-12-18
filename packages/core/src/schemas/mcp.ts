@@ -588,11 +588,48 @@ export const LintRepoOutputSchema = z.object({
 });
 export type LintRepoOutput = z.infer<typeof LintRepoOutputSchema>;
 
+// Daemon quick note capture (internal UDS method for CLI only, never exposed as MCP tool)
+export const CLI_NOTE_MAX_TEXT_LENGTH = 16_384;
+
+export const CliNoteInputSchema = z
+  .object({
+    text: z.string().trim().min(1).max(CLI_NOTE_MAX_TEXT_LENGTH),
+    title: z.string().trim().min(1).max(200).optional(),
+    scope: ScopeSchema.default('personal'),
+    epistemic_type: EpistemicTypeSchema.default('observation'),
+    related_paths: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
+    project_id: z.string().trim().min(1).max(200).optional(),
+    repo_path: z.string().trim().min(1).optional(),
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+    source_ref: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+export type CliNoteInput = z.infer<typeof CliNoteInputSchema>;
+
+export const CliNoteOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  stale: z.boolean(),
+  id: UlidSchema,
+  scope: ScopeSchema,
+  epistemic_type: EpistemicTypeSchema,
+  lifecycle: z.enum(['active', 'proposed']),
+  requires_human_approval: z.boolean(),
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().min(1).max(280),
+  project_id: z.string().min(1).nullable(),
+  tenant_id: z.string().min(1).nullable(),
+  file_path: z.string().min(1).nullable(),
+  outbox_operation_id: UlidSchema.nullable(),
+  queued_for_sync: z.boolean(),
+});
+export type CliNoteOutput = z.infer<typeof CliNoteOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
   'reindex',
   'cli_handoff',
+  'cli_note',
   'review_list',
   'review_approve',
   'review_reject',
