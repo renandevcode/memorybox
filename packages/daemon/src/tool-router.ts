@@ -6,6 +6,7 @@ import {
   MemoryItemSchema,
   MemoryProposeInputSchema,
   MemorySearchInputSchema,
+  ReindexInputSchema,
   computeHandoffChecksum,
   computeMemoryContentHash,
   err,
@@ -21,6 +22,7 @@ import {
   type MemoryItem,
   type MemoryProposeOutput,
   type MemorySearchOutput,
+  type ReindexOutput,
   type Result,
 } from '@memorybox/core';
 import type { LocalStorage } from '@memorybox/storage-local';
@@ -98,6 +100,8 @@ export class ToolRouter {
     switch (method) {
       case 'health':
         return ok(this.handleHealth());
+      case 'reindex':
+        return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -119,6 +123,49 @@ export class ToolRouter {
       socket_path: this.socketPath,
       sqlite_pragmas: this.storage.getPragmaStatus(),
     };
+  }
+
+  private async handleReindex(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<ReindexOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `reindex is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReindexInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid reindex parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const result = await this.storage.reindex({
+      strictHash: parsed.data.strict_hash,
+      failOnError: parsed.data.fail_on_error,
+    });
+    if (!result.ok) {
+      return err(new DaemonError('STORAGE_ERROR', result.error.message, { cause: result.error }));
+    }
+
+    return ok({
+      indexed_count: result.value.indexedCount,
+      skipped_count: result.value.skippedCount,
+      hash_drift_files: [...result.value.hashDriftFiles],
+      errors: result.value.errors.map((entry) => ({
+        relative_path: entry.relativePath,
+        code: entry.code,
+        message: entry.message,
+      })),
+      duration_ms: result.value.durationMs,
+    });
   }
 
   private async handleContextBootstrap(

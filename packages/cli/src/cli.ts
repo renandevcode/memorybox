@@ -1,0 +1,60 @@
+import { runCompileCommand } from './commands/compile.js';
+import { runReindexCommand } from './commands/reindex.js';
+import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
+
+export const CLI_VERSION = '0.1.0';
+
+const ROOT_HELP = `Memory Box CLI (mb) v${CLI_VERSION}
+
+Usage: mb <command> [options]
+
+Commands:
+  compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
+  reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
+
+Global Options:
+  -h, --help       Show this help message
+  -v, --version    Print CLI version
+
+Run "mb <command> --help" for command-specific options.
+`;
+
+export function createDefaultCliIo(): CliIo {
+  return {
+    cwd: process.cwd(),
+    env: process.env,
+    stdout: (text: string) => {
+      process.stdout.write(text);
+    },
+    stderr: (text: string) => {
+      process.stderr.write(text);
+    },
+  };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo = createDefaultCliIo(),
+): Promise<CliExitCode> {
+  const [command, ...rest] = argv;
+
+  if (command === undefined || command === '-h' || command === '--help' || command === 'help') {
+    io.stdout(ROOT_HELP);
+    return EXIT_OK;
+  }
+
+  if (command === '-v' || command === '--version') {
+    io.stdout(`${CLI_VERSION}\n`);
+    return EXIT_OK;
+  }
+
+  switch (command) {
+    case 'compile':
+      return runCompileCommand(rest, io);
+    case 'reindex':
+      return runReindexCommand(rest, io);
+    default:
+      io.stderr(`Unknown command: "${command}"\n\n${ROOT_HELP}`);
+      return EXIT_USAGE;
+  }
+}

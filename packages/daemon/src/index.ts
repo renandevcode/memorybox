@@ -15,7 +15,36 @@ export {
   deriveWriteOrigin,
   resolveEffectiveSearchScopes,
 } from './auth/session.js';
-export { deriveSummaryFromBody, estimateJsonTokens, truncateText } from './token-budget.js';
+export {
+  deriveSummaryFromBody,
+  estimateJsonTokens,
+  estimateMarkdownTokens,
+  truncateText,
+} from './token-budget.js';
+export {
+  BEGIN_MARKER_PREFIX,
+  ConstitutionError,
+  DEFAULT_CONSTITUTION_DIR,
+  DEFAULT_CONSTITUTION_MAX_TOKENS,
+  DEFAULT_CONSTITUTION_TARGETS,
+  END_MARKER,
+  assertNoReservedMarkers,
+  compileConstitution,
+  formatBeginMarker,
+  injectManagedBlock,
+  loadConstitutionSources,
+  normalizeLineEndings,
+  renderManagedBlock,
+  type CompileConstitutionOptions,
+  type ConstitutionCompileReport,
+  type ConstitutionErrorCode,
+  type ConstitutionErrorOptions,
+  type ConstitutionSourceSection,
+  type LoadedConstitution,
+  type MarkerInjectionResult,
+  type TargetCompileResult,
+  type TargetCompileStatus,
+} from './constitution/index.js';
 export {
   DefaultConstitutionHashProvider,
   DefaultHandoffMetadataProvider,

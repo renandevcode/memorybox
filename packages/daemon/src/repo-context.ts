@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { computeSha256, type ContentHash } from '@memorybox/core';
+import { loadConstitutionSources, normalizeLineEndings } from './constitution/index.js';
 
 export interface RepoHandoffMetadata {
   readonly branch: string;
@@ -51,34 +52,21 @@ export class DefaultHandoffMetadataProvider implements HandoffMetadataProvider {
 
 export class DefaultConstitutionHashProvider implements ConstitutionHashProvider {
   public async computeHash(repoPath: string): Promise<ContentHash> {
+    const loaded = await loadConstitutionSources(repoPath);
+    if (loaded.ok) {
+      return loaded.value.constitutionHash;
+    }
+
     const resolvedRepo = path.resolve(repoPath);
     const parts: string[] = [];
 
-    const constitutionDir = path.join(resolvedRepo, '.memorybox', 'constitution');
-    try {
-      const entries = await fs.readdir(constitutionDir, { withFileTypes: true });
-      const mdFiles = entries
-        .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
-        .map((entry) => entry.name)
-        .sort();
-
-      for (const fileName of mdFiles) {
-        const content = await fs.readFile(path.join(constitutionDir, fileName), 'utf8');
-        parts.push(`.memorybox/constitution/${fileName}\n${content}`);
-      }
-    } catch {
-      // Constitution directory does not exist yet (Task 1.5).
-    }
-
-    if (parts.length === 0) {
-      for (const candidate of ['AGENTS.md', 'CLAUDE.md']) {
-        try {
-          const content = await fs.readFile(path.join(resolvedRepo, candidate), 'utf8');
-          parts.push(`${candidate}\n${content}`);
-          break;
-        } catch {
-          // Optional fallback file not present.
-        }
+    for (const candidate of ['AGENTS.md', 'CLAUDE.md']) {
+      try {
+        const content = await fs.readFile(path.join(resolvedRepo, candidate), 'utf8');
+        parts.push(`${candidate}\n${normalizeLineEndings(content)}`);
+        break;
+      } catch {
+        // Optional fallback file not present.
       }
     }
 

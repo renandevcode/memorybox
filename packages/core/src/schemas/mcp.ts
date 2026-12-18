@@ -165,9 +165,35 @@ export const DaemonHealthOutputSchema = z.object({
 });
 export type DaemonHealthOutput = z.infer<typeof DaemonHealthOutputSchema>;
 
+// Daemon reindex (internal UDS method for CLI only, never exposed as MCP tool)
+export const ReindexInputSchema = z
+  .object({
+    strict_hash: z.boolean().optional(),
+    fail_on_error: z.boolean().optional(),
+  })
+  .strict();
+export type ReindexInput = z.infer<typeof ReindexInputSchema>;
+
+export const ReindexFileErrorSchema = z.object({
+  relative_path: z.string().min(1),
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+export type ReindexFileErrorPayload = z.infer<typeof ReindexFileErrorSchema>;
+
+export const ReindexOutputSchema = z.object({
+  indexed_count: z.number().int().nonnegative(),
+  skipped_count: z.number().int().nonnegative(),
+  hash_drift_files: z.array(z.string().min(1)),
+  errors: z.array(ReindexFileErrorSchema),
+  duration_ms: z.number().nonnegative(),
+});
+export type ReindexOutput = z.infer<typeof ReindexOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
+  'reindex',
   'context_bootstrap',
   'memory_search',
   'memory_get',

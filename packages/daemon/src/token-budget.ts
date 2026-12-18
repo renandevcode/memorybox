@@ -14,6 +14,18 @@ export function estimateJsonTokens(value: unknown): number {
   return Math.ceil(bytes / CHARS_PER_TOKEN_CONSERVATIVE);
 }
 
+/**
+ * Conservative deterministic token estimator for Markdown documents (e.g. compiled Constitution).
+ * Uses UTF-8 byte length / 3.5 to match the JSON bootstrap estimator.
+ */
+export function estimateMarkdownTokens(markdown: string): number {
+  if (markdown.length === 0) {
+    return 0;
+  }
+  const bytes = Buffer.byteLength(markdown, 'utf8');
+  return Math.ceil(bytes / CHARS_PER_TOKEN_CONSERVATIVE);
+}
+
 export function truncateText(input: string, maxChars: number): string {
   const normalized = input.replace(/\s+/g, ' ').trim();
   if (normalized.length <= maxChars) {

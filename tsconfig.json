@@ -12,6 +12,9 @@
     },
     {
       "path": "./packages/mcp-shim"
+    },
+    {
+      "path": "./packages/cli"
     }
   ]
 }

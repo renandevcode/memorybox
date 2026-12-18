@@ -210,6 +210,21 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.8)(supports-color@7.2.0)(yaml@2.9.1)
 
+  packages/cli:
+    dependencies:
+      '@memorybox/core':
+        specifier: workspace:*
+        version: link:../core
+      '@memorybox/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@memorybox/storage-local':
+        specifier: workspace:*
+        version: link:../storage-local
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+
   packages/core:
     dependencies:
       zod:
