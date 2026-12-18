@@ -10,6 +10,9 @@ import {
   ReviewApproveOutputSchema,
   ReviewListOutputSchema,
   ReviewRejectOutputSchema,
+  SessionStatusOutputSchema,
+  SessionTaintOutputSchema,
+  SessionUntaintOutputSchema,
   err,
   ok,
   type CliHandoffInput,
@@ -26,6 +29,12 @@ import {
   type ReviewListOutput,
   type ReviewRejectInput,
   type ReviewRejectOutput,
+  type SessionStatusInput,
+  type SessionStatusOutput,
+  type SessionTaintInput,
+  type SessionTaintOutput,
+  type SessionUntaintInput,
+  type SessionUntaintOutput,
 } from '@memorybox/core';
 import type { ZodType, ZodTypeDef } from 'zod';
 
@@ -379,6 +388,54 @@ export async function callDaemonReviewReject(
     'review_reject',
     params,
     ReviewRejectOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonSessionStatus(
+  socketPath: string,
+  token: string,
+  params: SessionStatusInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<SessionStatusOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'session_status',
+    params,
+    SessionStatusOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonSessionTaint(
+  socketPath: string,
+  token: string,
+  params: SessionTaintInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<SessionTaintOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'session_taint',
+    params,
+    SessionTaintOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonSessionUntaint(
+  socketPath: string,
+  token: string,
+  params: SessionUntaintInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<SessionUntaintOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'session_untaint',
+    params,
+    SessionUntaintOutputSchema,
     timeoutMs,
   );
 }

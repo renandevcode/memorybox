@@ -10,12 +10,18 @@ import {
   ReviewApproveInputSchema,
   ReviewListInputSchema,
   ReviewRejectInputSchema,
+  SessionStatusInputSchema,
+  SessionTaintInputSchema,
+  SessionUntaintInputSchema,
   computeMemoryContentHash,
   err,
+  formatSecretScanSummary,
   generateUlid,
   getInitialLifecycle,
   ok,
+  scanFieldsForSecrets,
   type CliHandoffOutput,
+  type ClientKind,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
   type DaemonMethod,
@@ -31,6 +37,10 @@ import {
   type ReviewQueueLifecycle,
   type ReviewRejectOutput,
   type Scope,
+  type SessionStatusOutput,
+  type SessionTaintOutput,
+  type SessionTaintState,
+  type SessionUntaintOutput,
 } from '@memorybox/core';
 import type { LocalStorage, StorageError } from '@memorybox/storage-local';
 import {
@@ -40,7 +50,8 @@ import {
   deriveWriteOrigin,
   resolveEffectiveSearchScopes,
 } from './auth/session.js';
-import type { SessionRecord } from './auth/token-store.js';
+import { SessionTaintTracker, isUntrustedSourceRef } from './auth/taint-tracker.js';
+import type { SessionRecord, TokenStore } from './auth/token-store.js';
 import { ContextCompiler } from './context-compiler.js';
 import { DaemonError } from './errors.js';
 import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/index.js';
@@ -65,6 +76,11 @@ function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
       });
     case 'CONFLICT_RESOLUTION_REQUIRED':
       return new DaemonError('CONFLICT_RESOLUTION_REQUIRED', error.message, {
+        cause: error,
+        details,
+      });
+    case 'SECRET_DETECTED':
+      return new DaemonError('SECRET_DETECTED', error.message, {
         cause: error,
         details,
       });
@@ -98,6 +114,8 @@ export interface ToolRouterOptions {
   readonly storage: LocalStorage;
   readonly socketPath: string;
   readonly startedAtMs: number;
+  readonly tokenStore?: TokenStore;
+  readonly taintTracker?: SessionTaintTracker;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
 }
@@ -106,6 +124,8 @@ export class ToolRouter {
   private readonly storage: LocalStorage;
   private readonly socketPath: string;
   private readonly startedAtMs: number;
+  private readonly tokenStore?: TokenStore;
+  private readonly taintTracker: SessionTaintTracker;
   private readonly passiveHandoffEngine: PassiveHandoffEngine;
   private readonly contextCompiler: ContextCompiler;
   private readonly writeMutex = new AsyncMutex();
@@ -115,6 +135,8 @@ export class ToolRouter {
     this.storage = options.storage;
     this.socketPath = options.socketPath;
     this.startedAtMs = options.startedAtMs;
+    this.tokenStore = options.tokenStore;
+    this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
     const handoffMetadataProvider =
       options.handoffMetadataProvider ?? new GitHandoffMetadataProvider();
     this.passiveHandoffEngine = new PassiveHandoffEngine({
@@ -149,6 +171,12 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() =>
           Promise.resolve(this.handleReviewReject(session, params)),
         );
+      case 'session_status':
+        return this.handleSessionStatus(session, params);
+      case 'session_taint':
+        return this.handleSessionTaint(session, params);
+      case 'session_untaint':
+        return this.handleSessionUntaint(session, params);
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -257,6 +285,21 @@ export class ToolRouter {
         handoff_file_path: null,
         git_exclude_updated: false,
       });
+    }
+
+    const secretScan = scanFieldsForSecrets({
+      summary: parsed.data.summary,
+      next_steps: parsed.data.next_steps?.join('\n'),
+      open_questions: parsed.data.open_questions?.join('\n'),
+      blockers: parsed.data.blockers?.join('\n'),
+      failing_checks: parsed.data.failing_checks?.join('\n'),
+    });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
+        }),
+      );
     }
 
     return this.writeMutex.runExclusive(async () => {
@@ -450,6 +493,277 @@ export class ToolRouter {
     });
   }
 
+  private async listActiveSessionRefs(): Promise<
+    Result<Array<{ readonly token_id: string; readonly client_kind: ClientKind }>, DaemonError>
+  > {
+    const byTokenId = new Map<string, ClientKind>();
+    if (this.tokenStore !== undefined) {
+      const listed = await this.tokenStore.listRecords();
+      if (!listed.ok) {
+        return listed;
+      }
+      for (const record of listed.value) {
+        if (record.revoked_at === null) {
+          byTokenId.set(record.token_id, record.client_kind);
+        }
+      }
+    }
+    for (const tracked of this.taintTracker.listTrackedStates()) {
+      if (!byTokenId.has(tracked.token_id)) {
+        byTokenId.set(tracked.token_id, tracked.client_kind);
+      }
+    }
+    return ok(
+      [...byTokenId.entries()].map(([token_id, client_kind]) => ({ token_id, client_kind })),
+    );
+  }
+
+  private async handleSessionStatus(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<SessionStatusOutput, DaemonError>> {
+    const parsed = SessionStatusInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid session_status parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const asOf = new Date().toISOString();
+
+    if (session.client_kind !== 'cli') {
+      if (
+        (parsed.data.token_id !== undefined && parsed.data.token_id !== session.token_id) ||
+        (parsed.data.client_kind !== undefined && parsed.data.client_kind !== session.client_kind)
+      ) {
+        return err(
+          new DaemonError(
+            'FORBIDDEN',
+            `Agent session "${session.client_kind}" may only inspect its own taint status`,
+          ),
+        );
+      }
+      return ok({
+        as_of: asOf,
+        sessions: [this.taintTracker.getState(session.token_id, session.client_kind)],
+      });
+    }
+
+    const activeRefs = await this.listActiveSessionRefs();
+    if (!activeRefs.ok) {
+      return activeRefs;
+    }
+
+    const filtered = activeRefs.value.filter((entry) => {
+      if (parsed.data.token_id !== undefined && entry.token_id !== parsed.data.token_id) {
+        return false;
+      }
+      if (parsed.data.client_kind !== undefined && entry.client_kind !== parsed.data.client_kind) {
+        return false;
+      }
+      return true;
+    });
+
+    const states: SessionTaintState[] = filtered.map((entry) =>
+      this.taintTracker.getState(entry.token_id, entry.client_kind),
+    );
+
+    return ok({
+      as_of: asOf,
+      sessions: states,
+    });
+  }
+
+  private async handleSessionTaint(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<SessionTaintOutput, DaemonError>> {
+    const parsed = SessionTaintInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid session_taint parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const now = new Date().toISOString();
+
+    if (session.client_kind !== 'cli') {
+      // Agents may only self-taint monotonically (restricting their own privileges, never another session).
+      if (
+        (parsed.data.token_id !== undefined && parsed.data.token_id !== session.token_id) ||
+        (parsed.data.client_kind !== undefined && parsed.data.client_kind !== session.client_kind)
+      ) {
+        return err(
+          new DaemonError(
+            'FORBIDDEN',
+            `Agent session "${session.client_kind}" may only mark its own session as tainted`,
+          ),
+        );
+      }
+
+      const state = this.taintTracker.markTainted({
+        tokenId: session.token_id,
+        clientKind: session.client_kind,
+        reason: parsed.data.reason,
+        source: parsed.data.source ?? `self:${session.client_kind}`,
+        now,
+      });
+
+      return ok({
+        as_of: now,
+        sessions: [state],
+      });
+    }
+
+    if (parsed.data.token_id === undefined && parsed.data.client_kind === undefined) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'session_taint from CLI requires "token_id" or "client_kind" to select target session(s)',
+        ),
+      );
+    }
+
+    const activeRefs = await this.listActiveSessionRefs();
+    if (!activeRefs.ok) {
+      return activeRefs;
+    }
+
+    const targets = activeRefs.value.filter((entry) => {
+      if (parsed.data.token_id !== undefined && entry.token_id !== parsed.data.token_id) {
+        return false;
+      }
+      if (parsed.data.client_kind !== undefined && entry.client_kind !== parsed.data.client_kind) {
+        return false;
+      }
+      return true;
+    });
+
+    if (targets.length === 0) {
+      return err(
+        new DaemonError(
+          'NOT_FOUND',
+          'No active session matched the specified session_taint filter',
+          {
+            details: {
+              token_id: parsed.data.token_id ?? null,
+              client_kind: parsed.data.client_kind ?? null,
+            },
+          },
+        ),
+      );
+    }
+
+    const updated = targets.map((target) =>
+      this.taintTracker.markTainted({
+        tokenId: target.token_id,
+        clientKind: target.client_kind,
+        reason: parsed.data.reason,
+        source: parsed.data.source ?? `cli:${session.user_id}`,
+        now,
+      }),
+    );
+
+    return ok({
+      as_of: now,
+      sessions: updated,
+    });
+  }
+
+  private async handleSessionUntaint(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<SessionUntaintOutput, DaemonError>> {
+    // ARCHITECTURE.md §3.2: Clearing session taint requires out-of-band human CLI authorization.
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `session_untaint is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = SessionUntaintInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid session_untaint parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const now = new Date().toISOString();
+
+    if (parsed.data.all === true) {
+      const result = this.taintTracker.clearAll();
+      return ok({
+        as_of: now,
+        cleared_count: result.clearedCount,
+        sessions: result.sessions,
+      });
+    }
+
+    if (parsed.data.token_id === undefined && parsed.data.client_kind === undefined) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'session_untaint requires "token_id", "client_kind", or "all": true',
+        ),
+      );
+    }
+
+    const activeRefs = await this.listActiveSessionRefs();
+    if (!activeRefs.ok) {
+      return activeRefs;
+    }
+
+    const targets = activeRefs.value.filter((entry) => {
+      if (parsed.data.token_id !== undefined && entry.token_id !== parsed.data.token_id) {
+        return false;
+      }
+      if (parsed.data.client_kind !== undefined && entry.client_kind !== parsed.data.client_kind) {
+        return false;
+      }
+      return true;
+    });
+
+    if (targets.length === 0) {
+      return err(
+        new DaemonError(
+          'NOT_FOUND',
+          'No active session matched the specified session_untaint filter',
+          {
+            details: {
+              token_id: parsed.data.token_id ?? null,
+              client_kind: parsed.data.client_kind ?? null,
+            },
+          },
+        ),
+      );
+    }
+
+    let clearedCount = 0;
+    const states: SessionTaintState[] = [];
+    for (const target of targets) {
+      const cleared = this.taintTracker.clearTaint(target.token_id, target.client_kind);
+      if (cleared.cleared) {
+        clearedCount += 1;
+      }
+      states.push(cleared.state);
+    }
+
+    return ok({
+      as_of: now,
+      cleared_count: clearedCount,
+      sessions: states,
+    });
+  }
+
   private async handleContextBootstrap(
     session: SessionRecord,
     params: unknown,
@@ -543,6 +857,20 @@ export class ToolRouter {
       );
     }
 
+    if (session.client_kind !== 'cli') {
+      const untrustedCard = searchResult.value.find((card) =>
+        isUntrustedSourceRef(card.provenance.source_ref),
+      );
+      if (untrustedCard !== undefined) {
+        this.taintTracker.markTainted({
+          tokenId: session.token_id,
+          clientKind: session.client_kind,
+          reason: `Consumed untrusted memory item "${untrustedCard.id}" during memory_search`,
+          source: untrustedCard.provenance.source_ref,
+        });
+      }
+    }
+
     return ok({
       as_of: new Date().toISOString(),
       stale: false,
@@ -591,6 +919,15 @@ export class ToolRouter {
       );
     }
 
+    if (session.client_kind !== 'cli' && isUntrustedSourceRef(item.provenance.source_ref)) {
+      this.taintTracker.markTainted({
+        tokenId: session.token_id,
+        clientKind: session.client_kind,
+        reason: `Consumed untrusted memory item "${item.id}" during memory_get`,
+        source: item.provenance.source_ref,
+      });
+    }
+
     return ok({
       as_of: new Date().toISOString(),
       stale: false,
@@ -633,6 +970,32 @@ export class ToolRouter {
     const origin = deriveWriteOrigin(session);
     const lifecycle = getInitialLifecycle(parsed.data.scope, origin);
 
+    // ARCHITECTURE.md §3.2: Tainted agent sessions cannot write to shared scopes (project/org).
+    if (
+      origin === 'agent' &&
+      parsed.data.scope !== 'personal' &&
+      this.taintTracker.isTainted(session.token_id)
+    ) {
+      const taintState = this.taintTracker.getState(session.token_id, session.client_kind);
+      return err(
+        new DaemonError(
+          'SESSION_TAINTED',
+          `Session "${session.client_kind}" is tainted and cannot propose shared memory in scope "${parsed.data.scope}" without out-of-band CLI confirmation ("mb session untaint")`,
+          {
+            details: {
+              token_id: taintState.token_id,
+              client_kind: taintState.client_kind,
+              tainted: taintState.tainted,
+              taint_reason: taintState.taint_reason,
+              tainted_at: taintState.tainted_at,
+              taint_source: taintState.taint_source,
+              blocked_scope: parsed.data.scope,
+            },
+          },
+        ),
+      );
+    }
+
     const now = new Date().toISOString();
     const id = generateUlid();
     const tenantId = parsed.data.scope === 'personal' ? null : session.tenant_id;
@@ -640,6 +1003,22 @@ export class ToolRouter {
       parsed.data.summary ?? deriveSummaryFromBody(parsed.data.body_md, parsed.data.title);
     const relatedPaths = parsed.data.related_paths ?? [];
     const replacesId = parsed.data.replaces_id ?? null;
+
+    // ARCHITECTURE.md §3.1: Deterministic secret scanner blocks credentials across all scopes.
+    const secretScan = scanFieldsForSecrets({
+      title: parsed.data.title,
+      summary,
+      body_md: parsed.data.body_md,
+      source_ref: parsed.data.source_ref,
+      related_paths: relatedPaths.join('\n'),
+    });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
+        }),
+      );
+    }
 
     const contentHash = computeMemoryContentHash({
       title: parsed.data.title,
@@ -736,6 +1115,20 @@ export class ToolRouter {
     const projectCheck = assertProjectAllowed(session, repoId === 'default' ? null : repoId);
     if (!projectCheck.ok) {
       return projectCheck;
+    }
+
+    const secretScan = scanFieldsForSecrets({
+      summary: parsed.data.summary,
+      next_steps: parsed.data.next_steps.join('\n'),
+      open_questions: parsed.data.open_questions?.join('\n'),
+      blockers: parsed.data.blockers?.join('\n'),
+    });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
+        }),
+      );
     }
 
     const captured = await this.passiveHandoffEngine.captureExplicit({

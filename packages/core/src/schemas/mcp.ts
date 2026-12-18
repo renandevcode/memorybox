@@ -346,6 +346,64 @@ export const ReviewRejectOutputSchema = z.object({
 });
 export type ReviewRejectOutput = z.infer<typeof ReviewRejectOutputSchema>;
 
+// Daemon session taint tracking (internal UDS methods, never exposed as MCP tools)
+export const SessionTaintStateSchema = z.object({
+  token_id: UlidSchema,
+  client_kind: ClientKindSchema,
+  tainted: z.boolean(),
+  taint_reason: z.string().min(1).nullable(),
+  tainted_at: IsoUtcDatetimeSchema.nullable(),
+  taint_source: z.string().min(1).nullable(),
+});
+export type SessionTaintState = z.infer<typeof SessionTaintStateSchema>;
+
+export const SessionStatusInputSchema = z
+  .object({
+    token_id: UlidSchema.optional(),
+    client_kind: ClientKindSchema.optional(),
+  })
+  .strict();
+export type SessionStatusInput = z.infer<typeof SessionStatusInputSchema>;
+
+export const SessionStatusOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  sessions: z.array(SessionTaintStateSchema),
+});
+export type SessionStatusOutput = z.infer<typeof SessionStatusOutputSchema>;
+
+export const SessionTaintInputSchema = z
+  .object({
+    token_id: UlidSchema.optional(),
+    client_kind: ClientKindSchema.optional(),
+    reason: z.string().trim().min(1).max(500),
+    source: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+export type SessionTaintInput = z.infer<typeof SessionTaintInputSchema>;
+
+export const SessionTaintOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  sessions: z.array(SessionTaintStateSchema),
+});
+export type SessionTaintOutput = z.infer<typeof SessionTaintOutputSchema>;
+
+export const SessionUntaintInputSchema = z
+  .object({
+    token_id: UlidSchema.optional(),
+    client_kind: ClientKindSchema.optional(),
+    all: z.boolean().optional(),
+    reason: z.string().trim().min(1).max(500).optional(),
+  })
+  .strict();
+export type SessionUntaintInput = z.infer<typeof SessionUntaintInputSchema>;
+
+export const SessionUntaintOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  cleared_count: z.number().int().nonnegative(),
+  sessions: z.array(SessionTaintStateSchema),
+});
+export type SessionUntaintOutput = z.infer<typeof SessionUntaintOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
@@ -354,6 +412,9 @@ export const DAEMON_METHODS = [
   'review_list',
   'review_approve',
   'review_reject',
+  'session_status',
+  'session_taint',
+  'session_untaint',
   'context_bootstrap',
   'memory_search',
   'memory_get',

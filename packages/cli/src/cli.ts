@@ -5,6 +5,7 @@ import { runDoctorCommand } from './commands/doctor.js';
 import { runHandoffCommand } from './commands/handoff.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
+import { runSessionCommand } from './commands/session.js';
 import { runUninstallCommand } from './commands/uninstall.js';
 import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
 
@@ -24,6 +25,7 @@ Commands:
   review     List proposed and contested shared memory items awaiting human review
   approve    Approve a quarantined memory item (proposed -> active, handles replaces_id)
   reject     Reject a quarantined memory item (proposed | contested -> rejected)
+  session    Inspect or manage session taint state (status | taint | untaint)
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
 Global Options:
@@ -81,6 +83,8 @@ export async function runCli(
       return runApproveCommand(rest, io);
     case 'reject':
       return runRejectCommand(rest, io);
+    case 'session':
+      return runSessionCommand(rest, io);
     case 'reindex':
       return runReindexCommand(rest, io);
     default:

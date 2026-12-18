@@ -9,6 +9,12 @@ export {
   type TokenStore,
 } from './auth/token-store.js';
 export {
+  SessionTaintTracker,
+  isUntrustedSourceRef,
+  type ClearTaintResult,
+  type MarkTaintedInput,
+} from './auth/taint-tracker.js';
+export {
   assertAgentIdentity,
   assertCanWriteScope,
   assertProjectAllowed,

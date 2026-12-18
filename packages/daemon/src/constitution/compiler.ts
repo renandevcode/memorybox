@@ -2,7 +2,15 @@ import { randomBytes } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { computeSha256, err, ok, type ContentHash, type Result } from '@memorybox/core';
+import {
+  computeSha256,
+  err,
+  formatSecretScanSummary,
+  ok,
+  scanTextForSecrets,
+  type ContentHash,
+  type Result,
+} from '@memorybox/core';
 import { estimateMarkdownTokens } from '../token-budget.js';
 import { ConstitutionError } from './errors.js';
 import {
@@ -395,6 +403,18 @@ export async function loadConstitutionSources(
       relativeDirPosix.length > 0 && !relativeDirPosix.startsWith('..')
         ? `${relativeDirPosix}/${fileName}`
         : fileName;
+
+    const secretScan = scanTextForSecrets(normalized, relPath);
+    if (!secretScan.clean) {
+      return err(
+        new ConstitutionError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: {
+            file: relPath,
+            findings: secretScan.findings,
+          },
+        }),
+      );
+    }
 
     sources.push({
       fileName,

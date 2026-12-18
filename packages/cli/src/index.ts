@@ -10,6 +10,7 @@ export {
 export { runHandoffCommand } from './commands/handoff.js';
 export { runReindexCommand } from './commands/reindex.js';
 export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
+export { runSessionCommand } from './commands/session.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
   BackupManifestEntrySchema,
@@ -93,6 +94,9 @@ export {
   callDaemonReviewApprove,
   callDaemonReviewList,
   callDaemonReviewReject,
+  callDaemonSessionStatus,
+  callDaemonSessionTaint,
+  callDaemonSessionUntaint,
   isDaemonSocketActive,
   resolveCliToken,
   type CliUdsError,

@@ -10,8 +10,10 @@ import {
   ReviewAuditEventSchema,
   ReviewQueueItemSchema,
   err,
+  formatSecretScanSummary,
   generateUlid,
   ok,
+  scanFieldsForSecrets,
   transitionLifecycle,
   type EpistemicType,
   type HandoffPacket,
@@ -1413,6 +1415,25 @@ export class LocalDatabase {
             `Cannot approve memory item "${item.id}" in lifecycle "${item.lifecycle}"`,
             { details: { id: item.id, lifecycle: item.lifecycle } },
           ),
+        );
+      }
+
+      // Defense-in-depth secret scan: never promote an item containing credentials to active.
+      const secretScan = scanFieldsForSecrets({
+        title: item.title,
+        summary: item.summary,
+        body_md: item.body_md,
+        source_ref: item.provenance.source_ref,
+        related_paths: item.related_paths.join('\n'),
+      });
+      if (!secretScan.clean) {
+        return err(
+          new StorageError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+            details: {
+              id: item.id,
+              findings: secretScan.findings,
+            },
+          }),
         );
       }
 

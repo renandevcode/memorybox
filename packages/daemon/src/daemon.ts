@@ -2,6 +2,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { err, ok, type DaemonRequest, type DaemonResponse, type Result } from '@memorybox/core';
 import { LocalStorage } from '@memorybox/storage-local';
+import { SessionTaintTracker } from './auth/taint-tracker.js';
 import { FileTokenStore, type TokenStore } from './auth/token-store.js';
 import { DaemonError } from './errors.js';
 import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
@@ -52,6 +53,7 @@ export interface MemoryBoxDaemonOptions {
 export class MemoryBoxDaemon {
   public readonly socketPath: string;
   public readonly tokenStore: TokenStore;
+  public readonly taintTracker: SessionTaintTracker;
   private readonly options: MemoryBoxDaemonOptions;
   private storage: LocalStorage | null = null;
   private udsServer: UdsServer | null = null;
@@ -61,6 +63,7 @@ export class MemoryBoxDaemon {
   public constructor(options: MemoryBoxDaemonOptions) {
     this.options = options;
     this.socketPath = path.resolve(options.socketPath);
+    this.taintTracker = new SessionTaintTracker();
     if (options.tokenStore !== undefined) {
       this.tokenStore = options.tokenStore;
     } else {
@@ -97,6 +100,8 @@ export class MemoryBoxDaemon {
       storage: storageResult.value,
       socketPath: this.socketPath,
       startedAtMs: this.startedAtMs,
+      tokenStore: this.tokenStore,
+      taintTracker: this.taintTracker,
       handoffMetadataProvider: this.options.handoffMetadataProvider,
       constitutionHashProvider: this.options.constitutionHashProvider,
     });

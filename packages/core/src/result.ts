@@ -3,6 +3,7 @@ export type DomainErrorCode =
   | 'ULID_OVERFLOW'
   | 'INVALID_LIFECYCLE_TRANSITION'
   | 'SCOPE_VIOLATION'
+  | 'SECRET_DETECTED'
   | 'VALIDATION_ERROR';
 
 export class DomainError extends Error {
