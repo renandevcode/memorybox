@@ -1,3 +1,4 @@
+import { parseEd25519PrivateKey } from '@memorybox/core';
 import { z } from 'zod';
 import { MIN_SESSION_SECRET_BYTES } from './auth/session-token.js';
 import { SyncHubConfigError } from './errors.js';
@@ -40,6 +41,19 @@ export const SyncHubEnvSchema = z.object({
     .refine((value) => Buffer.byteLength(value, 'utf8') >= MIN_SESSION_SECRET_BYTES, {
       message: `Session secret must be at least ${MIN_SESSION_SECRET_BYTES} bytes`,
     }),
+  SYNC_HUB_LEASE_PRIVATE_KEY: z
+    .string({ required_error: 'Lease signing private key is required' })
+    .refine(
+      (value) => {
+        try {
+          parseEd25519PrivateKey(value);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Lease signing key must be a valid Ed25519 private key (PEM or base64 PEM)' },
+    ),
 });
 
 export const MigratorEnvSchema = z.object({
@@ -59,6 +73,8 @@ export interface SyncHubConfig {
   readonly pgConnectTimeoutMs: number;
   /** HMAC key for session tokens. Never log this value. */
   readonly sessionSecret: string;
+  /** Ed25519 private key (PEM or base64 PEM) for signing 7-day offline leases. Never log this value. */
+  readonly leasePrivateKey: string;
 }
 
 export interface MigratorConfig {
@@ -95,6 +111,7 @@ export function parseSyncHubConfig(
     pgStatementTimeoutMs: parsed.data.PG_STATEMENT_TIMEOUT_MS,
     pgConnectTimeoutMs: parsed.data.PG_CONNECT_TIMEOUT_MS,
     sessionSecret: parsed.data.SYNC_HUB_SESSION_SECRET,
+    leasePrivateKey: parsed.data.SYNC_HUB_LEASE_PRIVATE_KEY,
   };
 }
 

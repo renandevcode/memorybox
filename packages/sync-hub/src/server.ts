@@ -1,17 +1,22 @@
+import type { KeyObject } from 'node:crypto';
+import { parseEd25519PrivateKey } from '@memorybox/core';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { LogLevel, SyncHubConfig } from './config.js';
 import { createPgPool } from './db/pool.js';
 import { assertNonPrivilegedRole } from './db/role-guard.js';
 import type { PgPoolLike } from './db/types.js';
-import { AccessDeniedError } from './errors.js';
+import { AccessDeniedError, SyncHubConfigError, SyncRequestError } from './errors.js';
 import { registerTenantAuth } from './http/tenant-auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerSyncRoutes } from './routes/sync.js';
 
 export interface SyncHubServerDeps {
   readonly pool: PgPoolLike;
   readonly roleName: string;
   /** HMAC secret (>= 32 bytes) used to verify session tokens. */
   readonly sessionSecret: string | Buffer;
+  /** Ed25519 private key (PEM, base64 PEM, or KeyObject) used to sign 7-day leases. */
+  readonly leasePrivateKey: string | KeyObject;
   readonly logLevel?: LogLevel;
   readonly now?: () => Date;
 }
@@ -25,6 +30,15 @@ export interface RunningSyncHub {
 }
 
 export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
+  let leasePrivateKey: KeyObject;
+  try {
+    leasePrivateKey = parseEd25519PrivateKey(deps.leasePrivateKey);
+  } catch {
+    throw new SyncHubConfigError('Invalid Ed25519 lease signing private key.', [
+      'SYNC_HUB_LEASE_PRIVATE_KEY: must be a valid Ed25519 private key',
+    ]);
+  }
+
   const now = deps.now ?? (() => new Date());
   const server = Fastify({
     logger: deps.logLevel === 'silent' ? false : { level: deps.logLevel ?? 'info' },
@@ -35,6 +49,13 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
   server.setErrorHandler((error, request, reply) => {
     if (error instanceof AccessDeniedError) {
       return reply.code(error.statusCode).send({ code: error.code, message: error.message });
+    }
+    if (error instanceof SyncRequestError) {
+      return reply.code(error.statusCode).send({
+        code: error.code,
+        message: error.message,
+        ...(error.findings !== undefined ? { findings: error.findings } : {}),
+      });
     }
     const statusCode =
       typeof (error as { statusCode?: unknown }).statusCode === 'number'
@@ -49,6 +70,7 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
   });
 
   registerAuthRoutes(server);
+  registerSyncRoutes(server, { leasePrivateKey, now });
 
   server.get('/healthz', async (_request, reply) => {
     return reply.code(200).send({
@@ -109,6 +131,7 @@ export async function startSyncHubServer(config: SyncHubConfig): Promise<Running
     pool,
     roleName,
     sessionSecret: config.sessionSecret,
+    leasePrivateKey: config.leasePrivateKey,
     logLevel: config.logLevel,
   });
 

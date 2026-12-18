@@ -1,3 +1,5 @@
+import type { SecretFinding } from '@memorybox/core';
+
 export type SyncHubErrorCode =
   | 'INVALID_CONFIG'
   | 'PRIVILEGED_DB_ROLE'
@@ -100,5 +102,31 @@ export class MigrationError extends SyncHubError {
   ) {
     super(code, message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.version = options?.version;
+  }
+}
+
+export type SyncRequestErrorCode =
+  | 'INVALID_REQUEST'
+  | 'DEVICE_MISMATCH'
+  | 'SECRET_DETECTED'
+  | 'ENTITY_NOT_FOUND'
+  | 'INVALID_REFERENCE';
+
+export class SyncRequestError extends Error {
+  public readonly code: SyncRequestErrorCode;
+  public readonly statusCode: 400 | 403 | 404 | 422;
+  public readonly findings?: readonly SecretFinding[];
+
+  public constructor(
+    code: SyncRequestErrorCode,
+    statusCode: 400 | 403 | 404 | 422,
+    message: string,
+    options?: { readonly findings?: readonly SecretFinding[] },
+  ) {
+    super(message);
+    this.name = new.target.name;
+    this.code = code;
+    this.statusCode = statusCode;
+    this.findings = options?.findings;
   }
 }

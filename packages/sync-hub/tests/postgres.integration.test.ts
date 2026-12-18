@@ -10,6 +10,7 @@ import {
   withTenantTx,
   type PgPoolLike,
 } from '../src/index.js';
+import { TEST_LEASE_PRIVATE_KEY_BASE64, TEST_LEASE_PRIVATE_KEY_PEM } from './support/lease-key.js';
 import { TEST_SESSION_SECRET } from './support/session-secret.js';
 
 const APP_DATABASE_URL = process.env['APP_DATABASE_URL'];
@@ -89,6 +90,7 @@ describePg('Sync Hub PostgreSQL 16 integration', () => {
         APP_DATABASE_URL: POSTGRES_SUPERUSER_URL,
         LOG_LEVEL: 'silent',
         SYNC_HUB_SESSION_SECRET: TEST_SESSION_SECRET,
+        SYNC_HUB_LEASE_PRIVATE_KEY: TEST_LEASE_PRIVATE_KEY_BASE64,
       });
       await expect(startSyncHubServer(badConfig)).rejects.toThrow(PrivilegedRoleError);
     }
@@ -201,6 +203,7 @@ describePg('Sync Hub PostgreSQL 16 integration', () => {
       pool: appPool,
       roleName: 'memorybox_app',
       sessionSecret: TEST_SESSION_SECRET,
+      leasePrivateKey: TEST_LEASE_PRIVATE_KEY_PEM,
       logLevel: 'silent',
     });
 

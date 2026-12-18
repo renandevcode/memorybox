@@ -16,10 +16,12 @@ export {
   PrivilegedRoleError,
   SyncHubConfigError,
   SyncHubError,
+  SyncRequestError,
   TenantContextError,
   type AccessDeniedCode,
   type PrivilegedRoleDetails,
   type SyncHubErrorCode,
+  type SyncRequestErrorCode,
 } from './errors.js';
 export { createPgPool, type CreatePgPoolOptions } from './db/pool.js';
 export { assertNonPrivilegedRole, inspectCurrentRole } from './db/role-guard.js';
@@ -82,3 +84,6 @@ export {
   type TenantAuth,
   type TenantAuthOptions,
 } from './http/tenant-auth.js';
+export { executeSyncPush, type SyncPushResult } from './sync/push.js';
+export { executeSyncPull } from './sync/pull.js';
+export { registerSyncRoutes, type SyncRoutesOptions } from './routes/sync.js';

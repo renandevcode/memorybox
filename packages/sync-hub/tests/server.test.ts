@@ -5,6 +5,7 @@ import {
   type PgPoolLike,
   type PgQueryResult,
 } from '../src/index.js';
+import { TEST_LEASE_PRIVATE_KEY_PEM } from './support/lease-key.js';
 import { TEST_SESSION_SECRET } from './support/session-secret.js';
 
 function createHealthPool(mode: 'ok' | 'fail'): PgPoolLike {
@@ -34,6 +35,7 @@ describe('Sync Hub Fastify routes', () => {
       pool: createHealthPool('ok'),
       roleName: 'memorybox_app',
       sessionSecret: TEST_SESSION_SECRET,
+      leasePrivateKey: TEST_LEASE_PRIVATE_KEY_PEM,
       logLevel: 'silent',
       now: fixedNow,
     });
@@ -65,6 +67,7 @@ describe('Sync Hub Fastify routes', () => {
       pool: createHealthPool('fail'),
       roleName: 'memorybox_app',
       sessionSecret: TEST_SESSION_SECRET,
+      leasePrivateKey: TEST_LEASE_PRIVATE_KEY_PEM,
       logLevel: 'silent',
     });
 

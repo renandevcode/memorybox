@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   SyncHubConfigError,
@@ -5,6 +6,7 @@ import {
   parseSyncHubConfig,
   redactDatabaseUrl,
 } from '../src/index.js';
+import { TEST_LEASE_PRIVATE_KEY_BASE64, TEST_LEASE_PRIVATE_KEY_PEM } from './support/lease-key.js';
 
 const SECRET = 'config-test-session-secret-0123456789abcdef';
 
@@ -13,6 +15,7 @@ describe('Sync Hub configuration', () => {
     const config = parseSyncHubConfig({
       APP_DATABASE_URL: 'postgres://memorybox_app:secret@127.0.0.1:5433/memorybox',
       SYNC_HUB_SESSION_SECRET: SECRET,
+      SYNC_HUB_LEASE_PRIVATE_KEY: TEST_LEASE_PRIVATE_KEY_BASE64,
     });
 
     expect(config).toEqual({
@@ -24,6 +27,7 @@ describe('Sync Hub configuration', () => {
       pgStatementTimeoutMs: 10000,
       pgConnectTimeoutMs: 5000,
       sessionSecret: SECRET,
+      leasePrivateKey: TEST_LEASE_PRIVATE_KEY_BASE64,
     });
   });
 
@@ -38,6 +42,7 @@ describe('Sync Hub configuration', () => {
       PG_STATEMENT_TIMEOUT_MS: '5000',
       PG_CONNECT_TIMEOUT_MS: '2000',
       SYNC_HUB_SESSION_SECRET: SECRET,
+      SYNC_HUB_LEASE_PRIVATE_KEY: TEST_LEASE_PRIVATE_KEY_PEM,
     });
 
     expect(config.host).toBe('0.0.0.0');
@@ -70,7 +75,10 @@ describe('Sync Hub configuration', () => {
   });
 
   it('requires SYNC_HUB_SESSION_SECRET with at least 32 bytes and never echoes it', () => {
-    const base = { APP_DATABASE_URL: 'postgres://memorybox_app:pw@127.0.0.1:5433/memorybox' };
+    const base = {
+      APP_DATABASE_URL: 'postgres://memorybox_app:pw@127.0.0.1:5433/memorybox',
+      SYNC_HUB_LEASE_PRIVATE_KEY: TEST_LEASE_PRIVATE_KEY_BASE64,
+    };
     expect(() => parseSyncHubConfig(base)).toThrow(SyncHubConfigError);
 
     const shortSecret = 'too-short-secret-31-bytes-xxxxx';
@@ -87,6 +95,35 @@ describe('Sync Hub configuration', () => {
     expect(parseSyncHubConfig({ ...base, SYNC_HUB_SESSION_SECRET: exact }).sessionSecret).toBe(
       exact,
     );
+  });
+
+  it('requires a valid Ed25519 SYNC_HUB_LEASE_PRIVATE_KEY and never echoes key material', () => {
+    const base = {
+      APP_DATABASE_URL: 'postgres://memorybox_app:pw@127.0.0.1:5433/memorybox',
+      SYNC_HUB_SESSION_SECRET: SECRET,
+    };
+    expect(() => parseSyncHubConfig(base)).toThrow(SyncHubConfigError);
+
+    const bogusKey = 'not-a-valid-ed25519-private-key-material-xyz';
+    try {
+      parseSyncHubConfig({ ...base, SYNC_HUB_LEASE_PRIVATE_KEY: bogusKey });
+      expect.unreachable('invalid lease key must be rejected');
+    } catch (error) {
+      expect(error).toBeInstanceOf(SyncHubConfigError);
+      expect((error as Error).message).not.toContain(bogusKey);
+    }
+
+    // Non-Ed25519 private key (RSA) must be rejected without echoing the PEM
+    const rsaPem = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs8', format: 'pem' })
+      .toString();
+    try {
+      parseSyncHubConfig({ ...base, SYNC_HUB_LEASE_PRIVATE_KEY: rsaPem });
+      expect.unreachable('RSA key must be rejected');
+    } catch (error) {
+      expect(error).toBeInstanceOf(SyncHubConfigError);
+      expect((error as Error).message).not.toContain('BEGIN PRIVATE KEY');
+    }
   });
 
   it('parses migrator config separately and requires MIGRATOR_DATABASE_URL', () => {

@@ -100,6 +100,11 @@ jobs:
           pnpm --filter @memorybox/sync-hub migrate
           pnpm --filter @memorybox/sync-hub migrate
 
+      - name: Generate ephemeral Ed25519 lease signing key for CI
+        run: |
+          KEY_B64=$(node -e "const {privateKey}=require('node:crypto').generateKeyPairSync('ed25519'); process.stdout.write(Buffer.from(privateKey.export({type:'pkcs8',format:'pem'})).toString('base64'))")
+          echo "SYNC_HUB_LEASE_PRIVATE_KEY=${KEY_B64}" >> "$GITHUB_ENV"
+
       - name: Run PostgreSQL 16 integration tests
         env:
           APP_DATABASE_URL: postgres://memorybox_app:memorybox_app_ci@127.0.0.1:5432/memorybox

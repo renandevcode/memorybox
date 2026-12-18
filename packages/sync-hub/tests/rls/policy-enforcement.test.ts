@@ -9,6 +9,7 @@ import {
   type PolicyAction,
   type SessionClaims,
 } from '../../src/index.js';
+import { TEST_LEASE_PRIVATE_KEY_PEM } from '../support/lease-key.js';
 import { TEST_SESSION_SECRET } from '../support/session-secret.js';
 import {
   RUN_ID,
@@ -40,6 +41,7 @@ beforeAll(async () => {
     pool: h.appPool,
     roleName: 'memorybox_app',
     sessionSecret: TEST_SESSION_SECRET,
+    leasePrivateKey: TEST_LEASE_PRIVATE_KEY_PEM,
     logLevel: 'silent',
   });
 });

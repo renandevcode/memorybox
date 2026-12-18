@@ -7,6 +7,7 @@ import {
   type PgPoolLike,
   type PgQueryResult,
 } from '../src/index.js';
+import { TEST_LEASE_PRIVATE_KEY_PEM } from './support/lease-key.js';
 import { TEST_SESSION_SECRET } from './support/session-secret.js';
 
 const NOW = new Date('2026-12-18T12:00:00.000Z');
@@ -58,6 +59,7 @@ function build(pool: PgPoolLike): FastifyInstance {
     pool,
     roleName: 'memorybox_app',
     sessionSecret: TEST_SESSION_SECRET,
+    leasePrivateKey: TEST_LEASE_PRIVATE_KEY_PEM,
     logLevel: 'silent',
     now: () => NOW,
   });
