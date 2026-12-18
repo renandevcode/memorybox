@@ -15,6 +15,7 @@ import {
   type MemorySearchQuery,
   type ReadAccessFilter,
   type RecentActiveCardsFilter,
+  type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
 } from './db.js';
 import { StorageError, type StorageErrorCode } from './errors.js';
@@ -65,6 +66,10 @@ export class LocalStorage {
 
   public getPragmaStatus(): SqlitePragmaStatus {
     return this.db.getPragmaStatus();
+  }
+
+  public checkIntegrity(): SqliteIntegrityStatus {
+    return this.db.checkIntegrity();
   }
 
   public async savePersonalItem(item: MemoryItem): Promise<Result<VaultWriteResult, StorageError>> {

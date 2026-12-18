@@ -218,12 +218,19 @@ importers:
       '@memorybox/daemon':
         specifier: workspace:*
         version: link:../daemon
+      '@memorybox/mcp-shim':
+        specifier: workspace:*
+        version: link:../mcp-shim
       '@memorybox/storage-local':
         specifier: workspace:*
         version: link:../storage-local
       zod:
         specifier: ^3.24.1
         version: 3.25.76
+    devDependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.12.1
+        version: 1.32.2(supports-color@7.2.0)(zod@3.25.76)
 
   packages/core:
     dependencies:

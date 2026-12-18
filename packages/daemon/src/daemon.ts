@@ -12,18 +12,29 @@ export interface DaemonPaths {
   readonly baseDir: string;
   readonly vaultDir: string;
   readonly dbPath: string;
+  readonly runDir: string;
   readonly socketPath: string;
   readonly tokenStorePath: string;
+  readonly pidFilePath: string;
+  readonly logFilePath: string;
+  readonly backupsDir: string;
+  readonly cacheDir: string;
 }
 
 export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
   const resolvedBase = path.resolve(baseDir ?? path.join(os.homedir(), '.memorybox'));
+  const runDir = path.join(resolvedBase, 'run');
   return {
     baseDir: resolvedBase,
     vaultDir: path.join(resolvedBase, 'personal'),
     dbPath: path.join(resolvedBase, 'index.sqlite'),
-    socketPath: path.join(resolvedBase, 'run', 'daemon.sock'),
-    tokenStorePath: path.join(resolvedBase, 'run', 'tokens.json'),
+    runDir,
+    socketPath: path.join(runDir, 'daemon.sock'),
+    tokenStorePath: path.join(runDir, 'tokens.json'),
+    pidFilePath: path.join(runDir, 'daemon.pid'),
+    logFilePath: path.join(runDir, 'daemon.log'),
+    backupsDir: path.join(resolvedBase, 'backups'),
+    cacheDir: path.join(resolvedBase, 'cache'),
   };
 }
 

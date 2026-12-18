@@ -43,6 +43,7 @@ export {
   SEARCH_SCOPES,
   STALE_REASONS,
   SearchScopeSchema,
+  SqliteIntegritySchema,
   StaleReasonSchema,
   TeamNotificationCardSchema,
   type ClientKind,
@@ -69,6 +70,7 @@ export {
   type ReindexInput,
   type ReindexOutput,
   type SearchScope,
+  type SqliteIntegrity,
   type StaleReason,
   type TeamNotificationCard,
 } from './mcp.js';

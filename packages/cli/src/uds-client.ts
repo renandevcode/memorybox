@@ -4,12 +4,14 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import {
   CliHandoffOutputSchema,
+  DaemonHealthOutputSchema,
   DaemonResponseSchema,
   ReindexOutputSchema,
   err,
   ok,
   type CliHandoffInput,
   type CliHandoffOutput,
+  type DaemonHealthOutput,
   type DaemonMethod,
   type DaemonRequest,
   type ReindexInput,
@@ -289,6 +291,14 @@ async function sendDaemonRequest<TOutput>(
       );
     });
   });
+}
+
+export async function callDaemonHealth(
+  socketPath: string,
+  token: string,
+  timeoutMs = 3_000,
+): Promise<Result<DaemonHealthOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'health', {}, DaemonHealthOutputSchema, timeoutMs);
 }
 
 export async function callDaemonReindex(

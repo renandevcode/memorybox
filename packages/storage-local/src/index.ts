@@ -20,6 +20,7 @@ export {
   type MemorySearchQuery,
   type ReadAccessFilter,
   type RecentActiveCardsFilter,
+  type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
 } from './db.js';
 export {

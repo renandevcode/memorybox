@@ -1,6 +1,10 @@
 import { runCompileCommand } from './commands/compile.js';
+import { runConnectCommand } from './commands/connect.js';
+import { runDaemonCommand } from './commands/daemon.js';
+import { runDoctorCommand } from './commands/doctor.js';
 import { runHandoffCommand } from './commands/handoff.js';
 import { runReindexCommand } from './commands/reindex.js';
+import { runUninstallCommand } from './commands/uninstall.js';
 import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
 
 export const CLI_VERSION = '0.1.0';
@@ -10,6 +14,10 @@ const ROOT_HELP = `Memory Box CLI (mb) v${CLI_VERSION}
 Usage: mb <command> [options]
 
 Commands:
+  connect    Safely connect Claude Code and/or OpenAI Codex (with --dry-run & backups)
+  uninstall  Restore configs or surgically remove Memory Box (preserves personal vault)
+  doctor     Verify Node, Daemon socket 0600, SQLite WAL/FTS5, tokens and agent configs
+  daemon     Control the single local Daemon process (start | stop | status)
   compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
   handoff    Capture or inspect a deterministic passive HandoffPacket via Git
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
@@ -51,6 +59,14 @@ export async function runCli(
   }
 
   switch (command) {
+    case 'connect':
+      return runConnectCommand(rest, io);
+    case 'uninstall':
+      return runUninstallCommand(rest, io);
+    case 'doctor':
+      return runDoctorCommand(rest, io);
+    case 'daemon':
+      return runDaemonCommand(rest, io);
     case 'compile':
       return runCompileCommand(rest, io);
     case 'handoff':

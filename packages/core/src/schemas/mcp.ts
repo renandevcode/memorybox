@@ -154,6 +154,13 @@ export const MemoryHandoffOutputSchema = z.object({
 export type MemoryHandoffOutput = z.infer<typeof MemoryHandoffOutputSchema>;
 
 // Daemon health (internal UDS method, not exposed as MCP tool)
+export const SqliteIntegritySchema = z.object({
+  quick_check_ok: z.boolean(),
+  fts5_ready: z.boolean(),
+  item_count: z.number().int().nonnegative(),
+});
+export type SqliteIntegrity = z.infer<typeof SqliteIntegritySchema>;
+
 export const DaemonHealthOutputSchema = z.object({
   status: z.literal('ok'),
   pid: z.number().int().positive(),
@@ -165,6 +172,7 @@ export const DaemonHealthOutputSchema = z.object({
     foreign_keys: z.number(),
     busy_timeout: z.number(),
   }),
+  sqlite_integrity: SqliteIntegritySchema.optional(),
 });
 export type DaemonHealthOutput = z.infer<typeof DaemonHealthOutputSchema>;
 

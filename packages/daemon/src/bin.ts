@@ -1,12 +1,69 @@
 #!/usr/bin/env node
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { MemoryBoxDaemon, getDefaultDaemonPaths } from './daemon.js';
+
+interface PidFileRecord {
+  readonly version: 1;
+  readonly pid: number;
+  readonly socket_path: string;
+  readonly base_dir: string;
+  readonly started_at: string;
+}
+
+async function writePidFileAtomic(pidFilePath: string, record: PidFileRecord): Promise<void> {
+  const dir = path.dirname(pidFilePath);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const tempPath = path.join(
+    dir,
+    `.daemon.pid.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  const payload = `${JSON.stringify(record, null, 2)}\n`;
+  const handle = await fs.open(tempPath, 'wx', 0o600);
+  try {
+    await handle.writeFile(payload, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  if (process.platform !== 'win32') {
+    await fs.chmod(tempPath, 0o600);
+  }
+  await fs.rename(tempPath, pidFilePath);
+}
+
+async function removeOwnPidFile(pidFilePath: string, expectedPid: number): Promise<void> {
+  try {
+    const raw = await fs.readFile(pidFilePath, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (parsed.pid !== expectedPid) {
+      return;
+    }
+    await fs.unlink(pidFilePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      // Best-effort cleanup if file is corrupted or unreadable during shutdown.
+      try {
+        await fs.unlink(pidFilePath);
+      } catch {
+        // Ignore secondary cleanup error.
+      }
+    }
+  }
+}
 
 async function main(): Promise<void> {
   const defaults = getDefaultDaemonPaths(process.env['MEMORYBOX_HOME']);
+  const socketPath = process.env['MEMORYBOX_SOCKET_PATH'] ?? defaults.socketPath;
+  const pidFilePath =
+    process.env['MEMORYBOX_PID_FILE'] ?? path.join(path.dirname(socketPath), 'daemon.pid');
+
   const daemon = new MemoryBoxDaemon({
     vaultDir: process.env['MEMORYBOX_VAULT_DIR'] ?? defaults.vaultDir,
     dbPath: process.env['MEMORYBOX_DB_PATH'] ?? defaults.dbPath,
-    socketPath: process.env['MEMORYBOX_SOCKET_PATH'] ?? defaults.socketPath,
+    socketPath,
     tokenStorePath: process.env['MEMORYBOX_TOKEN_STORE_PATH'] ?? defaults.tokenStorePath,
   });
 
@@ -15,6 +72,23 @@ async function main(): Promise<void> {
     process.stderr.write(
       `[memorybox-daemon] Failed to start (${started.error.code}): ${started.error.message}\n`,
     );
+    process.exitCode = 1;
+    return;
+  }
+
+  try {
+    await writePidFileAtomic(pidFilePath, {
+      version: 1,
+      pid: process.pid,
+      socket_path: daemon.socketPath,
+      base_dir: defaults.baseDir,
+      started_at: new Date().toISOString(),
+    });
+  } catch (error) {
+    process.stderr.write(
+      `[memorybox-daemon] Failed to write PID file "${pidFilePath}": ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    await daemon.stop();
     process.exitCode = 1;
     return;
   }
@@ -32,6 +106,7 @@ async function main(): Promise<void> {
     process.stderr.write(`[memorybox-daemon] Received ${signal}, shutting down cleanly...\n`);
     try {
       await daemon.stop();
+      await removeOwnPidFile(pidFilePath, process.pid);
     } catch (error) {
       process.stderr.write(
         `[memorybox-daemon] Error during shutdown: ${error instanceof Error ? error.message : String(error)}\n`,

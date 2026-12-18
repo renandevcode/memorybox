@@ -127,6 +127,7 @@ export class ToolRouter {
       uptime_ms: Math.max(0, Date.now() - this.startedAtMs),
       socket_path: this.socketPath,
       sqlite_pragmas: this.storage.getPragmaStatus(),
+      sqlite_integrity: this.storage.checkIntegrity(),
     };
   }
 

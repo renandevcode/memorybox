@@ -21,7 +21,11 @@
   "dependencies": {
     "@memorybox/core": "workspace:*",
     "@memorybox/daemon": "workspace:*",
+    "@memorybox/mcp-shim": "workspace:*",
     "@memorybox/storage-local": "workspace:*",
     "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
   }
 }

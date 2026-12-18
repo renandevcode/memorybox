@@ -34,6 +34,12 @@ export interface SqlitePragmaStatus {
   readonly busy_timeout: number;
 }
 
+export interface SqliteIntegrityStatus {
+  readonly quick_check_ok: boolean;
+  readonly fts5_ready: boolean;
+  readonly item_count: number;
+}
+
 export interface ReadAccessFilter {
   readonly scopes: readonly Scope[];
   readonly tenantId?: string | null;
@@ -353,6 +359,46 @@ export class LocalDatabase {
       synchronous,
       foreign_keys: foreignKeys,
       busy_timeout: busyTimeout,
+    };
+  }
+
+  public checkIntegrity(): SqliteIntegrityStatus {
+    let quickCheckOk = false;
+    try {
+      const quick = String(this.db.pragma('quick_check(1)', { simple: true })).toLowerCase();
+      quickCheckOk = quick === 'ok';
+    } catch {
+      quickCheckOk = false;
+    }
+
+    let fts5Ready = false;
+    try {
+      const tableRow = this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+        )
+        .get() as { name: string } | undefined;
+      if (tableRow !== undefined) {
+        this.db.prepare('SELECT count(*) AS cnt FROM memory_items_fts').get();
+        fts5Ready = true;
+      }
+    } catch {
+      fts5Ready = false;
+    }
+
+    let itemCount = 0;
+    try {
+      const countRow = this.db.prepare('SELECT count(*) AS cnt FROM memory_items').get() as
+        { cnt: number } | undefined;
+      itemCount = typeof countRow?.cnt === 'number' && countRow.cnt >= 0 ? countRow.cnt : 0;
+    } catch {
+      itemCount = 0;
+    }
+
+    return {
+      quick_check_ok: quickCheckOk,
+      fts5_ready: fts5Ready,
+      item_count: itemCount,
     };
   }
 

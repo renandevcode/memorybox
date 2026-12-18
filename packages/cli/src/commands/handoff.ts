@@ -1,8 +1,9 @@
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { AgentKindSchema, type AgentKind, type CliHandoffOutput } from '@memorybox/core';
-import { PassiveHandoffEngine, getDefaultDaemonPaths } from '@memorybox/daemon';
+import { PassiveHandoffEngine } from '@memorybox/daemon';
 import { LocalStorage } from '@memorybox/storage-local';
+import { resolveDaemonPaths } from '../setup/index.js';
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from '../types.js';
 import { callDaemonHandoff, isDaemonSocketActive, resolveCliToken } from '../uds-client.js';
 
@@ -151,8 +152,7 @@ export async function runHandoffCommand(args: readonly string[], io: CliIo): Pro
   const socketFlag = typeof values['socket'] === 'string' ? values['socket'] : undefined;
   const tokenFileFlag = typeof values['token-file'] === 'string' ? values['token-file'] : undefined;
 
-  const resolvedBaseDir = baseDirFlag !== undefined ? path.resolve(io.cwd, baseDirFlag) : undefined;
-  const defaults = getDefaultDaemonPaths(resolvedBaseDir);
+  const defaults = resolveDaemonPaths(io, { baseDirFlag });
 
   const vaultDir = vaultFlag !== undefined ? path.resolve(io.cwd, vaultFlag) : defaults.vaultDir;
   const dbPath = dbFlag !== undefined ? path.resolve(io.cwd, dbFlag) : defaults.dbPath;

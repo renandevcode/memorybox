@@ -99,6 +99,7 @@ export {
   SEARCH_SCOPES,
   STALE_REASONS,
   SearchScopeSchema,
+  SqliteIntegritySchema,
   StaleReasonSchema,
   TeamNotificationCardSchema,
   toMemoryCard,
@@ -131,6 +132,7 @@ export {
   type ReindexInput,
   type ReindexOutput,
   type SearchScope,
+  type SqliteIntegrity,
   type StaleReason,
   type TeamNotificationCard,
 } from './schemas/index.js';
