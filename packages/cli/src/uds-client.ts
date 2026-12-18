@@ -5,6 +5,9 @@ import * as path from 'node:path';
 import {
   CliHandoffOutputSchema,
   CliNoteOutputSchema,
+  CliNotifyAckOutputSchema,
+  CliNotifyListOutputSchema,
+  CliNotifySendOutputSchema,
   ContextBootstrapOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
@@ -25,6 +28,12 @@ import {
   type CliHandoffOutput,
   type CliNoteInput,
   type CliNoteOutput,
+  type CliNotifyAckInput,
+  type CliNotifyAckOutput,
+  type CliNotifyListInput,
+  type CliNotifyListOutput,
+  type CliNotifySendInput,
+  type CliNotifySendOutput,
   type ContextBootstrapInput,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -369,6 +378,54 @@ export async function callDaemonCliNote(
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<Result<CliNoteOutput, CliUdsError>> {
   return sendDaemonRequest(socketPath, token, 'cli_note', params, CliNoteOutputSchema, timeoutMs);
+}
+
+export async function callDaemonCliNotifySend(
+  socketPath: string,
+  token: string,
+  params: CliNotifySendInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliNotifySendOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_notify_send',
+    params,
+    CliNotifySendOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonCliNotifyList(
+  socketPath: string,
+  token: string,
+  params: CliNotifyListInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliNotifyListOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_notify_list',
+    params,
+    CliNotifyListOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonCliNotifyAck(
+  socketPath: string,
+  token: string,
+  params: CliNotifyAckInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliNotifyAckOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_notify_ack',
+    params,
+    CliNotifyAckOutputSchema,
+    timeoutMs,
+  );
 }
 
 export async function callDaemonReviewList(

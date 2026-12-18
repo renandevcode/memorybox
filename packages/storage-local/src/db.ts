@@ -9,6 +9,7 @@ import {
   MemoryReceiptSchema,
   ReviewAuditEventSchema,
   ReviewQueueItemSchema,
+  TeamNotificationRecordSchema,
   err,
   formatSecretScanSummary,
   generateUlid,
@@ -27,6 +28,7 @@ import {
   type ReviewQueueLifecycle,
   type Scope,
   type SyncOperationType,
+  type TeamNotificationRecord,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
 import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
@@ -232,7 +234,34 @@ export interface PurgeTenantRecordsReport {
   readonly deletedItems: number;
   readonly deletedAuditEvents: number;
   readonly deletedOutboxOps: number;
+  readonly deletedNotifications: number;
   readonly leaseMarkedRevoked: boolean;
+}
+
+export interface TeamNotificationsFilter {
+  readonly tenantId: string;
+  readonly toPrincipalId: string;
+  readonly projectId?: string | null;
+  readonly includeOrgWide?: boolean;
+  readonly includeAcked?: boolean;
+  readonly includeExpired?: boolean;
+  readonly asOf?: string;
+  readonly limit?: number;
+}
+
+interface TeamNotificationRow {
+  id: string;
+  tenant_id: string;
+  project_id: string | null;
+  from_principal_id: string;
+  to_principal_id: string;
+  summary: string;
+  ref_memory_id: string | null;
+  urgent: number;
+  acked_at: string | null;
+  expires_at: string;
+  created_at: string;
+  sender_signature: string | null;
 }
 
 interface MemoryItemRow {
@@ -2893,6 +2922,10 @@ export class LocalDatabase {
         .prepare('DELETE FROM sync_outbox WHERE tenant_id = ?')
         .run(validTenant.value);
 
+      const notificationsDel = this.db
+        .prepare('DELETE FROM team_notifications WHERE tenant_id = ?')
+        .run(validTenant.value);
+
       const leaseUpdated = this.db
         .prepare('UPDATE lease_state SET revoked = 1, sync_cursor = 0 WHERE tenant_id = ?')
         .run(validTenant.value);
@@ -2919,6 +2952,7 @@ export class LocalDatabase {
         deletedItems: itemsDel.changes,
         deletedAuditEvents: auditDel.changes,
         deletedOutboxOps: outboxDel.changes,
+        deletedNotifications: notificationsDel.changes,
         leaseMarkedRevoked: true,
       };
     });
@@ -2941,6 +2975,216 @@ export class LocalDatabase {
           },
         ),
       );
+    }
+  }
+
+  private mapTeamNotificationRow(
+    row: TeamNotificationRow,
+  ): Result<TeamNotificationRecord, StorageError> {
+    const parsed = TeamNotificationRecordSchema.safeParse({
+      id: row.id,
+      tenant_id: row.tenant_id,
+      project_id: row.project_id,
+      from_principal_id: row.from_principal_id,
+      to_principal_id: row.to_principal_id,
+      summary: row.summary,
+      ref_memory_id: row.ref_memory_id,
+      urgent: row.urgent !== 0,
+      acked_at: row.acked_at,
+      expires_at: row.expires_at,
+      created_at: row.created_at,
+      sender_signature: row.sender_signature,
+    });
+    if (!parsed.success) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `Stored team_notifications row "${row.id}" failed schema validation`,
+          { details: { issues: parsed.error.issues } },
+        ),
+      );
+    }
+    return ok(parsed.data);
+  }
+
+  public upsertTeamNotification(record: TeamNotificationRecord): Result<void, StorageError> {
+    const validTenant = validateTenantId(record.tenant_id);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    const validated = TeamNotificationRecordSchema.safeParse(record);
+    if (!validated.success) {
+      return err(
+        new StorageError('INVALID_QUERY', 'Invalid TeamNotificationRecord', {
+          details: { issues: validated.error.issues },
+        }),
+      );
+    }
+
+    const v = validated.data;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO team_notifications (
+            id, tenant_id, project_id, from_principal_id, to_principal_id,
+            summary, ref_memory_id, urgent, acked_at, expires_at, created_at, sender_signature
+          ) VALUES (
+            @id, @tenant_id, @project_id, @from_principal_id, @to_principal_id,
+            @summary, @ref_memory_id, @urgent, @acked_at, @expires_at, @created_at, @sender_signature
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            from_principal_id = excluded.from_principal_id,
+            to_principal_id = excluded.to_principal_id,
+            summary = excluded.summary,
+            ref_memory_id = excluded.ref_memory_id,
+            urgent = excluded.urgent,
+            acked_at = COALESCE(team_notifications.acked_at, excluded.acked_at),
+            expires_at = excluded.expires_at,
+            created_at = excluded.created_at,
+            sender_signature = COALESCE(excluded.sender_signature, team_notifications.sender_signature)
+          WHERE team_notifications.tenant_id = excluded.tenant_id`,
+        )
+        .run({
+          id: v.id,
+          tenant_id: validTenant.value,
+          project_id: v.project_id,
+          from_principal_id: v.from_principal_id,
+          to_principal_id: v.to_principal_id,
+          summary: v.summary,
+          ref_memory_id: v.ref_memory_id,
+          urgent: v.urgent ? 1 : 0,
+          acked_at: v.acked_at,
+          expires_at: v.expires_at,
+          created_at: v.created_at,
+          sender_signature: v.sender_signature,
+        });
+      return ok(undefined);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to upsert team notification "${v.id}"`, { cause }),
+      );
+    }
+  }
+
+  public markTeamNotificationAcked(
+    tenantId: string,
+    id: string,
+    ackedAt: string,
+  ): Result<boolean, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE team_notifications
+           SET acked_at = COALESCE(acked_at, ?)
+           WHERE tenant_id = ? AND id = ?`,
+        )
+        .run(ackedAt, validTenant.value, id);
+      return ok(res.changes > 0);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to mark notification "${id}" as acked`, { cause }),
+      );
+    }
+  }
+
+  public getTeamNotificationById(
+    tenantId: string,
+    id: string,
+  ): Result<TeamNotificationRecord | null, StorageError> {
+    const validTenant = validateTenantId(tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM team_notifications WHERE tenant_id = ? AND id = ? LIMIT 1')
+        .get(validTenant.value, id) as TeamNotificationRow | undefined;
+      if (row === undefined) {
+        return ok(null);
+      }
+      return this.mapTeamNotificationRow(row);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to read team notification "${id}"`, { cause }),
+      );
+    }
+  }
+
+  public listTeamNotifications(
+    filter: TeamNotificationsFilter,
+  ): Result<TeamNotificationRecord[], StorageError> {
+    const validTenant = validateTenantId(filter.tenantId);
+    if (!validTenant.ok) {
+      return validTenant;
+    }
+
+    const limit = filter.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          'listTeamNotifications limit must be an integer between 1 and 200',
+          { details: { limit } },
+        ),
+      );
+    }
+
+    const asOf = filter.asOf ?? new Date().toISOString();
+    const params: unknown[] = [validTenant.value, filter.toPrincipalId];
+    const whereClauses: string[] = ['tenant_id = ?', 'to_principal_id = ?'];
+
+    if (filter.includeAcked !== true) {
+      whereClauses.push('acked_at IS NULL');
+    }
+
+    if (filter.includeExpired !== true) {
+      params.push(asOf);
+      whereClauses.push('expires_at > ?');
+    }
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('project_id IS NULL');
+      } else if (filter.includeOrgWide === true) {
+        params.push(filter.projectId);
+        whereClauses.push('(project_id IS NULL OR project_id = ?)');
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('project_id = ?');
+      }
+    }
+
+    params.push(limit);
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM team_notifications
+           WHERE ${whereClauses.join(' AND ')}
+           ORDER BY urgent DESC, created_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(...params) as TeamNotificationRow[];
+
+      const records: TeamNotificationRecord[] = [];
+      for (const row of rows) {
+        const mapped = this.mapTeamNotificationRow(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        records.push(mapped.value);
+      }
+      return ok(records);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to list team notifications', { cause }));
     }
   }
 

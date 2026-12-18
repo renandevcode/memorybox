@@ -2,11 +2,13 @@ import type { KeyObject } from 'node:crypto';
 import { SyncPullQuerySchema, SyncPushEnvelopeSchema } from '@memorybox/core';
 import type { FastifyInstance } from 'fastify';
 import { SyncRequestError } from '../errors.js';
+import type { SlidingWindowRateLimiter } from '../http/rate-limit.js';
 import { executeSyncPull } from '../sync/pull.js';
 import { executeSyncPush } from '../sync/push.js';
 
 export interface SyncRoutesOptions {
   readonly leasePrivateKey: KeyObject;
+  readonly notifyRateLimiter: SlidingWindowRateLimiter;
   readonly now: () => Date;
 }
 
@@ -29,10 +31,30 @@ export function registerSyncRoutes(server: FastifyInstance, options: SyncRoutesO
       );
     }
 
+    const now = options.now();
+    if (envelope.operation_type === 'SEND_NOTIFY') {
+      const rateKey = `${claims.tid}:${claims.sub}`;
+      const rateDecision = options.notifyRateLimiter.consume(rateKey, now.getTime());
+      if (!rateDecision.allowed) {
+        throw new SyncRequestError(
+          'RATE_LIMITED',
+          429,
+          'Notification rate limit exceeded; retry later.',
+          {
+            retryAfterSeconds: rateDecision.retryAfterSeconds,
+            details: { retry_after_seconds: rateDecision.retryAfterSeconds },
+          },
+        );
+      }
+    }
+
     const result = await server.tenantAuth.run(
       request,
       envelope.operation_type,
-      ({ client, session }) => executeSyncPush(client, session, envelope, options.now()),
+      ({ client, session }) =>
+        executeSyncPush(client, session, envelope, now, {
+          leasePrivateKey: options.leasePrivateKey,
+        }),
     );
 
     return reply.code(result.statusCode).send(result.body);

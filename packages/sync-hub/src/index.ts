@@ -85,7 +85,7 @@ export {
   type TenantAuth,
   type TenantAuthOptions,
 } from './http/tenant-auth.js';
-export { executeSyncPush, type SyncPushResult } from './sync/push.js';
+export { executeSyncPush, type ExecuteSyncPushOptions, type SyncPushResult } from './sync/push.js';
 export { executeSyncPull } from './sync/pull.js';
 export { registerSyncRoutes, type SyncRoutesOptions } from './routes/sync.js';
 export {
@@ -98,9 +98,22 @@ export {
 export {
   DEFAULT_CAPTURE_RATE_LIMIT_MAX,
   DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_NOTIFY_RATE_LIMIT_MAX,
+  DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS,
   SlidingWindowRateLimiter,
   type RateLimitConfig,
   type RateLimitDecision,
 } from './http/rate-limit.js';
 export { registerCaptureRoutes, type CaptureRoutesOptions } from './routes/capture.js';
+export {
+  executeAckNotification,
+  executeListNotifications,
+  executeSendNotification,
+  type AckNotificationResult,
+  type SendNotificationResult,
+} from './notifications/service.js';
+export {
+  registerNotificationRoutes,
+  type NotificationRoutesOptions,
+} from './routes/notifications.js';
 export { registerReviewRoutes, type ReviewRoutesOptions } from './routes/review.js';

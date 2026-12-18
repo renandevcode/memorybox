@@ -11,6 +11,12 @@ import { UlidSchema } from '../ulid.js';
 import { HandoffPacketSchema } from './handoff-packet.js';
 import { MemoryCardSchema, MemoryItemSchema } from './memory-item.js';
 import { BOOTSTRAP_MAX_TOKENS, MemoryReceiptSchema } from './memory-receipt.js';
+import {
+  SanitizedNotifySummarySchema,
+  TEAM_NOTIFY_MAX_LIMIT,
+  TEAM_NOTIFY_MAX_TTL_HOURS,
+  TeamNotificationRecordSchema,
+} from './notifications.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema, ProvenanceSchema } from './provenance.js';
 
 export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli'] as const;
@@ -81,6 +87,9 @@ export const TeamNotificationCardSchema = z.object({
   ref_memory_id: UlidSchema.nullable().optional(),
   urgent: z.boolean(),
   created_at: IsoUtcDatetimeSchema,
+  untrusted: z.literal(true).optional(),
+  verified_sender: z.boolean().optional(),
+  expires_at: IsoUtcDatetimeSchema.optional(),
 });
 export type TeamNotificationCard = z.infer<typeof TeamNotificationCardSchema>;
 
@@ -624,12 +633,96 @@ export const CliNoteOutputSchema = z.object({
 });
 export type CliNoteOutput = z.infer<typeof CliNoteOutputSchema>;
 
+// Daemon sanitized team notifications (internal UDS methods for CLI only, never exposed as MCP tools)
+export const CliNotifySendInputSchema = z
+  .object({
+    to_principal_id: z.string().trim().min(1).max(200),
+    summary: SanitizedNotifySummarySchema,
+    project_id: z.string().trim().min(1).max(200).nullable().optional(),
+    repo_path: z.string().trim().min(1).optional(),
+    ref_memory_id: UlidSchema.nullable().optional(),
+    urgent: z.boolean().optional().default(false),
+    expires_at: IsoUtcDatetimeSchema.optional(),
+    ttl_hours: z.number().int().min(1).max(TEAM_NOTIFY_MAX_TTL_HOURS).optional(),
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    if (body.expires_at !== undefined && body.ttl_hours !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ttl_hours'],
+        message: 'Specify either expires_at or ttl_hours, not both',
+      });
+    }
+  });
+export type CliNotifySendInput = z.infer<typeof CliNotifySendInputSchema>;
+
+export const CliNotifySendOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  id: UlidSchema,
+  tenant_id: z.string().min(1),
+  from_principal_id: z.string().min(1),
+  to_principal_id: z.string().min(1),
+  project_id: z.string().min(1).nullable(),
+  summary: z.string().min(1).max(280),
+  ref_memory_id: UlidSchema.nullable(),
+  urgent: z.boolean(),
+  expires_at: IsoUtcDatetimeSchema,
+  outbox_operation_id: UlidSchema,
+  queued_for_sync: z.literal(true),
+});
+export type CliNotifySendOutput = z.infer<typeof CliNotifySendOutputSchema>;
+
+export const CliNotifyListInputSchema = z
+  .object({
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+    project_id: z.string().trim().min(1).max(200).optional(),
+    repo_path: z.string().trim().min(1).optional(),
+    include_acked: z.boolean().optional().default(false),
+    include_expired: z.boolean().optional().default(false),
+    limit: z.number().int().min(1).max(TEAM_NOTIFY_MAX_LIMIT).optional(),
+  })
+  .strict();
+export type CliNotifyListInput = z.infer<typeof CliNotifyListInputSchema>;
+
+export const CliNotifyListOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  tenant_id: z.string().min(1),
+  notifications: z.array(TeamNotificationRecordSchema),
+});
+export type CliNotifyListOutput = z.infer<typeof CliNotifyListOutputSchema>;
+
+export const CliNotifyAckInputSchema = z
+  .object({
+    id: UlidSchema,
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+    acked_at: IsoUtcDatetimeSchema.optional(),
+    enqueue_outbox: z.boolean().optional().default(true),
+  })
+  .strict();
+export type CliNotifyAckInput = z.infer<typeof CliNotifyAckInputSchema>;
+
+export const CliNotifyAckOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  id: UlidSchema,
+  tenant_id: z.string().min(1),
+  acked_at: IsoUtcDatetimeSchema,
+  already_acked: z.boolean(),
+  outbox_operation_id: UlidSchema.nullable(),
+  queued_for_sync: z.boolean(),
+});
+export type CliNotifyAckOutput = z.infer<typeof CliNotifyAckOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
   'reindex',
   'cli_handoff',
   'cli_note',
+  'cli_notify_send',
+  'cli_notify_list',
+  'cli_notify_ack',
   'review_list',
   'review_approve',
   'review_reject',

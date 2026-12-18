@@ -4,6 +4,7 @@ import {
   MemoryReceiptSchema,
   computeBootstrapHash,
   err,
+  formatUntrustedNotificationSummary,
   generateUlid,
   getEpistemicPriorityTier,
   getEpistemicTieBreakOrder,
@@ -552,22 +553,40 @@ export class ContextCompiler {
       }
     }
 
-    // Section 4 (Priority 4): Pending team notifications
+    // Section 4 (Priority 4): Pending team notifications (hard <= 150 tokens section ceiling)
     const notificationsStartTokens = estimateJsonTokens(draft);
     for (const notification of prioritizedNotifications) {
-      const nextNotifications: TeamNotificationCard[] = [
-        ...draft.pending_notifications,
+      const candidates: TeamNotificationCard[] = [
         notification,
+        ...[160, 100, 64]
+          .filter((limit) => notification.summary.length > limit)
+          .map((limit) => ({
+            ...notification,
+            summary: formatUntrustedNotificationSummary(notification.summary, limit),
+          })),
       ];
-      const nextTokens = estimateJsonTokens({
-        ...draft,
-        pending_notifications: nextNotifications,
-      });
-      if (
-        nextTokens <= this.maxTokens &&
-        nextTokens - notificationsStartTokens <= this.sectionBudgets.pending_notifications
-      ) {
-        draft.pending_notifications = nextNotifications;
+
+      let fitted: TeamNotificationCard | null = null;
+      for (const candidate of candidates) {
+        const nextNotifications: TeamNotificationCard[] = [
+          ...draft.pending_notifications,
+          candidate,
+        ];
+        const nextTokens = estimateJsonTokens({
+          ...draft,
+          pending_notifications: nextNotifications,
+        });
+        if (
+          nextTokens <= this.maxTokens &&
+          nextTokens - notificationsStartTokens <= this.sectionBudgets.pending_notifications
+        ) {
+          fitted = candidate;
+          break;
+        }
+      }
+
+      if (fitted !== null) {
+        draft.pending_notifications = [...draft.pending_notifications, fitted];
       } else {
         break;
       }

@@ -85,6 +85,7 @@ describe('Sync Hub migration runner', () => {
       '0001_initial_schema.sql',
       '0002_rls_and_grants.sql',
       '0003_review_queue_indexes.sql',
+      '0004_team_notifications_signature_and_index.sql',
     ]);
     for (const migration of migrations) {
       expect(migration.checksum).toMatch(/^sha256:[a-f0-9]{64}$/);
@@ -136,11 +137,12 @@ describe('Sync Hub migration runner', () => {
         '0001_initial_schema.sql',
         '0002_rls_and_grants.sql',
         '0003_review_queue_indexes.sql',
+        '0004_team_notifications_signature_and_index.sql',
       ],
       skipped: [],
-      total: 3,
+      total: 4,
     });
-    expect(inserted).toHaveLength(3);
+    expect(inserted).toHaveLength(4);
     expect(executed[0]).toContain('pg_advisory_lock');
     expect(executed[executed.length - 1]).toContain('pg_advisory_unlock');
 
@@ -151,8 +153,9 @@ describe('Sync Hub migration runner', () => {
         '0001_initial_schema.sql',
         '0002_rls_and_grants.sql',
         '0003_review_queue_indexes.sql',
+        '0004_team_notifications_signature_and_index.sql',
       ],
-      total: 3,
+      total: 4,
     });
   });
 

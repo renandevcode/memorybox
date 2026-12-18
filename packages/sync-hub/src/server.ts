@@ -6,10 +6,16 @@ import { createPgPool } from './db/pool.js';
 import { assertNonPrivilegedRole } from './db/role-guard.js';
 import type { PgPoolLike } from './db/types.js';
 import { AccessDeniedError, SyncHubConfigError, SyncRequestError } from './errors.js';
-import type { RateLimitConfig } from './http/rate-limit.js';
+import {
+  DEFAULT_NOTIFY_RATE_LIMIT_MAX,
+  DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS,
+  SlidingWindowRateLimiter,
+  type RateLimitConfig,
+} from './http/rate-limit.js';
 import { registerTenantAuth } from './http/tenant-auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerCaptureRoutes } from './routes/capture.js';
+import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerReviewRoutes } from './routes/review.js';
 import { registerSyncRoutes } from './routes/sync.js';
 
@@ -23,6 +29,7 @@ export interface SyncHubServerDeps {
   readonly logLevel?: LogLevel;
   readonly now?: () => Date;
   readonly captureRateLimit?: Partial<RateLimitConfig>;
+  readonly notifyRateLimit?: Partial<RateLimitConfig>;
   readonly corsOrigins?: readonly string[];
 }
 
@@ -78,9 +85,15 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
     return reply.code(500).send({ code: 'INTERNAL_ERROR', message: 'Internal server error.' });
   });
 
+  const notifyRateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: deps.notifyRateLimit?.maxRequests ?? DEFAULT_NOTIFY_RATE_LIMIT_MAX,
+    windowMs: deps.notifyRateLimit?.windowMs ?? DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS,
+  });
+
   registerAuthRoutes(server);
-  registerSyncRoutes(server, { leasePrivateKey, now });
+  registerSyncRoutes(server, { leasePrivateKey, notifyRateLimiter, now });
   registerReviewRoutes(server, { now });
+  registerNotificationRoutes(server, { leasePrivateKey, notifyRateLimiter, now });
   registerCaptureRoutes(server, {
     now,
     rateLimit: deps.captureRateLimit,
@@ -151,6 +164,10 @@ export async function startSyncHubServer(config: SyncHubConfig): Promise<Running
     captureRateLimit: {
       maxRequests: config.captureRateLimitMax,
       windowMs: config.captureRateLimitWindowMs,
+    },
+    notifyRateLimit: {
+      maxRequests: config.notifyRateLimitMax,
+      windowMs: config.notifyRateLimitWindowMs,
     },
     corsOrigins: config.corsOrigins,
   });

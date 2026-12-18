@@ -7,6 +7,7 @@ import { runHookCommand } from './commands/hook.js';
 import { runInitCommand } from './commands/init.js';
 import { runLintCommand } from './commands/lint.js';
 import { runNoteCommand } from './commands/note.js';
+import { runAckCommand, runNotificationsCommand, runNotifyCommand } from './commands/notify.js';
 import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
@@ -30,6 +31,9 @@ Commands:
   hook       Lightweight fail-open agent lifecycle hook handler (session-start | stop)
   compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
   note       Capture a quick personal note or quarantined team proposal in <= 2s
+  notify     Send a short sanitized team notification (<= 280 chars) to a teammate
+  notifications  List pending team notifications addressed to you
+  ack        Acknowledge a pending team notification by ULID
   handoff    Capture or inspect a deterministic passive HandoffPacket via Git
   review     List proposed and contested shared memory items awaiting human review
   approve    Approve a quarantined memory item (proposed -> active, handles replaces_id)
@@ -93,6 +97,12 @@ export async function runCli(
       return runCompileCommand(rest, io);
     case 'note':
       return runNoteCommand(rest, io);
+    case 'notify':
+      return runNotifyCommand(rest, io);
+    case 'notifications':
+      return runNotificationsCommand(rest, io);
+    case 'ack':
+      return runAckCommand(rest, io);
     case 'handoff':
       return runHandoffCommand(rest, io);
     case 'review':

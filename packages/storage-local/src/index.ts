@@ -47,6 +47,7 @@ export {
   type SqlitePragmaStatus,
   type SyncOutboxRecord,
   type SyncOutboxStatus,
+  type TeamNotificationsFilter,
   type UpdateOutboxStatusOptions,
 } from './db.js';
 export {

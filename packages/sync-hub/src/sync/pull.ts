@@ -26,6 +26,8 @@ interface EventRow {
 }
 
 // Explicit tenant_id predicate is redundant with RLS on purpose (defense in depth).
+// SEND_NOTIFY / ACK_NOTIFY events are scoped strictly to sender/recipient so direct
+// colleague notices never leak to unrelated teammates over the pull wire.
 const PULL_EVENTS_SQL = `
 SELECT
   server_seq, operation_id, tenant_id, project_id, entity_id,
@@ -34,6 +36,12 @@ SELECT
 FROM memory_events
 WHERE tenant_id = nullif(current_setting('app.tenant_id', true), '')
   AND server_seq > $1
+  AND (
+    operation_type NOT IN ('SEND_NOTIFY', 'ACK_NOTIFY')
+    OR actor_id = nullif(current_setting('app.principal_id', true), '')
+    OR payload_json->>'to_principal_id' = nullif(current_setting('app.principal_id', true), '')
+    OR payload_json->>'from_principal_id' = nullif(current_setting('app.principal_id', true), '')
+  )
 ORDER BY server_seq ASC
 LIMIT $2
 `;

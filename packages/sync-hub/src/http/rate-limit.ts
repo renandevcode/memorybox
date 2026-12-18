@@ -1,5 +1,7 @@
 export const DEFAULT_CAPTURE_RATE_LIMIT_MAX = 30;
 export const DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS = 60_000;
+export const DEFAULT_NOTIFY_RATE_LIMIT_MAX = 20;
+export const DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS = 60_000;
 const MAX_TRACKED_KEYS = 10_000;
 
 export interface RateLimitConfig {

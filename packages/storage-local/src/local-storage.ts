@@ -9,6 +9,7 @@ import {
   type Result,
   type ReviewAuditEvent,
   type ReviewQueueItem,
+  type TeamNotificationRecord,
 } from '@memorybox/core';
 import {
   LocalDatabase,
@@ -35,6 +36,7 @@ import {
   type SqlitePragmaStatus,
   type SyncOutboxRecord,
   type SyncOutboxStatus,
+  type TeamNotificationsFilter,
   type UpdateOutboxStatusOptions,
 } from './db.js';
 import { StorageError, type StorageErrorCode } from './errors.js';
@@ -335,6 +337,31 @@ export class LocalStorage implements LeaseStateRepository {
     options?: PurgeTenantRecordsOptions,
   ): Result<PurgeTenantRecordsReport, StorageError> {
     return this.db.purgeTenantRecords(tenantId, options);
+  }
+
+  public upsertTeamNotification(record: TeamNotificationRecord): Result<void, StorageError> {
+    return this.db.upsertTeamNotification(record);
+  }
+
+  public markTeamNotificationAcked(
+    tenantId: string,
+    id: string,
+    ackedAt: string,
+  ): Result<boolean, StorageError> {
+    return this.db.markTeamNotificationAcked(tenantId, id, ackedAt);
+  }
+
+  public getTeamNotificationById(
+    tenantId: string,
+    id: string,
+  ): Result<TeamNotificationRecord | null, StorageError> {
+    return this.db.getTeamNotificationById(tenantId, id);
+  }
+
+  public listTeamNotifications(
+    filter: TeamNotificationsFilter,
+  ): Result<TeamNotificationRecord[], StorageError> {
+    return this.db.listTeamNotifications(filter);
   }
 
   public close(): void {

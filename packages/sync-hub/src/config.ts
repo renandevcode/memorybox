@@ -5,6 +5,8 @@ import { SyncHubConfigError } from './errors.js';
 import {
   DEFAULT_CAPTURE_RATE_LIMIT_MAX,
   DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_NOTIFY_RATE_LIMIT_MAX,
+  DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS,
 } from './http/rate-limit.js';
 
 export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
@@ -126,6 +128,18 @@ export const SyncHubEnvSchema = z.object({
     .min(1000)
     .max(3_600_000)
     .default(DEFAULT_CAPTURE_RATE_LIMIT_WINDOW_MS),
+  NOTIFY_RATE_LIMIT_MAX: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .default(DEFAULT_NOTIFY_RATE_LIMIT_MAX),
+  NOTIFY_RATE_LIMIT_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .min(1000)
+    .max(3_600_000)
+    .default(DEFAULT_NOTIFY_RATE_LIMIT_WINDOW_MS),
   SYNC_HUB_CORS_ORIGINS: CorsOriginsEnvSchema.optional().default(''),
 });
 
@@ -150,6 +164,8 @@ export interface SyncHubConfig {
   readonly leasePrivateKey: string;
   readonly captureRateLimitMax: number;
   readonly captureRateLimitWindowMs: number;
+  readonly notifyRateLimitMax: number;
+  readonly notifyRateLimitWindowMs: number;
   readonly corsOrigins: readonly string[];
 }
 
@@ -190,6 +206,8 @@ export function parseSyncHubConfig(
     leasePrivateKey: parsed.data.SYNC_HUB_LEASE_PRIVATE_KEY,
     captureRateLimitMax: parsed.data.CAPTURE_RATE_LIMIT_MAX,
     captureRateLimitWindowMs: parsed.data.CAPTURE_RATE_LIMIT_WINDOW_MS,
+    notifyRateLimitMax: parsed.data.NOTIFY_RATE_LIMIT_MAX,
+    notifyRateLimitWindowMs: parsed.data.NOTIFY_RATE_LIMIT_WINDOW_MS,
     corsOrigins: parsed.data.SYNC_HUB_CORS_ORIGINS,
   };
 }

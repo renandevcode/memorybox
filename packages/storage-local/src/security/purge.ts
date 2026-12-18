@@ -20,6 +20,7 @@ export interface PurgeTenantCacheReport {
   readonly deletedItems: number;
   readonly deletedAuditEvents: number;
   readonly deletedOutboxOps: number;
+  readonly deletedNotifications: number;
   readonly leaseMarkedRevoked: boolean;
 }
 
@@ -84,6 +85,7 @@ export async function purgeTenantCache(
     deletedItems: dbResult.value.deletedItems,
     deletedAuditEvents: dbResult.value.deletedAuditEvents,
     deletedOutboxOps: dbResult.value.deletedOutboxOps,
+    deletedNotifications: dbResult.value.deletedNotifications,
     leaseMarkedRevoked: dbResult.value.leaseMarkedRevoked,
   });
 }

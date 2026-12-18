@@ -130,4 +130,22 @@ CREATE TABLE IF NOT EXISTS lease_state (
   lease_signature TEXT NOT NULL,
   revoked INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS team_notifications (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  project_id TEXT,
+  from_principal_id TEXT NOT NULL,
+  to_principal_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  ref_memory_id TEXT,
+  urgent INTEGER NOT NULL DEFAULT 0,
+  acked_at TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  sender_signature TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_notifications_pending
+  ON team_notifications (tenant_id, to_principal_id, acked_at, expires_at, urgent DESC, created_at DESC);
 `;

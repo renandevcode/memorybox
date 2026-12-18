@@ -12,15 +12,19 @@ import {
   SyncPushConflictResponseSchema,
   SyncPushEnvelopeSchema,
   SyncSharedScopeSchema,
+  TeamNotificationRecordSchema,
   computeMemoryContentHash,
   err,
   ok,
   parseEd25519PublicKey,
+  sanitizeNotificationSummary,
   verifyLeaseSignature,
+  verifyNotificationSignature,
   type MemoryItem,
   type Result,
   type SyncPullEvent,
   type SyncRunOutput,
+  type TeamNotificationRecord,
 } from '@memorybox/core';
 import {
   purgeTenantCache,
@@ -791,18 +795,12 @@ export class SyncClient {
       return ok(undefined);
     }
 
-    if (event.operation_type === 'SEND_NOTIFY' || event.operation_type === 'ACK_NOTIFY') {
-      const written = await this.corporateCache.writeNotificationBlob(tenantId, event.entity_id, {
-        ...event.payload,
-        operation_type: event.operation_type,
-        created_at: event.created_at,
-      });
-      if (!written.ok) {
-        return err(
-          new DaemonError('STORAGE_ERROR', written.error.message, { cause: written.error }),
-        );
-      }
-      return ok(undefined);
+    if (event.operation_type === 'SEND_NOTIFY') {
+      return this.applySendNotifyEvent(tenantId, event);
+    }
+
+    if (event.operation_type === 'ACK_NOTIFY') {
+      return this.applyAckNotifyEvent(tenantId, event);
     }
 
     if (
@@ -996,6 +994,163 @@ export class SyncClient {
           }
         }
       }
+    }
+
+    return ok(undefined);
+  }
+
+  private async applySendNotifyEvent(
+    tenantId: string,
+    event: SyncPullEvent,
+  ): Promise<Result<void, DaemonError>> {
+    const payload = event.payload;
+    const fromPrincipalId =
+      typeof payload['from_principal_id'] === 'string' &&
+      payload['from_principal_id'].trim().length > 0
+        ? payload['from_principal_id'].trim()
+        : event.actor_id;
+    const toPrincipalId =
+      typeof payload['to_principal_id'] === 'string' ? payload['to_principal_id'].trim() : '';
+    const rawSummary = typeof payload['summary'] === 'string' ? payload['summary'] : '';
+    const expiresAt = typeof payload['expires_at'] === 'string' ? payload['expires_at'] : '';
+    const createdAt =
+      typeof payload['created_at'] === 'string' ? payload['created_at'] : event.created_at;
+    const projectId =
+      typeof payload['project_id'] === 'string' && payload['project_id'].trim().length > 0
+        ? payload['project_id'].trim()
+        : event.project_id;
+    const refMemoryId =
+      typeof payload['ref_memory_id'] === 'string' && payload['ref_memory_id'].trim().length > 0
+        ? payload['ref_memory_id'].trim()
+        : null;
+    const urgent = payload['urgent'] === true;
+    const senderSignature =
+      typeof payload['sender_signature'] === 'string' &&
+      payload['sender_signature'].trim().length > 0
+        ? payload['sender_signature'].trim()
+        : null;
+
+    const sanitized = sanitizeNotificationSummary(rawSummary);
+    if (!sanitized.ok || toPrincipalId.length === 0 || expiresAt.length === 0) {
+      return err(
+        new DaemonError(
+          'SYNC_PROTOCOL_ERROR',
+          `Pulled SEND_NOTIFY event seq=${event.server_seq} failed sanitization or schema check`,
+        ),
+      );
+    }
+
+    if (this.hubPublicKey !== null) {
+      const signatureValid =
+        senderSignature !== null &&
+        verifyNotificationSignature(
+          {
+            id: event.entity_id,
+            tenant_id: tenantId,
+            project_id: projectId,
+            from_principal_id: fromPrincipalId,
+            to_principal_id: toPrincipalId,
+            summary: sanitized.value,
+            ref_memory_id: refMemoryId,
+            urgent,
+            created_at: createdAt,
+            expires_at: expiresAt,
+          },
+          senderSignature,
+          this.hubPublicKey,
+        );
+      if (!signatureValid) {
+        return err(
+          new DaemonError(
+            'SYNC_PROTOCOL_ERROR',
+            `Pulled SEND_NOTIFY event seq=${event.server_seq} failed Ed25519 sender signature verification`,
+          ),
+        );
+      }
+    }
+
+    const candidate: TeamNotificationRecord = {
+      id: event.entity_id,
+      tenant_id: tenantId,
+      project_id: projectId,
+      from_principal_id: fromPrincipalId,
+      to_principal_id: toPrincipalId,
+      summary: sanitized.value,
+      ref_memory_id: refMemoryId,
+      urgent,
+      acked_at: null,
+      expires_at: expiresAt,
+      created_at: createdAt,
+      sender_signature: senderSignature,
+    };
+
+    const validated = TeamNotificationRecordSchema.safeParse(candidate);
+    if (!validated.success) {
+      return err(
+        new DaemonError(
+          'SYNC_PROTOCOL_ERROR',
+          `Pulled SEND_NOTIFY event seq=${event.server_seq} failed TeamNotificationRecordSchema validation`,
+        ),
+      );
+    }
+
+    const written = await this.corporateCache.writeNotificationBlob(tenantId, event.entity_id, {
+      ...validated.data,
+      operation_type: 'SEND_NOTIFY',
+    });
+    if (!written.ok) {
+      return err(new DaemonError('STORAGE_ERROR', written.error.message, { cause: written.error }));
+    }
+
+    const upserted = this.storage.upsertTeamNotification(validated.data);
+    if (!upserted.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', upserted.error.message, { cause: upserted.error }),
+      );
+    }
+
+    return ok(undefined);
+  }
+
+  private async applyAckNotifyEvent(
+    tenantId: string,
+    event: SyncPullEvent,
+  ): Promise<Result<void, DaemonError>> {
+    const ackedAt =
+      typeof event.payload['acked_at'] === 'string' ? event.payload['acked_at'] : event.created_at;
+
+    const existing = this.storage.getTeamNotificationById(tenantId, event.entity_id);
+    if (existing.ok && existing.value !== null) {
+      const updatedRecord: TeamNotificationRecord = {
+        ...existing.value,
+        acked_at: existing.value.acked_at ?? ackedAt,
+      };
+      const written = await this.corporateCache.writeNotificationBlob(tenantId, event.entity_id, {
+        ...updatedRecord,
+        operation_type: 'ACK_NOTIFY',
+      });
+      if (!written.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', written.error.message, { cause: written.error }),
+        );
+      }
+    } else {
+      const written = await this.corporateCache.writeNotificationBlob(tenantId, event.entity_id, {
+        ...event.payload,
+        acked_at: ackedAt,
+        operation_type: 'ACK_NOTIFY',
+        created_at: event.created_at,
+      });
+      if (!written.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', written.error.message, { cause: written.error }),
+        );
+      }
+    }
+
+    const acked = this.storage.markTeamNotificationAcked(tenantId, event.entity_id, ackedAt);
+    if (!acked.ok) {
+      return err(new DaemonError('STORAGE_ERROR', acked.error.message, { cause: acked.error }));
     }
 
     return ok(undefined);

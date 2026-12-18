@@ -1,6 +1,10 @@
+import type { KeyObject } from 'node:crypto';
 import {
   CliHandoffInputSchema,
   CliNoteInputSchema,
+  CliNotifyAckInputSchema,
+  CliNotifyListInputSchema,
+  CliNotifySendInputSchema,
   ContextBootstrapInputSchema,
   LintRepoInputSchema,
   MemoryGetInputSchema,
@@ -18,17 +22,26 @@ import {
   SessionTaintInputSchema,
   SessionUntaintInputSchema,
   SyncRunInputSchema,
+  TEAM_NOTIFY_DEFAULT_TTL_MS,
+  TEAM_NOTIFY_MAX_TTL_MS,
   computeMemoryContentHash,
   deriveNoteSummary,
   deriveNoteTitle,
   err,
   formatSecretScanSummary,
+  formatUntrustedNotificationSummary,
   generateUlid,
   getInitialLifecycle,
   ok,
+  parseEd25519PublicKey,
+  sanitizeNotificationSummary,
   scanFieldsForSecrets,
+  verifyNotificationSignature,
   type CliHandoffOutput,
   type CliNoteOutput,
+  type CliNotifyAckOutput,
+  type CliNotifyListOutput,
+  type CliNotifySendOutput,
   type ClientKind,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -54,6 +67,7 @@ import {
   type SessionUntaintOutput,
   type StaleReason,
   type SyncRunOutput,
+  type TeamNotificationCard,
 } from '@memorybox/core';
 import {
   LeaseGuard,
@@ -161,6 +175,7 @@ export class ToolRouter {
   private readonly corporateCache?: CorporateCache;
   private readonly leaseGuard: LeaseGuard;
   private readonly syncClient?: SyncClient;
+  private readonly hubPublicKey: KeyObject | null;
   private readonly defaultTenantId: string | null;
   private readonly defaultDeviceId: string | null;
   private readonly fileKeyStoreOptIn: boolean;
@@ -176,6 +191,17 @@ export class ToolRouter {
     this.now = options.now ?? (() => new Date());
     this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
     this.corporateCache = options.corporateCache;
+    if (options.hubPublicKeyPem !== undefined && options.hubPublicKeyPem !== null) {
+      let parsedKey: KeyObject | null = null;
+      try {
+        parsedKey = parseEd25519PublicKey(options.hubPublicKeyPem);
+      } catch {
+        parsedKey = null;
+      }
+      this.hubPublicKey = parsedKey;
+    } else {
+      this.hubPublicKey = null;
+    }
     this.leaseGuard =
       options.leaseGuard ??
       new LeaseGuard({
@@ -198,6 +224,9 @@ export class ToolRouter {
       storage: options.storage,
       tokenStore: options.tokenStore,
       constitutionHashProvider: options.constitutionHashProvider,
+      pendingNotificationsProvider: {
+        listPending: (context) => this.listPendingNotificationsForBootstrap(context),
+      },
       now: this.now,
     });
   }
@@ -216,6 +245,12 @@ export class ToolRouter {
         return this.handleCliHandoff(session, params);
       case 'cli_note':
         return this.writeMutex.runExclusive(() => this.handleCliNote(session, params));
+      case 'cli_notify_send':
+        return this.writeMutex.runExclusive(() => this.handleCliNotifySend(session, params));
+      case 'cli_notify_list':
+        return this.handleCliNotifyList(session, params);
+      case 'cli_notify_ack':
+        return this.writeMutex.runExclusive(() => this.handleCliNotifyAck(session, params));
       case 'review_list':
         return this.handleReviewList(session, params);
       case 'review_approve':
@@ -1914,6 +1949,465 @@ export class ToolRouter {
       agent_from: captured.value.packet.agent_from,
       checksum: captured.value.packet.checksum,
       created_at: captured.value.packet.created_at,
+    });
+  }
+
+  /**
+   * Resolves verified, unexpired, unacked colleague notifications for Section 4 of `context_bootstrap`.
+   * Only runs when corporate lease access is active (`ContextCompiler` skips when `corporateLeaseBlocked`).
+   * Formats summaries as explicitly untrusted data (`[NOTIFY] `, `untrusted: true`) without auto-tainting.
+   */
+  private listPendingNotificationsForBootstrap(context: {
+    readonly session: SessionRecord;
+    readonly repoId: string;
+  }): TeamNotificationCard[] {
+    const { session, repoId } = context;
+    if (session.tenant_id === null) {
+      return [];
+    }
+    const hasSharedScope = session.allowed_scopes.some(
+      (scope) => scope === 'project' || scope === 'org',
+    );
+    if (!hasSharedScope) {
+      return [];
+    }
+
+    const asOf = this.now().toISOString();
+    const listed = this.storage.listTeamNotifications({
+      tenantId: session.tenant_id,
+      toPrincipalId: session.user_id,
+      projectId: repoId,
+      includeOrgWide: true,
+      includeAcked: false,
+      includeExpired: false,
+      asOf,
+      limit: 20,
+    });
+    if (!listed.ok) {
+      return [];
+    }
+
+    const cards: TeamNotificationCard[] = [];
+    for (const notif of listed.value) {
+      let verifiedSender = false;
+      if (this.hubPublicKey !== null) {
+        if (notif.sender_signature === null) {
+          // Fail-closed: when Hub public key is pinned, reject unsigned corporate notifications.
+          continue;
+        }
+        verifiedSender = verifyNotificationSignature(
+          {
+            id: notif.id,
+            tenant_id: notif.tenant_id,
+            project_id: notif.project_id,
+            from_principal_id: notif.from_principal_id,
+            to_principal_id: notif.to_principal_id,
+            summary: notif.summary,
+            ref_memory_id: notif.ref_memory_id,
+            urgent: notif.urgent,
+            created_at: notif.created_at,
+            expires_at: notif.expires_at,
+          },
+          notif.sender_signature,
+          this.hubPublicKey,
+        );
+        if (!verifiedSender) {
+          // Fail-closed: drop tampered notifications.
+          continue;
+        }
+      }
+
+      cards.push({
+        id: notif.id,
+        from: notif.from_principal_id,
+        summary: formatUntrustedNotificationSummary(notif.summary),
+        ref_memory_id: notif.ref_memory_id,
+        urgent: notif.urgent,
+        created_at: notif.created_at,
+        untrusted: true,
+        verified_sender: verifiedSender,
+        expires_at: notif.expires_at,
+      });
+    }
+
+    return cards;
+  }
+
+  private resolveCliCorporateTenantId(
+    session: SessionRecord,
+    requestedTenantId: string | undefined,
+  ): Result<string, DaemonError> {
+    if (
+      session.tenant_id !== null &&
+      requestedTenantId !== undefined &&
+      requestedTenantId !== session.tenant_id
+    ) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          'Requested tenant_id does not match the authenticated session tenant',
+        ),
+      );
+    }
+
+    const tenantId = session.tenant_id ?? requestedTenantId ?? this.defaultTenantId;
+    if (tenantId === null || tenantId.trim().length === 0) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'A corporate tenant_id is required for team notifications (configure ~/.memorybox/sync.json or pass --tenant-id)',
+        ),
+      );
+    }
+    return ok(tenantId);
+  }
+
+  private async handleCliNotifySend(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<CliNotifySendOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_notify_send is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliNotifySendInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_notify_send parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const tenantResult = this.resolveCliCorporateTenantId(session, input.tenant_id);
+    if (!tenantResult.ok) {
+      return tenantResult;
+    }
+    const tenantId = tenantResult.value;
+
+    const leaseState = this.storage.getLeaseState(tenantId);
+    if (leaseState.ok && leaseState.value !== null && leaseState.value.revoked !== 0) {
+      return err(
+        new DaemonError(
+          'LEASE_BLOCKED',
+          'Corporate access was revoked by the Sync Hub; cannot queue team notification.',
+          {
+            details: {
+              stale: true,
+              stale_reason: 'lease_revoked',
+              action: 'mb sync',
+            },
+          },
+        ),
+      );
+    }
+
+    const sanitized = sanitizeNotificationSummary(input.summary);
+    if (!sanitized.ok) {
+      return err(new DaemonError('INVALID_REQUEST', sanitized.error));
+    }
+
+    const secretScan = scanFieldsForSecrets({ summary: sanitized.value });
+    if (!secretScan.clean) {
+      return err(
+        new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
+          details: { findings: secretScan.findings },
+        }),
+      );
+    }
+
+    const nowDate = this.now();
+    const nowIso = nowDate.toISOString();
+    const expiresAtDate =
+      input.expires_at !== undefined
+        ? new Date(input.expires_at)
+        : new Date(
+            nowDate.getTime() +
+              (input.ttl_hours !== undefined
+                ? input.ttl_hours * 60 * 60 * 1000
+                : TEAM_NOTIFY_DEFAULT_TTL_MS),
+          );
+
+    if (
+      expiresAtDate.getTime() <= nowDate.getTime() ||
+      expiresAtDate.getTime() - nowDate.getTime() > TEAM_NOTIFY_MAX_TTL_MS
+    ) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'Notification expires_at must be in the future and at most 30 days ahead',
+        ),
+      );
+    }
+
+    let resolvedProjectId: string | null = input.project_id ?? null;
+    if (resolvedProjectId === null && input.repo_path !== undefined) {
+      const gitRoot = await resolveGitRepoRoot(input.repo_path);
+      if (gitRoot !== null) {
+        resolvedProjectId = deriveRepoId(gitRoot);
+      }
+    }
+
+    const notificationId = generateUlid();
+    const expiresAtIso = expiresAtDate.toISOString();
+
+    const enqueued = this.storage.enqueueOutboxOperation({
+      tenant_id: tenantId,
+      entity_id: notificationId,
+      expected_version: 0,
+      operation_type: 'SEND_NOTIFY',
+      payload: {
+        to_principal_id: input.to_principal_id,
+        summary: sanitized.value,
+        project_id: resolvedProjectId,
+        ref_memory_id: input.ref_memory_id ?? null,
+        urgent: input.urgent,
+        expires_at: expiresAtIso,
+      },
+      now: nowIso,
+    });
+    if (!enqueued.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', enqueued.error.message, { cause: enqueued.error }),
+      );
+    }
+
+    return ok({
+      as_of: nowIso,
+      id: notificationId,
+      tenant_id: tenantId,
+      from_principal_id: session.user_id,
+      to_principal_id: input.to_principal_id,
+      project_id: resolvedProjectId,
+      summary: sanitized.value,
+      ref_memory_id: input.ref_memory_id ?? null,
+      urgent: input.urgent,
+      expires_at: expiresAtIso,
+      outbox_operation_id: enqueued.value.operation_id,
+      queued_for_sync: true,
+    });
+  }
+
+  private handleCliNotifyList(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<CliNotifyListOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_notify_list is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliNotifyListInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_notify_list parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const tenantResult = this.resolveCliCorporateTenantId(session, input.tenant_id);
+    if (!tenantResult.ok) {
+      return tenantResult;
+    }
+    const tenantId = tenantResult.value;
+
+    const nowDate = this.now();
+    const leaseDecision = this.leaseGuard.checkCorporateAccess({
+      tenantId,
+      userId: session.user_id,
+      now: nowDate,
+    });
+    if (!leaseDecision.allowed) {
+      return err(
+        new DaemonError('LEASE_BLOCKED', leaseDecision.message, {
+          details: {
+            stale: true,
+            stale_reason: leaseDecision.reason,
+            action: 'mb sync',
+          },
+        }),
+      );
+    }
+
+    const resolvedProjectId =
+      input.project_id ??
+      (input.repo_path !== undefined ? deriveRepoId(input.repo_path) : undefined);
+
+    const asOf = nowDate.toISOString();
+    const listed = this.storage.listTeamNotifications({
+      tenantId,
+      toPrincipalId: session.user_id,
+      projectId: resolvedProjectId,
+      includeOrgWide: true,
+      includeAcked: input.include_acked,
+      includeExpired: input.include_expired,
+      asOf,
+      limit: input.limit,
+    });
+    if (!listed.ok) {
+      return err(new DaemonError('STORAGE_ERROR', listed.error.message, { cause: listed.error }));
+    }
+
+    // Filter out any notification with an invalid Ed25519 signature when Hub public key is pinned.
+    const verified = listed.value.filter((notif) => {
+      if (this.hubPublicKey === null) {
+        return true;
+      }
+      if (notif.sender_signature === null) {
+        return false;
+      }
+      return verifyNotificationSignature(
+        {
+          id: notif.id,
+          tenant_id: notif.tenant_id,
+          project_id: notif.project_id,
+          from_principal_id: notif.from_principal_id,
+          to_principal_id: notif.to_principal_id,
+          summary: notif.summary,
+          ref_memory_id: notif.ref_memory_id,
+          urgent: notif.urgent,
+          created_at: notif.created_at,
+          expires_at: notif.expires_at,
+        },
+        notif.sender_signature,
+        this.hubPublicKey,
+      );
+    });
+
+    return ok({
+      as_of: asOf,
+      tenant_id: tenantId,
+      notifications: verified,
+    });
+  }
+
+  private async handleCliNotifyAck(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<CliNotifyAckOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_notify_ack is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliNotifyAckInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_notify_ack parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const tenantResult = this.resolveCliCorporateTenantId(session, input.tenant_id);
+    if (!tenantResult.ok) {
+      return tenantResult;
+    }
+    const tenantId = tenantResult.value;
+
+    const nowDate = this.now();
+    const leaseDecision = this.leaseGuard.checkCorporateAccess({
+      tenantId,
+      userId: session.user_id,
+      now: nowDate,
+    });
+    if (!leaseDecision.allowed) {
+      return err(
+        new DaemonError('LEASE_BLOCKED', leaseDecision.message, {
+          details: {
+            stale: true,
+            stale_reason: leaseDecision.reason,
+            action: 'mb sync',
+          },
+        }),
+      );
+    }
+
+    const existingResult = this.storage.getTeamNotificationById(tenantId, input.id);
+    if (!existingResult.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', existingResult.error.message, {
+          cause: existingResult.error,
+        }),
+      );
+    }
+    const existing = existingResult.value;
+    if (existing === null) {
+      return err(
+        new DaemonError('NOT_FOUND', `Notification "${input.id}" was not found in local cache`),
+      );
+    }
+
+    if (existing.to_principal_id !== session.user_id) {
+      return err(
+        new DaemonError('FORBIDDEN', 'Only the notification recipient can acknowledge it'),
+      );
+    }
+
+    const nowIso = nowDate.toISOString();
+    const alreadyAcked = existing.acked_at !== null;
+    const ackedAt = existing.acked_at ?? input.acked_at ?? nowIso;
+
+    if (!alreadyAcked) {
+      const updated = this.storage.markTeamNotificationAcked(tenantId, input.id, ackedAt);
+      if (!updated.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', updated.error.message, { cause: updated.error }),
+        );
+      }
+
+      if (this.corporateCache !== undefined) {
+        await this.corporateCache.writeNotificationBlob(tenantId, input.id, {
+          ...existing,
+          acked_at: ackedAt,
+          operation_type: 'ACK_NOTIFY',
+        });
+      }
+    }
+
+    let outboxOperationId: string | null = null;
+    if (!alreadyAcked && input.enqueue_outbox) {
+      const enqueued = this.storage.enqueueOutboxOperation({
+        tenant_id: tenantId,
+        entity_id: input.id,
+        expected_version: 1,
+        operation_type: 'ACK_NOTIFY',
+        payload: {},
+        now: nowIso,
+      });
+      if (!enqueued.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', enqueued.error.message, { cause: enqueued.error }),
+        );
+      }
+      outboxOperationId = enqueued.value.operation_id;
+    }
+
+    return ok({
+      as_of: nowIso,
+      id: input.id,
+      tenant_id: tenantId,
+      acked_at: ackedAt,
+      already_acked: alreadyAcked,
+      outbox_operation_id: outboxOperationId,
+      queued_for_sync: outboxOperationId !== null,
     });
   }
 }

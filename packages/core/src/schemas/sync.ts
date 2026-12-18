@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { EpistemicTypeSchema, LifecycleSchema, OriginSchema } from '../enums.js';
 import { SignedLeaseSchema } from '../security/lease.js';
+import { TEAM_NOTIFY_MAX_SUMMARY_LENGTH } from '../security/notify-sanitizer.js';
 import { UlidSchema } from '../ulid.js';
+import { SanitizedNotifySummarySchema } from './notifications.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema } from './provenance.js';
 
 export const SYNC_OPERATION_TYPES = [
@@ -39,7 +41,7 @@ export type SyncPushStatus = z.infer<typeof SyncPushStatusSchema>;
 
 export const SYNC_PULL_DEFAULT_LIMIT = 100;
 export const SYNC_PULL_MAX_LIMIT = 500;
-export const TEAM_NOTIFY_MAX_SUMMARY_LENGTH = 280;
+export { TEAM_NOTIFY_MAX_SUMMARY_LENGTH };
 export const TEAM_NOTIFY_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const TEAM_NOTIFY_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -119,7 +121,7 @@ export type SupersedeItemPayload = z.infer<typeof SupersedeItemPayloadSchema>;
 export const SendNotifyPayloadSchema = z
   .object({
     to_principal_id: SyncIdentifierSchema,
-    summary: z.string().trim().min(1).max(TEAM_NOTIFY_MAX_SUMMARY_LENGTH),
+    summary: SanitizedNotifySummarySchema,
     project_id: SyncIdentifierSchema.nullable().optional().default(null),
     ref_memory_id: UlidSchema.nullable().optional().default(null),
     urgent: z.boolean().optional().default(false),

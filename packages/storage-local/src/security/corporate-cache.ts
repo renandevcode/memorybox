@@ -443,6 +443,96 @@ export class CorporateCache {
     }
   }
 
+  public async readNotificationBlob(
+    tenantId: string,
+    notificationId: string,
+  ): Promise<Result<Record<string, unknown> | null, StorageError>> {
+    const filePathResult = this.getEntityFilePath(tenantId, notificationId, 'notification');
+    if (!filePathResult.ok) {
+      return filePathResult;
+    }
+
+    let raw: string;
+    try {
+      raw = await fs.readFile(filePathResult.value, 'utf8');
+    } catch (cause) {
+      if (isErrnoException(cause) && cause.code === 'ENOENT') {
+        return ok(null);
+      }
+      return err(
+        new StorageError(
+          'STORAGE_IO_ERROR',
+          `Failed to read encrypted notification blob for "${notificationId}"`,
+          { cause },
+        ),
+      );
+    }
+
+    const dekResult = await this.keyStore.getDek(tenantId);
+    if (!dekResult.ok) {
+      return dekResult;
+    }
+    if (dekResult.value === null) {
+      return err(
+        new StorageError(
+          'DEK_MISSING',
+          `DEK for tenant "${tenantId}" is missing from the OS KeyStore; run "mb sync" to re-sync corporate cache`,
+        ),
+      );
+    }
+
+    const dek = dekResult.value;
+    try {
+      let envelope: unknown;
+      try {
+        envelope = JSON.parse(raw) as unknown;
+      } catch (cause) {
+        return err(
+          new StorageError(
+            'DECRYPTION_FAILED',
+            'Encrypted notification blob contains invalid JSON',
+            {
+              cause,
+            },
+          ),
+        );
+      }
+
+      const decrypted = decryptCorporateBlob(envelope, dek, {
+        tenantId,
+        entityId: notificationId,
+        kind: 'notification',
+      });
+      if (!decrypted.ok) {
+        return decrypted;
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(decrypted.value.toString('utf8')) as unknown;
+      } catch (cause) {
+        return err(
+          new StorageError('DECRYPTION_FAILED', 'Decrypted notification blob is not valid JSON', {
+            cause,
+          }),
+        );
+      }
+
+      if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
+        return err(
+          new StorageError(
+            'DECRYPTION_FAILED',
+            'Decrypted notification blob must be a JSON object',
+          ),
+        );
+      }
+
+      return ok(parsedJson as Record<string, unknown>);
+    } finally {
+      dek.fill(0);
+    }
+  }
+
   public async deleteItem(
     tenantId: string,
     entityId: string,

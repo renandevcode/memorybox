@@ -1,10 +1,13 @@
+import type { KeyObject } from 'node:crypto';
 import {
   TEAM_NOTIFY_DEFAULT_TTL_MS,
   TEAM_NOTIFY_MAX_TTL_MS,
   computeMemoryContentHash,
   formatSecretScanSummary,
   isTerminalLifecycle,
+  sanitizeNotificationSummary,
   scanFieldsForSecrets,
+  signNotification,
   transitionLifecycle,
   type Lifecycle,
   type SyncPushAcceptedResponse,
@@ -39,9 +42,14 @@ interface MemoryItemLockRow {
   version: number;
 }
 
+export interface ExecuteSyncPushOptions {
+  readonly leasePrivateKey?: KeyObject;
+}
+
 interface NotificationLockRow {
   id: string;
   project_id: string | null;
+  from_principal_id: string;
   to_principal_id: string;
   acked_at: Date | string | null;
 }
@@ -151,7 +159,7 @@ WHERE tenant_id = nullif(current_setting('app.tenant_id', true), '')
 `;
 
 const LOCK_NOTIFICATION_SQL = `
-SELECT id, project_id, to_principal_id, acked_at
+SELECT id, project_id, from_principal_id, to_principal_id, acked_at
 FROM team_notifications
 WHERE tenant_id = nullif(current_setting('app.tenant_id', true), '')
   AND id = $1
@@ -161,9 +169,9 @@ FOR UPDATE
 const INSERT_NOTIFICATION_SQL = `
 INSERT INTO team_notifications (
   id, tenant_id, project_id, from_principal_id, to_principal_id,
-  summary, ref_memory_id, urgent, expires_at, created_at
+  summary, ref_memory_id, urgent, expires_at, created_at, sender_signature
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 `;
 
 const ACK_NOTIFICATION_SQL = `
@@ -209,11 +217,26 @@ function scanEnvelopeForSecrets(envelope: SyncPushEnvelope): void {
   }
 
   if (envelope.operation_type === 'SEND_NOTIFY') {
-    const scan = scanFieldsForSecrets({ summary: envelope.payload.summary });
+    const sanitized = sanitizeNotificationSummary(envelope.payload.summary);
+    const fields: Record<string, string> = {
+      summary: sanitized.ok ? sanitized.value : envelope.payload.summary,
+    };
+    const scan = scanFieldsForSecrets(fields);
     if (!scan.clean) {
       throw new SyncRequestError('SECRET_DETECTED', 422, formatSecretScanSummary(scan.findings), {
         findings: scan.findings,
       });
+    }
+    if (sanitized.ok && sanitized.value !== envelope.payload.summary) {
+      const rawScan = scanFieldsForSecrets({ summary: envelope.payload.summary });
+      if (!rawScan.clean) {
+        throw new SyncRequestError(
+          'SECRET_DETECTED',
+          422,
+          formatSecretScanSummary(rawScan.findings),
+          { findings: rawScan.findings },
+        );
+      }
     }
   }
 }
@@ -679,8 +702,15 @@ async function handleSendNotify(
   session: AuthorizedSession,
   envelope: Extract<SyncPushEnvelope, { operation_type: 'SEND_NOTIFY' }>,
   now: Date,
+  leasePrivateKey?: KeyObject,
 ): Promise<SyncPushResult> {
   const { payload } = envelope;
+  const sanitized = sanitizeNotificationSummary(payload.summary);
+  if (!sanitized.ok) {
+    throw new SyncRequestError('INVALID_REQUEST', 400, sanitized.error);
+  }
+  const cleanSummary = sanitized.value;
+
   const nowMs = now.getTime();
   const expiresAtDate =
     payload.expires_at !== undefined
@@ -752,6 +782,24 @@ async function handleSendNotify(
 
   const nowIso = now.toISOString();
   const expiresAtIso = expiresAtDate.toISOString();
+  const senderSignature =
+    leasePrivateKey !== undefined
+      ? signNotification(
+          {
+            id: envelope.entity_id,
+            tenant_id: session.tenantId,
+            project_id: payload.project_id,
+            from_principal_id: session.principalId,
+            to_principal_id: payload.to_principal_id,
+            summary: cleanSummary,
+            ref_memory_id: payload.ref_memory_id,
+            urgent: payload.urgent,
+            created_at: nowIso,
+            expires_at: expiresAtIso,
+          },
+          leasePrivateKey,
+        )
+      : null;
 
   await client.query(INSERT_NOTIFICATION_SQL, [
     envelope.entity_id,
@@ -759,11 +807,12 @@ async function handleSendNotify(
     payload.project_id,
     session.principalId,
     payload.to_principal_id,
-    payload.summary,
+    cleanSummary,
     payload.ref_memory_id,
     payload.urgent,
     expiresAtIso,
     nowIso,
+    senderSignature,
   ]);
 
   const serverSeq = await insertEvent(client, {
@@ -779,11 +828,13 @@ async function handleSendNotify(
     payload: {
       from_principal_id: session.principalId,
       to_principal_id: payload.to_principal_id,
-      summary: payload.summary,
+      summary: cleanSummary,
       project_id: payload.project_id,
       ref_memory_id: payload.ref_memory_id,
       urgent: payload.urgent,
+      created_at: nowIso,
       expires_at: expiresAtIso,
+      sender_signature: senderSignature,
     },
     provenance: {
       author_id: session.principalId,
@@ -876,7 +927,11 @@ async function handleAckNotify(
     operationType: 'ACK_NOTIFY',
     expectedVersion: 1,
     resultingVersion: 2,
-    payload: { acked_at: nowIso },
+    payload: {
+      acked_at: nowIso,
+      from_principal_id: notification.from_principal_id,
+      to_principal_id: notification.to_principal_id,
+    },
     provenance: {
       author_id: session.principalId,
       policy_version_seen: envelope.policy_version_seen,
@@ -905,6 +960,7 @@ export async function executeSyncPush(
   session: AuthorizedSession,
   envelope: SyncPushEnvelope,
   now: Date,
+  options?: ExecuteSyncPushOptions,
 ): Promise<SyncPushResult> {
   // Fast-path idempotency check before secret scanning or locking
   const alreadyProcessed = await lookupExistingOperation(client, envelope);
@@ -935,7 +991,7 @@ export async function executeSyncPush(
       case 'SUPERSEDE_ITEM':
         return await handleSupersedeItem(client, session, envelope, now);
       case 'SEND_NOTIFY':
-        return await handleSendNotify(client, session, envelope, now);
+        return await handleSendNotify(client, session, envelope, now, options?.leasePrivateKey);
       case 'ACK_NOTIFY':
         return await handleAckNotify(client, session, envelope, now);
     }

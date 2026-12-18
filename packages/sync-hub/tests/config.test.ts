@@ -30,6 +30,8 @@ describe('Sync Hub configuration', () => {
       leasePrivateKey: TEST_LEASE_PRIVATE_KEY_BASE64,
       captureRateLimitMax: 30,
       captureRateLimitWindowMs: 60000,
+      notifyRateLimitMax: 20,
+      notifyRateLimitWindowMs: 60000,
       corsOrigins: [],
     });
   });
