@@ -9,7 +9,15 @@ export {
   type SerializedMarkdownResult,
 } from './markdown.js';
 export { PersonalVault, type VaultReadResult, type VaultWriteResult } from './personal-vault.js';
-export { buildFts5Query } from './fts-query.js';
+export {
+  buildFts5Query,
+  buildRelaxedFts5Query,
+  countMatchedSearchTerms,
+  extractSearchTerms,
+  normalizeSearchText,
+  type RelaxedFts5Query,
+  type SearchQueryTerm,
+} from './fts-query.js';
 export { LOCAL_SCHEMA_DDL } from './schema.js';
 export {
   DEFAULT_SEARCH_LIMIT,

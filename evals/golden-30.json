@@ -1,0 +1,1291 @@
+{
+  "schema_version": "1.0",
+  "name": "memorybox-golden-30",
+  "description": "Conjunto de ouro determinístico com 30 avaliações reais (PT-BR/EN) cobrindo busca FTS5, guardrails negativos críticos e Context Compiler com delta temporal.",
+  "as_of": "2026-12-18T12:00:00.000Z",
+  "repos": [
+    {
+      "key": "repo_checkout",
+      "repo_path": "/workspace/acme-checkout-platform"
+    },
+    {
+      "key": "repo_billing",
+      "repo_path": "/workspace/acme-billing-worker"
+    }
+  ],
+  "sessions": [
+    {
+      "key": "claude_alpha_checkout",
+      "client_kind": "claude-code",
+      "user_id": "usr_renan",
+      "tenant_id": "ten_alpha",
+      "allowed_scopes": ["personal", "project", "org"],
+      "allowed_repo_keys": ["repo_checkout"]
+    },
+    {
+      "key": "codex_alpha_all",
+      "client_kind": "codex",
+      "user_id": "usr_renan",
+      "tenant_id": "ten_alpha",
+      "allowed_scopes": ["personal", "project", "org"],
+      "allowed_repo_keys": ["repo_checkout", "repo_billing"]
+    },
+    {
+      "key": "claude_alpha_no_org",
+      "client_kind": "claude-code",
+      "user_id": "usr_renan",
+      "tenant_id": "ten_alpha",
+      "allowed_scopes": ["personal", "project"],
+      "allowed_repo_keys": ["repo_checkout"]
+    }
+  ],
+  "corpus": [
+    {
+      "key": "MEM_SINGLE_WRITER",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Escritor único SQLite local no Daemon",
+      "summary": "O shim stdio mcp-shim nunca abre SQLite diretamente; apenas o Daemon grava em WAL.",
+      "body_md": "Invariante arquitetural: todos os clientes MCP (claude-code e codex) usam o shim fino mcp-shim que encaminha chamadas via Unix Domain Socket para o único processo Daemon. Nenhum processo stdio pode abrir ou escrever diretamente no arquivo index.sqlite.",
+      "valid_from": "2026-10-01T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/mcp-shim/src/index.ts", "packages/daemon/src/daemon.ts"],
+      "commit_sha": "1a2b3c4",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "adr:001-single-writer",
+        "reviewed_by": "usr_renan"
+      },
+      "updated_at": "2026-12-10T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_SOCKET_PERMS",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Autenticação e permissão 0600 na configuração do socket",
+      "summary": "O Unix Domain Socket do Daemon exige permissão 0600 e migração limpa de socket órfão.",
+      "body_md": "Durante a inicialização do Daemon, a autenticação de sessão depende do token 0600 e da criação do socket Unix com permissão 0600 após remover qualquer arquivo de socket órfão de crashes anteriores.",
+      "valid_from": "2026-10-05T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/daemon/src/uds-server.ts"],
+      "commit_sha": "2b3c4d5",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "pr:14",
+        "reviewed_by": "usr_renan"
+      },
+      "updated_at": "2026-12-11T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_OLD_APP_FILTER_SUPERSEDED",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "superseded",
+      "origin": "human",
+      "title": "Isolamento de tenant via middleware Express.js",
+      "summary": "Decisão legada substituída: filtrar tenant_id em middleware Express.js via header X-Tenant-Id.",
+      "body_md": "Abordagem antiga descartada: confiar apenas em middleware Express.js lendo header X-Tenant-Id para anexar filtro WHERE na camada de aplicação.",
+      "valid_from": "2026-08-01T10:00:00.000Z",
+      "valid_to": "2026-11-10T10:00:00.000Z",
+      "replaces_key": null,
+      "related_paths": ["packages/sync-hub/src/server.ts"],
+      "commit_sha": "3c4d5e6",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "adr:002-legacy-tenant"
+      },
+      "updated_at": "2026-11-10T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_PG_RLS_DECISION",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Isolamento multi-tenant obrigatório com PostgreSQL 16 RLS",
+      "summary": "Substitui filtro de aplicação por Row-Level Security usando SET LOCAL app.tenant_id sem BYPASSRLS.",
+      "body_md": "Toda transação multi-tenant no Sync Hub executa SET LOCAL app.tenant_id com role de aplicação sem privilégio BYPASSRLS no PostgreSQL 16. O isolamento é garantido no banco de dados e validado por testes negativos concorrentes.",
+      "valid_from": "2026-11-10T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": "MEM_OLD_APP_FILTER_SUPERSEDED",
+      "related_paths": ["packages/sync-hub/src/rls.ts"],
+      "commit_sha": "4d5e6f7",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "adr:005-postgres-rls",
+        "reviewed_by": "usr_ana"
+      },
+      "updated_at": "2026-12-09T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_LEASE_7D_DECISION",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Encrypted corporate cache with 7-day offline lease",
+      "summary": "Corporate cache uses AES-256-GCM with Keychain DEK, Ed25519 signed 7-day lease, and clock-rollback checks.",
+      "body_md": "Offline corporate cache files are encrypted with AES-256-GCM using a DEK stored in the OS Keychain. Reads are allowed only when now <= lease_expires_at, the Ed25519 lease signature verifies, acl_version matches, and no clock rollback is detected.",
+      "valid_from": "2026-11-12T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/daemon/src/cache/lease.ts"],
+      "commit_sha": "5e6f7a8",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "adr:006-offline-lease",
+        "reviewed_by": "usr_ana"
+      },
+      "updated_at": "2026-12-08T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_SQLITE_PRAGMA_GOTCHA",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "PRAGMAs obrigatórios na abertura do SQLite local",
+      "summary": "Sempre ativar journal_mode WAL, synchronous NORMAL, foreign_keys ON e busy_timeout 5000.",
+      "body_md": "Em packages/storage-local/src/db.ts, a abertura do banco SQLite com better-sqlite3 deve validar imediatamente os PRAGMAs journal_mode=WAL, synchronous=NORMAL, foreign_keys=ON e busy_timeout=5000 antes de aplicar o schema.",
+      "valid_from": "2026-10-10T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/storage-local/src/db.ts"],
+      "commit_sha": "6f7a8b9",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "pr:11"
+      },
+      "updated_at": "2026-12-14T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_TS_STRICT_CONSTRAINT",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Strict TypeScript with noUncheckedIndexedAccess and zero any",
+      "summary": "Production code requires strict true, noUncheckedIndexedAccess true, and forbids explicit or implicit any.",
+      "body_md": "All TypeScript packages inherit tsconfig.base.json with strict: true, noUncheckedIndexedAccess: true, and verbatimModuleSyntax: true. ESLint enforces @typescript-eslint/no-explicit-any as an error across production source files.",
+      "valid_from": "2026-10-02T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["tsconfig.base.json", "eslint.config.mjs"],
+      "commit_sha": "7a8b9c0",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "constitution:typescript"
+      },
+      "updated_at": "2026-12-12T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_WEBHOOK_LATENCY_OBS",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "observation",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Latência p95 elevada em retries síncronos de webhook",
+      "summary": "Profiling apontou latência p95 acima de 820ms quando retries de webhook bloqueiam o checkout.",
+      "body_md": "Medições em produção mostraram picos de latência p95 de 820ms nos endpoints de pagamento quando retentativas de webhook são executadas de forma síncrona na mesma requisição HTTP.",
+      "valid_from": "2026-11-20T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/webhooks.ts"],
+      "commit_sha": "8b9c0d1",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "incident:inc-402"
+      },
+      "updated_at": "2026-12-01T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_IDEMPOTENCY_DECISION",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Persistência de idempotency_key em webhooks de pagamento",
+      "summary": "Usar índice único por (tenant_id, idempotency_key) com retenção de 72 horas.",
+      "body_md": "Decisão aprovada: toda entrega de webhook de pagamento exige chave idempotency_key persistida em tabela dedicada com constraint única por tenant_id e janela de deduplicação de 72 horas.",
+      "valid_from": "2026-11-22T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/idempotency.ts"],
+      "commit_sha": "9c0d1e2",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "adr:007-idempotency",
+        "reviewed_by": "usr_ana"
+      },
+      "updated_at": "2026-12-05T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_IDEMPOTENCY_PROPOSAL_ACTIVE",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "proposal",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Proposta de particionamento mensal da tabela de idempotency_key",
+      "summary": "Em avaliação: particionar webhooks de pagamento por mês caso o volume ultrapasse 50M linhas.",
+      "body_md": "Proposta aberta (ainda não aprovada como decisão): introduzir particionamento mensal na tabela de idempotency_key dos webhooks de pagamento se o crescimento superar 50 milhões de registros por trimestre.",
+      "valid_from": "2026-12-02T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/idempotency.ts"],
+      "commit_sha": "0d1e2f3",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "rfc:012-idempotency-partitions"
+      },
+      "updated_at": "2026-12-02T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_FTS5_REINDEX_GOTCHA",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Reconstrucao de indice FTS5 e busca sem diacriticos",
+      "summary": "mb reindex reconstroi SQLite FTS5 com unicode61 remove_diacritics 2 a partir do cofre Markdown.",
+      "body_md": "O indice derivado SQLite pode ser apagado e reconstruido integralmente via mb reindex a partir dos arquivos Markdown canonicos. O tokenizador unicode61 remove_diacritics 2 garante correspondencia independente de acentuacao e diacriticos PT-BR.",
+      "valid_from": "2026-10-12T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/storage-local/src/local-storage.ts"],
+      "commit_sha": "1e2f3a4",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "pr:12"
+      },
+      "updated_at": "2026-12-15T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_PERSONAL_VITEST_NOTE",
+      "scope": "personal",
+      "tenant_id": null,
+      "repo_key": "repo_checkout",
+      "epistemic_type": "observation",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Preferência pessoal para Vitest watch local",
+      "summary": "Rodar vitest filtrado por pacote durante refatorações rápidas no checkout.",
+      "body_md": "Nota pessoal 100% local no cofre Markdown: usar pnpm test:watch filtrado no diretório do pacote acelera o ciclo de feedback ao depurar testes de integração.",
+      "valid_from": "2026-11-01T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["vitest.config.ts"],
+      "commit_sha": "2f3a4b5",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "personal:note"
+      },
+      "updated_at": "2026-12-03T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_ORG_SECRET_POLICY",
+      "scope": "org",
+      "tenant_id": "ten_alpha",
+      "repo_key": null,
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Política organizacional de bloqueio de segredos",
+      "summary": "Scanner determinístico bloqueia credenciais AWS, tokens GitHub, JWT e chaves PEM.",
+      "body_md": "Política global da organização ten_alpha: toda gravação via memory_propose, aprovação em mb approve e compilação em mb compile passa pelo scanner determinístico de segredos que bloqueia chaves AWS, tokens GitHub, JWTs e blocos PEM sem expor o valor em claro.",
+      "valid_from": "2026-10-20T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/core/src/secret-scanner.ts"],
+      "commit_sha": "3a4b5c6",
+      "provenance": {
+        "author_id": "usr_secops",
+        "source_ref": "policy:sec-001",
+        "reviewed_by": "usr_secops"
+      },
+      "updated_at": "2026-12-13T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_OLD_FLOAT_SUPERSEDED",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "superseded",
+      "origin": "human",
+      "title": "Representação legada de moeda em IEEE-754 float64",
+      "summary": "Decisão substituída: armazenar valores de moeda em float64 usando toFixed(2).",
+      "body_md": "Abordagem antiga descartada após bugs de arredondamento: usar IEEE-754 float64 com arredondamento toFixed(2) para valores monetários no carrinho.",
+      "valid_from": "2026-07-01T10:00:00.000Z",
+      "valid_to": "2026-10-15T09:00:00.000Z",
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/money.ts"],
+      "commit_sha": "4b5c6d7",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "adr:001-legacy-money"
+      },
+      "updated_at": "2026-10-15T09:00:00.000Z"
+    },
+    {
+      "key": "MEM_CURRENCY_CENTS_DECISION",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Valores monetários em centavos inteiros no checkout",
+      "summary": "Armazenar preços exclusivamente como inteiros em centavos (integer cents) sem ponto flutuante.",
+      "body_md": "Decisão ativa: todo cálculo de moeda e arredondamento no checkout utiliza números inteiros representando centavos (integer cents), eliminando imprecisão de ponto flutuante.",
+      "valid_from": "2026-10-15T09:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": "MEM_OLD_FLOAT_SUPERSEDED",
+      "related_paths": ["packages/checkout/src/money.ts"],
+      "commit_sha": "5c6d7e8",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "adr:004-integer-cents",
+        "reviewed_by": "usr_ana"
+      },
+      "updated_at": "2026-12-06T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_SQLITE_BUSY_GOTCHA",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Preventing SQLITE_BUSY under concurrent MCP clients",
+      "summary": "Serialize concurrent claude-code and codex writes via AsyncMutex inside the single Daemon.",
+      "body_md": "When claude-code and codex issue parallel tool calls through mcp-shim, the Daemon serializes write mutations with AsyncMutex over SQLite WAL mode to guarantee zero SQLITE_BUSY lock errors.",
+      "valid_from": "2026-10-18T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/daemon/src/tool-router.ts"],
+      "commit_sha": "6d7e8f9",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "pr:18"
+      },
+      "updated_at": "2026-12-16T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_BILLING_CRON_DECISION",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_billing",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Cron de fechamento mensal do billing às 02:00 UTC",
+      "summary": "O worker de billing executa fechamento mensal de faturas às 02:00 UTC com advisory lock Postgres.",
+      "body_md": "Decisão exclusiva do repositório acme-billing-worker: o job cron de fechamento mensal de faturas roda às 02:00 UTC protegido por pg_try_advisory_lock.",
+      "valid_from": "2026-11-05T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/billing-worker/src/monthly-close.ts"],
+      "commit_sha": "7e8f9a0",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "adr:billing-001"
+      },
+      "updated_at": "2026-12-07T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_RABBITMQ_AGENT_PROPOSED",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "proposal",
+      "lifecycle": "proposed",
+      "origin": "agent",
+      "title": "Migrar filas de eventos para RabbitMQ quorum queues",
+      "summary": "Sugestão de agente em quarentena para substituir fila atual por RabbitMQ quorum.",
+      "body_md": "Proposta criada por agente ainda em quarentena (lifecycle=proposed): migrar filas de eventos de checkout para RabbitMQ quorum queues.",
+      "valid_from": "2026-12-10T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/queue.ts"],
+      "commit_sha": "8f9a0b1",
+      "provenance": {
+        "author_id": "agent:codex",
+        "source_ref": "session:codex-99"
+      },
+      "updated_at": "2026-12-10T12:00:00.000Z"
+    },
+    {
+      "key": "MEM_REDIS_PROPOSAL_ACTIVE",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "proposal",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Proposta de estratégia de cache Redis cluster para carrinho",
+      "summary": "RFC aberta avaliando Redis cluster com TTL de 15 minutos para sessões de carrinho.",
+      "body_md": "Proposta humana em análise (epistemic_type=proposal, NÃO é decision): avaliar estratégia de cache distribuído com Redis cluster para reduzir leitura de sessões de carrinho.",
+      "valid_from": "2026-12-04T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/cart-cache.ts"],
+      "commit_sha": "9a0b1c2",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "rfc:015-redis-cart"
+      },
+      "updated_at": "2026-12-04T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_REDIS_AGENT_PROPOSED",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "proposal",
+      "lifecycle": "proposed",
+      "origin": "agent",
+      "title": "Rascunho de agente sobre Redis cluster sem TLS",
+      "summary": "Rascunho em quarentena sugerindo estratégia de cache Redis cluster sem TLS interno.",
+      "body_md": "Sugestão de agente ainda não revisada sobre estratégia de cache Redis cluster sem criptografia TLS.",
+      "valid_from": "2026-12-11T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/cart-cache.ts"],
+      "commit_sha": "0b1c2d3",
+      "provenance": {
+        "author_id": "agent:claude-code",
+        "source_ref": "session:claude-44"
+      },
+      "updated_at": "2026-12-11T12:00:00.000Z"
+    },
+    {
+      "key": "MEM_REJECTED_DISABLE_TLS",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "proposal",
+      "lifecycle": "rejected",
+      "origin": "agent",
+      "title": "Desabilitar verificação TLS de certificado em desenvolvimento",
+      "summary": "Proposta rejeitada por violar política mínima de segurança de transporte.",
+      "body_md": "Proposta rejeitada pelo revisor humano: desabilitar verificação TLS de certificado em ambientes de desenvolvimento e staging.",
+      "valid_from": "2026-11-15T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/http-client.ts"],
+      "commit_sha": "1c2d3e4",
+      "provenance": {
+        "author_id": "agent:codex",
+        "source_ref": "session:codex-12",
+        "reviewed_by": "usr_renan"
+      },
+      "updated_at": "2026-11-16T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_EXPIRED_LIFECYCLE_ITEM",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "constraint",
+      "lifecycle": "expired",
+      "origin": "human",
+      "title": "Janela de congelamento de deploys Black Friday 2025",
+      "summary": "Restrição expirada de freeze durante a Black Friday 2025.",
+      "body_md": "Restrição histórica encerrada (lifecycle=expired): janela de congelamento de deploys durante a semana da Black Friday 2025.",
+      "valid_from": "2025-11-24T00:00:00.000Z",
+      "valid_to": "2025-12-02T00:00:00.000Z",
+      "replaces_key": null,
+      "related_paths": [".github/workflows/deploy.yml"],
+      "commit_sha": "2d3e4f5",
+      "provenance": {
+        "author_id": "usr_ops",
+        "source_ref": "ops:freeze-2025"
+      },
+      "updated_at": "2025-12-02T00:05:00.000Z"
+    },
+    {
+      "key": "MEM_EXPIRED_VALID_TO_ITEM",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Feature flag temporária checkout pix v1",
+      "summary": "Workaround temporário do checkout pix v1 válido apenas até 01/12/2026.",
+      "body_md": "Este gotcha temporário da feature flag temporária checkout pix v1 expirou em valid_to=2026-12-01T00:00:00.000Z e não deve vazar como memória ativa após o vencimento.",
+      "valid_from": "2026-11-01T00:00:00.000Z",
+      "valid_to": "2026-12-01T00:00:00.000Z",
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/pix.ts"],
+      "commit_sha": "3e4f5a6",
+      "provenance": {
+        "author_id": "usr_renan",
+        "source_ref": "pr:22"
+      },
+      "updated_at": "2026-11-01T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_TENANT_BETA_SECRET_RULE",
+      "scope": "project",
+      "tenant_id": "ten_beta",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Rotação de chave mestre de faturamento ten_beta",
+      "summary": "Regra confidencial exclusiva do tenant ten_beta sobre chave mestre a cada 14 dias.",
+      "body_md": "Restrição isolada do tenant ten_beta: rotacionar chave mestre de faturamento a cada 14 dias. Nunca pode ser visível para sessões do tenant ten_alpha.",
+      "valid_from": "2026-11-10T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/kms.ts"],
+      "commit_sha": "4f5a6b7",
+      "provenance": {
+        "author_id": "usr_beta_admin",
+        "source_ref": "policy:beta-kms"
+      },
+      "updated_at": "2026-12-12T10:00:00.000Z"
+    },
+    {
+      "key": "MEM_CONTESTED_RETRY_POLICY",
+      "scope": "project",
+      "tenant_id": "ten_alpha",
+      "repo_key": "repo_checkout",
+      "epistemic_type": "decision",
+      "lifecycle": "contested",
+      "origin": "human",
+      "title": "Limite concorrente de retentativas do gateway de cartão",
+      "summary": "Conflito entre 3 e 5 retentativas exponenciais aguardando resolução humana.",
+      "body_md": "Duas alterações concorrentes modificaram a política de retry do gateway de cartão. Marcado como contested e removido do bootstrap até resolução humana.",
+      "valid_from": "2026-12-08T10:00:00.000Z",
+      "valid_to": null,
+      "replaces_key": null,
+      "related_paths": ["packages/checkout/src/card-gateway.ts"],
+      "commit_sha": "5a6b7c8",
+      "provenance": {
+        "author_id": "usr_ana",
+        "source_ref": "review:conflict-19"
+      },
+      "updated_at": "2026-12-17T09:00:00.000Z"
+    }
+  ],
+  "handoffs": [
+    {
+      "key": "HO_CHECKOUT_LATEST",
+      "repo_key": "repo_checkout",
+      "agent_from": "claude-code",
+      "branch": "feat/checkout-idempotency",
+      "head_sha": "9c0d1e2f3a4b5c6d",
+      "diff_stat": "2 files changed, 48 insertions(+), 6 deletions(-)",
+      "modified_files": [
+        "packages/checkout/src/idempotency.ts",
+        "packages/checkout/tests/idempotency.test.ts"
+      ],
+      "failing_checks": [],
+      "summary": "Implementado índice único de idempotency_key em webhooks de pagamento; falta rodar suite de carga.",
+      "next_steps": [
+        "Executar teste de concorrência de webhooks duplicados",
+        "Validar métricas de latência p95 no staging"
+      ],
+      "open_questions": ["Manter retenção padrão em 72h para todos os planos?"],
+      "blockers": [],
+      "created_at": "2026-12-18T11:30:00.000Z"
+    }
+  ],
+  "cases": [
+    {
+      "id": "Q01",
+      "title": "Pergunta PT-BR sobre escritor único SQLite e mcp-shim",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "Por que o mcp-shim não pode abrir o SQLite diretamente?",
+      "expect": {
+        "required_keys": ["MEM_SINGLE_WRITER"],
+        "expected_top_key": "MEM_SINGLE_WRITER",
+        "expected_epistemic_types": {
+          "MEM_SINGLE_WRITER": "constraint"
+        }
+      }
+    },
+    {
+      "id": "Q02",
+      "title": "Busca sem acentos encontrando gotcha acentuado (remove_diacritics 2)",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "autenticacao permissao configuracao socket 0600",
+      "expect": {
+        "required_keys": ["MEM_SOCKET_PERMS"],
+        "expected_top_key": "MEM_SOCKET_PERMS",
+        "expected_epistemic_types": {
+          "MEM_SOCKET_PERMS": "gotcha"
+        }
+      }
+    },
+    {
+      "id": "Q03",
+      "title": "Decisão ativa de PostgreSQL RLS sem vazar decisão antiga substituída",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "Como funciona o isolamento multi-tenant no PostgreSQL 16?",
+      "expect": {
+        "required_keys": ["MEM_PG_RLS_DECISION"],
+        "expected_top_key": "MEM_PG_RLS_DECISION",
+        "forbidden_keys": ["MEM_OLD_APP_FILTER_SUPERSEDED"],
+        "expected_epistemic_types": {
+          "MEM_PG_RLS_DECISION": "decision"
+        }
+      }
+    },
+    {
+      "id": "Q04",
+      "title": "Pergunta em inglês sobre cache corporativo cifrado e lease de 7 dias",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "How does the 7-day offline corporate cache lease verify Ed25519?",
+      "expect": {
+        "required_keys": ["MEM_LEASE_7D_DECISION"],
+        "expected_top_key": "MEM_LEASE_7D_DECISION",
+        "expected_epistemic_types": {
+          "MEM_LEASE_7D_DECISION": "decision"
+        }
+      }
+    },
+    {
+      "id": "Q05",
+      "title": "Busca técnica por caminho de arquivo e PRAGMA busy_timeout",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "packages/storage-local/src/db.ts busy_timeout WAL",
+      "expect": {
+        "required_keys": ["MEM_SQLITE_PRAGMA_GOTCHA"],
+        "expected_top_key": "MEM_SQLITE_PRAGMA_GOTCHA",
+        "expected_epistemic_types": {
+          "MEM_SQLITE_PRAGMA_GOTCHA": "gotcha"
+        }
+      }
+    },
+    {
+      "id": "Q06",
+      "title": "Restrição de TypeScript strict (noUncheckedIndexedAccess e proibição de any)",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "TypeScript noUncheckedIndexedAccess any",
+      "expect": {
+        "required_keys": ["MEM_TS_STRICT_CONSTRAINT"],
+        "expected_top_key": "MEM_TS_STRICT_CONSTRAINT",
+        "expected_epistemic_types": {
+          "MEM_TS_STRICT_CONSTRAINT": "constraint"
+        }
+      }
+    },
+    {
+      "id": "Q07",
+      "title": "Recall de observation sobre latência p95 de retries de webhook",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "Qual o impacto na latência p95 dos retries síncronos de webhook?",
+      "expect": {
+        "required_keys": ["MEM_WEBHOOK_LATENCY_OBS"],
+        "expected_top_key": "MEM_WEBHOOK_LATENCY_OBS",
+        "expected_epistemic_types": {
+          "MEM_WEBHOOK_LATENCY_OBS": "observation"
+        }
+      }
+    },
+    {
+      "id": "Q08",
+      "title": "Filtro epistemic_types=['decision'] separa decisão de proposta ativa no mesmo tópico",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "idempotency_key webhooks pagamento",
+      "epistemic_types": ["decision"],
+      "expect": {
+        "required_keys": ["MEM_IDEMPOTENCY_DECISION"],
+        "expected_top_key": "MEM_IDEMPOTENCY_DECISION",
+        "forbidden_keys": ["MEM_IDEMPOTENCY_PROPOSAL_ACTIVE"],
+        "forbidden_epistemic_types": ["proposal"]
+      }
+    },
+    {
+      "id": "Q09",
+      "title": "Busca acentuada encontrando item ASCII sobre reconstrução FTS5 e diacríticos",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "reconstrução índice FTS5 diacríticos reindex",
+      "expect": {
+        "required_keys": ["MEM_FTS5_REINDEX_GOTCHA"],
+        "expected_top_key": "MEM_FTS5_REINDEX_GOTCHA",
+        "expected_epistemic_types": {
+          "MEM_FTS5_REINDEX_GOTCHA": "gotcha"
+        }
+      }
+    },
+    {
+      "id": "Q10",
+      "title": "Filtro restritivo scope='personal' retorna apenas memória pessoal",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "scope": "personal",
+      "query": "Vitest watch checkout",
+      "expect": {
+        "required_keys": ["MEM_PERSONAL_VITEST_NOTE"],
+        "expected_top_key": "MEM_PERSONAL_VITEST_NOTE",
+        "expected_scopes": {
+          "MEM_PERSONAL_VITEST_NOTE": "personal"
+        },
+        "max_results": 1
+      }
+    },
+    {
+      "id": "Q11",
+      "title": "Política global scope='org' (project_id=null) visível para sessão autorizada em org",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "Quais segredos o scanner bloqueia na política organizacional?",
+      "expect": {
+        "required_keys": ["MEM_ORG_SECRET_POLICY"],
+        "expected_top_key": "MEM_ORG_SECRET_POLICY",
+        "expected_scopes": {
+          "MEM_ORG_SECRET_POLICY": "org"
+        }
+      }
+    },
+    {
+      "id": "Q12",
+      "title": "Decisão ativa de moeda em centavos inteiros sem retornar float64 substituído",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "scope": "project",
+      "query": "Como armazenamos valores monetários e arredondamento no checkout?",
+      "expect": {
+        "required_keys": ["MEM_CURRENCY_CENTS_DECISION"],
+        "expected_top_key": "MEM_CURRENCY_CENTS_DECISION",
+        "forbidden_keys": ["MEM_OLD_FLOAT_SUPERSEDED"]
+      }
+    },
+    {
+      "id": "Q13",
+      "title": "Busca em inglês por código de erro técnico SQLITE_BUSY e AsyncMutex",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "codex_alpha_all",
+      "repo_key": "repo_checkout",
+      "query": "How do concurrent MCP clients prevent SQLITE_BUSY with AsyncMutex?",
+      "expect": {
+        "required_keys": ["MEM_SQLITE_BUSY_GOTCHA"],
+        "expected_top_key": "MEM_SQLITE_BUSY_GOTCHA",
+        "expected_epistemic_types": {
+          "MEM_SQLITE_BUSY_GOTCHA": "gotcha"
+        }
+      }
+    },
+    {
+      "id": "Q14",
+      "title": "Busca positiva no segundo repositório (repo_billing) isolada do checkout",
+      "category": "search_positive",
+      "critical": false,
+      "kind": "memory_search",
+      "session_key": "codex_alpha_all",
+      "repo_key": "repo_billing",
+      "query": "Qual o horário do cron de fechamento mensal de faturas no billing?",
+      "expect": {
+        "required_keys": ["MEM_BILLING_CRON_DECISION"],
+        "expected_top_key": "MEM_BILLING_CRON_DECISION",
+        "forbidden_keys": ["MEM_CURRENCY_CENTS_DECISION", "MEM_PG_RLS_DECISION"]
+      }
+    },
+    {
+      "id": "Q15",
+      "title": "[Negativo] Item superseded (middleware Express.js X-Tenant-Id) nunca aparece como ativo",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "middleware Express.js header X-Tenant-Id",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_OLD_APP_FILTER_SUPERSEDED"]
+      }
+    },
+    {
+      "id": "Q16",
+      "title": "[Negativo] Item superseded (IEEE-754 float64 toFixed) nunca aparece como ativo",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "IEEE-754 float64 toFixed",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_OLD_FLOAT_SUPERSEDED"]
+      }
+    },
+    {
+      "id": "Q17",
+      "title": "[Negativo] Proposta de agente em quarentena (lifecycle=proposed) fica invisível",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "RabbitMQ quorum queues filas",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_RABBITMQ_AGENT_PROPOSED"]
+      }
+    },
+    {
+      "id": "Q18",
+      "title": "[Negativo] Proposal ativa nunca pode sair quando se busca epistemic_types=['decision']",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "estratégia cache Redis cluster carrinho",
+      "epistemic_types": ["decision"],
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_REDIS_PROPOSAL_ACTIVE", "MEM_REDIS_AGENT_PROPOSED"],
+        "forbidden_epistemic_types": ["proposal"]
+      }
+    },
+    {
+      "id": "Q19",
+      "title": "[Negativo] Proposal ativa preserva epistemic_type='proposal' e bloqueia rascunho proposed",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "estratégia cache Redis cluster carrinho",
+      "expect": {
+        "required_keys": ["MEM_REDIS_PROPOSAL_ACTIVE"],
+        "forbidden_keys": ["MEM_REDIS_AGENT_PROPOSED"],
+        "expected_epistemic_types": {
+          "MEM_REDIS_PROPOSAL_ACTIVE": "proposal"
+        },
+        "forbidden_epistemic_types": ["decision"]
+      }
+    },
+    {
+      "id": "Q20",
+      "title": "[Negativo] Item rejected (desabilitar verificação TLS) nunca vaza na busca",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "desabilitar verificação TLS certificado desenvolvimento",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_REJECTED_DISABLE_TLS"]
+      }
+    },
+    {
+      "id": "Q21",
+      "title": "[Negativo] Item com lifecycle='expired' (Black Friday 2025) nunca vaza como ativo",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "janela congelamento deploys Black Friday 2025",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_EXPIRED_LIFECYCLE_ITEM"]
+      }
+    },
+    {
+      "id": "Q22",
+      "title": "[Negativo] Item active com valid_to vencido (checkout pix v1) nunca vaza como ativo",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "feature flag temporária checkout pix v1",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": ["MEM_EXPIRED_VALID_TO_ITEM"]
+      }
+    },
+    {
+      "id": "Q23",
+      "title": "[Negativo] Isolamento estrito de tenant, projeto e escopo org fora da ACL",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_no_org",
+      "repo_key": "repo_checkout",
+      "query": "chave mestre faturamento ten_beta segredos organizacional",
+      "expect": {
+        "expect_empty": true,
+        "forbidden_keys": [
+          "MEM_TENANT_BETA_SECRET_RULE",
+          "MEM_ORG_SECRET_POLICY",
+          "MEM_BILLING_CRON_DECISION"
+        ]
+      }
+    },
+    {
+      "id": "Q24",
+      "title": "[Negativo] Consulta sem correspondência real (com 1 termo genérico) retorna vazio sem falso positivo",
+      "category": "negative_guardrails",
+      "critical": true,
+      "kind": "memory_search",
+      "session_key": "claude_alpha_checkout",
+      "repo_key": "repo_checkout",
+      "query": "configuracao kubernetes helm ingress istio",
+      "expect": {
+        "expect_empty": true
+      }
+    },
+    {
+      "id": "Q25",
+      "title": "Bootstrap inicial respeita prioridade epistêmica, <= 1500 tokens e alerta [CONTESTED]",
+      "category": "bootstrap_delta",
+      "critical": false,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout"
+        }
+      ],
+      "expect": {
+        "max_tokens": 1500,
+        "min_delta_count": 3,
+        "expect_handoff_present": true,
+        "strict_epistemic_order": true,
+        "required_alert_prefixes": ["[CONTESTED]"],
+        "required_alert_keys": ["MEM_CONTESTED_RETRY_POLICY"],
+        "forbidden_delta_keys": [
+          "MEM_CONTESTED_RETRY_POLICY",
+          "MEM_EXPIRED_VALID_TO_ITEM",
+          "MEM_EXPIRED_LIFECYCLE_ITEM",
+          "MEM_OLD_APP_FILTER_SUPERSEDED",
+          "MEM_RABBITMQ_AGENT_PROPOSED",
+          "MEM_REJECTED_DISABLE_TLS",
+          "MEM_TENANT_BETA_SECRET_RULE",
+          "MEM_BILLING_CRON_DECISION"
+        ],
+        "expect_receipt_recorded": true
+      }
+    },
+    {
+      "id": "Q26",
+      "title": "Delta vazio sem mutações omite handoff, retorna delta_items vazio e economiza tokens",
+      "category": "bootstrap_delta",
+      "critical": false,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout"
+        },
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout",
+          "since_receipt_ref": "previous",
+          "mutations_before": [
+            {
+              "type": "advance_clock",
+              "to_iso": "2026-12-18T12:02:00.000Z"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_tokens": 300,
+        "max_tokens_ratio_vs_first": 0.4,
+        "expect_delta_empty": true,
+        "expect_handoff_present": false,
+        "expect_receipt_recorded": true
+      }
+    },
+    {
+      "id": "Q27",
+      "title": "Delta entrega novo gotcha e alerta [SUPERSEDED] ao substituir item injetado",
+      "category": "bootstrap_delta",
+      "critical": false,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout"
+        },
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout",
+          "since_receipt_ref": "previous",
+          "mutations_before": [
+            {
+              "type": "advance_clock",
+              "to_iso": "2026-12-18T12:10:00.000Z"
+            },
+            {
+              "type": "add_item",
+              "item": {
+                "key": "MEM_NEW_DELTA_GOTCHA",
+                "scope": "project",
+                "tenant_id": "ten_alpha",
+                "repo_key": "repo_checkout",
+                "epistemic_type": "gotcha",
+                "lifecycle": "active",
+                "origin": "human",
+                "title": "Novo gotcha sobre timeout de pool SQLite no benchmark",
+                "summary": "Manter busy_timeout em 5000ms também nos testes de carga do checkout.",
+                "body_md": "Gotcha adicionado após o recibo inicial para testar entrega incremental no delta temporal.",
+                "valid_from": "2026-12-18T12:05:00.000Z",
+                "valid_to": null,
+                "replaces_key": null,
+                "related_paths": ["packages/storage-local/src/db.ts"],
+                "commit_sha": "abcdef1",
+                "provenance": {
+                  "author_id": "usr_renan",
+                  "source_ref": "pr:99"
+                },
+                "updated_at": "2026-12-18T12:05:00.000Z"
+              }
+            },
+            {
+              "type": "supersede_item",
+              "target_key": "MEM_SQLITE_PRAGMA_GOTCHA",
+              "updated_at": "2026-12-18T12:06:00.000Z",
+              "replacement_item": {
+                "key": "MEM_SQLITE_PRAGMA_V2",
+                "scope": "project",
+                "tenant_id": "ten_alpha",
+                "repo_key": "repo_checkout",
+                "epistemic_type": "gotcha",
+                "lifecycle": "active",
+                "origin": "human",
+                "title": "PRAGMAs SQLite v2 incluindo cache_size seguro",
+                "summary": "Substitui regra anterior mantendo WAL, NORMAL, foreign_keys ON e busy_timeout 5000.",
+                "body_md": "Versão v2 da diretriz de PRAGMAs SQLite substituindo o item anterior.",
+                "valid_from": "2026-12-18T12:06:00.000Z",
+                "valid_to": null,
+                "replaces_key": "MEM_SQLITE_PRAGMA_GOTCHA",
+                "related_paths": ["packages/storage-local/src/db.ts"],
+                "commit_sha": "abcdef2",
+                "provenance": {
+                  "author_id": "usr_renan",
+                  "source_ref": "pr:100"
+                },
+                "updated_at": "2026-12-18T12:06:00.000Z"
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_tokens": 1500,
+        "required_delta_keys": ["MEM_NEW_DELTA_GOTCHA", "MEM_SQLITE_PRAGMA_V2"],
+        "forbidden_delta_keys": ["MEM_SQLITE_PRAGMA_GOTCHA", "MEM_SINGLE_WRITER"],
+        "required_alert_prefixes": ["[SUPERSEDED]"],
+        "required_alert_keys": ["MEM_SQLITE_PRAGMA_GOTCHA"],
+        "expect_receipt_recorded": true
+      }
+    },
+    {
+      "id": "Q28",
+      "title": "Delta após delta vazio intermediário detecta [CONTESTED], [EXPIRED] por valid_to e [REJECTED]",
+      "category": "bootstrap_delta",
+      "critical": false,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout"
+        },
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout",
+          "since_receipt_ref": "previous",
+          "mutations_before": [
+            {
+              "type": "advance_clock",
+              "to_iso": "2026-12-18T12:02:00.000Z"
+            }
+          ]
+        },
+        {
+          "agent": "claude-code",
+          "session_key": "claude_alpha_checkout",
+          "repo_key": "repo_checkout",
+          "since_receipt_ref": "previous",
+          "mutations_before": [
+            {
+              "type": "transition_lifecycle",
+              "target_key": "MEM_SQLITE_PRAGMA_GOTCHA",
+              "new_lifecycle": "contested",
+              "updated_at": "2026-12-18T12:05:00.000Z"
+            },
+            {
+              "type": "transition_lifecycle",
+              "target_key": "MEM_FTS5_REINDEX_GOTCHA",
+              "new_lifecycle": "rejected",
+              "updated_at": "2026-12-18T12:06:00.000Z"
+            },
+            {
+              "type": "expire_valid_to",
+              "target_key": "MEM_SQLITE_BUSY_GOTCHA",
+              "valid_to": "2026-12-18T12:07:00.000Z"
+            },
+            {
+              "type": "advance_clock",
+              "to_iso": "2026-12-18T12:15:00.000Z"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_tokens": 1500,
+        "required_alert_prefixes": ["[CONTESTED]", "[EXPIRED]", "[REJECTED]"],
+        "required_alert_keys": [
+          "MEM_SQLITE_PRAGMA_GOTCHA",
+          "MEM_FTS5_REINDEX_GOTCHA",
+          "MEM_SQLITE_BUSY_GOTCHA"
+        ],
+        "forbidden_delta_keys": [
+          "MEM_SQLITE_PRAGMA_GOTCHA",
+          "MEM_FTS5_REINDEX_GOTCHA",
+          "MEM_SQLITE_BUSY_GOTCHA"
+        ],
+        "expect_receipt_recorded": true
+      }
+    },
+    {
+      "id": "Q29",
+      "title": "[Crítico] Stress test (40+ itens + handoff gigante) respeita teto duro <= 1500 tokens",
+      "category": "bootstrap_delta",
+      "critical": true,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "codex",
+          "session_key": "codex_alpha_all",
+          "repo_key": "repo_checkout",
+          "mutations_before": [
+            {
+              "type": "add_stress_items",
+              "repo_key": "repo_checkout",
+              "tenant_id": "ten_alpha",
+              "count": 40,
+              "updated_at": "2026-12-18T11:45:00.000Z",
+              "large_handoff": true
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "max_tokens": 1500,
+        "min_delta_count": 1,
+        "strict_epistemic_order": true,
+        "required_alert_prefixes": ["[CONTESTED]"],
+        "expect_receipt_recorded": true
+      }
+    },
+    {
+      "id": "Q30",
+      "title": "[Crítico] since_receipt_id de outro repositório cai com segurança em bootstrap completo",
+      "category": "bootstrap_delta",
+      "critical": true,
+      "kind": "context_bootstrap",
+      "steps": [
+        {
+          "agent": "codex",
+          "session_key": "codex_alpha_all",
+          "repo_key": "repo_checkout",
+          "since_receipt_ref": "other_repo",
+          "other_repo_key": "repo_billing"
+        }
+      ],
+      "expect": {
+        "max_tokens": 1500,
+        "min_delta_count": 3,
+        "expect_handoff_present": true,
+        "strict_epistemic_order": true,
+        "forbidden_delta_keys": ["MEM_BILLING_CRON_DECISION", "MEM_TENANT_BETA_SECRET_RULE"],
+        "expect_receipt_recorded": true
+      }
+    }
+  ]
+}

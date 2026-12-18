@@ -126,6 +126,7 @@ export interface ToolRouterOptions {
   readonly taintTracker?: SessionTaintTracker;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
+  readonly now?: () => Date;
 }
 
 export class ToolRouter {
@@ -136,6 +137,7 @@ export class ToolRouter {
   private readonly taintTracker: SessionTaintTracker;
   private readonly passiveHandoffEngine: PassiveHandoffEngine;
   private readonly contextCompiler: ContextCompiler;
+  private readonly now: () => Date;
   private readonly writeMutex = new AsyncMutex();
   private readonly lastRepoPathByTokenId = new Map<string, string>();
 
@@ -144,6 +146,7 @@ export class ToolRouter {
     this.socketPath = options.socketPath;
     this.startedAtMs = options.startedAtMs;
     this.tokenStore = options.tokenStore;
+    this.now = options.now ?? (() => new Date());
     this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
     const handoffMetadataProvider =
       options.handoffMetadataProvider ?? new GitHandoffMetadataProvider();
@@ -155,6 +158,7 @@ export class ToolRouter {
       storage: options.storage,
       tokenStore: options.tokenStore,
       constitutionHashProvider: options.constitutionHashProvider,
+      now: this.now,
     });
   }
 
@@ -973,6 +977,7 @@ export class ToolRouter {
       return projectCheck;
     }
 
+    const asOf = this.now().toISOString();
     const searchResult = this.storage.search({
       query: parsed.data.query,
       scopes: effectiveScopes.value,
@@ -981,6 +986,7 @@ export class ToolRouter {
       includeGlobalPersonal: projectId !== undefined,
       epistemicTypes: parsed.data.epistemic_types,
       limit: parsed.data.limit,
+      asOf,
     });
 
     if (!searchResult.ok) {
@@ -1006,7 +1012,7 @@ export class ToolRouter {
     }
 
     return ok({
-      as_of: new Date().toISOString(),
+      as_of: asOf,
       stale: false,
       cards: searchResult.value,
     });
@@ -1025,11 +1031,12 @@ export class ToolRouter {
       );
     }
 
-    // Invariant 6 & 4: Enforce scope, tenant_id, and lifecycle='active' in SQL.
+    // Invariant 6 & 4: Enforce scope, tenant_id, lifecycle='active', and valid_to > asOf in SQL.
     const itemResult = this.storage.getById(parsed.data.id, {
       scopes: session.allowed_scopes,
       tenantId: session.tenant_id,
       includeInactive: false,
+      asOf: this.now().toISOString(),
     });
     if (!itemResult.ok) {
       return err(

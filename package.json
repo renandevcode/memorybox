@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
+    "eval": "node packages/daemon/dist/eval-bin.js",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

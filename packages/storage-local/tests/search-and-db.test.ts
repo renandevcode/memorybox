@@ -316,4 +316,195 @@ describe('LocalDatabase PRAGMAs, schema & FTS5 search', () => {
       new Set([personalGlobal.id, personalRepoA.id, projectTenantA.id]),
     );
   });
+
+  it('excludes active items whose valid_to <= asOf in search/get/bootstrap while preserving lint detection and org ACL parity', async () => {
+    const db = await openTempDb();
+    const asOf = '2026-12-18T12:00:00.000Z';
+
+    const expiredByValidTo = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      valid_from: '2026-11-01T00:00:00.000Z',
+      valid_to: '2026-12-01T00:00:00.000Z',
+      title: 'Feature flag temporaria pix expirada',
+      summary: 'Valida apenas ate primeiro de dezembro.',
+      body_md: 'Flag pix expirada nao pode vazar em search ou bootstrap.',
+    });
+    const stillValid = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      valid_from: '2026-11-01T00:00:00.000Z',
+      valid_to: '2027-03-01T00:00:00.000Z',
+      title: 'Feature flag temporaria pix vigente',
+      summary: 'Valida ate marco de 2027.',
+      body_md: 'Flag pix vigente deve aparecer normalmente.',
+    });
+    const orgGlobalTenantA = makeItem({
+      scope: 'org',
+      tenant_id: 'ten_a',
+      project_id: null,
+      lifecycle: 'active',
+      title: 'Politica org global de segredos',
+      summary: 'Nunca gravar chaves AWS ou JWT.',
+      body_md: 'Politica corporativa global do tenant A.',
+    });
+    const orgGlobalTenantB = makeItem({
+      scope: 'org',
+      tenant_id: 'ten_b',
+      project_id: null,
+      lifecycle: 'active',
+      title: 'Politica org global de segredos tenant B',
+      summary: 'Exclusiva do tenant B.',
+      body_md: 'Politica corporativa confidencial do tenant B.',
+    });
+
+    for (const item of [expiredByValidTo, stillValid, orgGlobalTenantA, orgGlobalTenantB]) {
+      expect(db.upsertMemoryItem(item).ok).toBe(true);
+    }
+
+    const searchExpired = db.searchMemoryCards({
+      query: 'pix',
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      asOf,
+    });
+    expect(searchExpired.ok).toBe(true);
+    if (!searchExpired.ok) return;
+    expect(searchExpired.value.map((c) => c.id)).toEqual([stillValid.id]);
+
+    const getExpired = db.getMemoryItemById(expiredByValidTo.id, {
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      includeInactive: false,
+      asOf,
+    });
+    expect(getExpired.ok).toBe(true);
+    if (getExpired.ok) {
+      expect(getExpired.value).toBeNull();
+    }
+
+    const bootstrapCards = db.listActiveCardsForBootstrap({
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      asOf,
+    });
+    expect(bootstrapCards.ok).toBe(true);
+    if (!bootstrapCards.ok) return;
+    expect(bootstrapCards.value.map((entry) => entry.card.id)).toEqual([stillValid.id]);
+
+    // listActiveItemsForLint MUST still return expired valid_to items so mb lint can flag them.
+    const lintItems = db.listActiveItemsForLint({
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+    });
+    expect(lintItems.ok).toBe(true);
+    if (!lintItems.ok) return;
+    expect(new Set(lintItems.value.map((item) => item.id))).toEqual(
+      new Set([expiredByValidTo.id, stillValid.id]),
+    );
+
+    // listInvalidatedItemsByIds reports valid_to <= asOf as lifecycle='expired'.
+    const invalidated = db.listInvalidatedItemsByIds({
+      ids: [expiredByValidTo.id, stillValid.id],
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      asOf,
+    });
+    expect(invalidated.ok).toBe(true);
+    if (!invalidated.ok) return;
+    expect(invalidated.value).toHaveLength(1);
+    expect(invalidated.value[0]?.id).toBe(expiredByValidTo.id);
+    expect(invalidated.value[0]?.lifecycle).toBe('expired');
+
+    // Org global parity: visible only when 'org' is in allowed scopes and tenant matches.
+    const orgAllowed = db.searchMemoryCards({
+      query: 'segredos',
+      scopes: ['personal', 'project', 'org'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      includeGlobalPersonal: true,
+      asOf,
+    });
+    expect(orgAllowed.ok).toBe(true);
+    if (!orgAllowed.ok) return;
+    expect(orgAllowed.value.map((c) => c.id)).toEqual([orgGlobalTenantA.id]);
+
+    const orgNotAllowed = db.searchMemoryCards({
+      query: 'segredos',
+      scopes: ['personal', 'project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      includeGlobalPersonal: true,
+      asOf,
+    });
+    expect(orgNotAllowed.ok).toBe(true);
+    if (!orgNotAllowed.ok) return;
+    expect(orgNotAllowed.value).toEqual([]);
+  });
+
+  it('handles natural-language PT-BR/EN queries with 2-stage FTS5 while rejecting stopword-only, punctuation-only, and low-coverage false positives', async () => {
+    const db = await openTempDb();
+    const item = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      title: 'Quarentena obrigatória para escrita de agente no escopo project',
+      summary: 'Toda proposta de agente nasce como proposed até aprovação humana.',
+      body_md: 'A regra de quarentena protege a memória compartilhada contra poluição.',
+    });
+    const configItem = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      title: 'Configuração do banco local SQLite WAL',
+      summary: 'Define busy_timeout em 5000ms e synchronous NORMAL.',
+      body_md: 'Configuração obrigatória na abertura do banco local.',
+    });
+    expect(db.upsertMemoryItem(item).ok).toBe(true);
+    expect(db.upsertMemoryItem(configItem).ok).toBe(true);
+
+    // Natural-language PT-BR question with stopwords + plural ("agentes" vs "agente")
+    const nlRes = db.searchMemoryCards({
+      query: 'Como funciona a quarentena para agentes no escopo project?',
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+    });
+    expect(nlRes.ok).toBe(true);
+    if (!nlRes.ok) return;
+    expect(nlRes.value[0]?.id).toBe(item.id);
+
+    // Stopword-only and punctuation-only queries return [] cleanly without FTS5 syntax errors
+    for (const emptyQuery of ['o que e para a com de', 'the and of in for', '*** () "" ::: ---']) {
+      const res = db.searchMemoryCards({
+        query: emptyQuery,
+        scopes: ['project'],
+        tenantId: 'ten_a',
+        projectId: 'repo-a',
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.value).toEqual([]);
+      }
+    }
+
+    // Unrelated query containing a single common word ("configuracao") must NOT false-positive
+    const noMatch = db.searchMemoryCards({
+      query: 'configuracao kubernetes helm ingress istio',
+      scopes: ['project'],
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+    });
+    expect(noMatch.ok).toBe(true);
+    if (!noMatch.ok) return;
+    expect(noMatch.value).toEqual([]);
+  });
 });

@@ -74,6 +74,7 @@ export interface ContextCompilerOptions {
   readonly pendingNotificationsProvider?: PendingNotificationsProvider;
   readonly maxTokens?: number;
   readonly sectionBudgets?: Partial<BootstrapSectionBudgets>;
+  readonly now?: () => Date;
 }
 
 function clampBudget(value: number | undefined, fallback: number, maxTokens: number): number {
@@ -323,6 +324,7 @@ export class ContextCompiler {
   private readonly pendingNotificationsProvider?: PendingNotificationsProvider;
   private readonly maxTokens: number;
   private readonly sectionBudgets: BootstrapSectionBudgets;
+  private readonly now: () => Date;
 
   public constructor(options: ContextCompilerOptions) {
     this.storage = options.storage;
@@ -330,6 +332,7 @@ export class ContextCompiler {
     this.constitutionHashProvider =
       options.constitutionHashProvider ?? new DefaultConstitutionHashProvider();
     this.pendingNotificationsProvider = options.pendingNotificationsProvider;
+    this.now = options.now ?? (() => new Date());
     this.maxTokens = Math.min(options.maxTokens ?? BOOTSTRAP_MAX_TOKENS, BOOTSTRAP_MAX_TOKENS);
     this.sectionBudgets = {
       alerts: clampBudget(
@@ -361,7 +364,7 @@ export class ContextCompiler {
     input: ContextBootstrapInput,
     resolvedHandoff?: HandoffPacket | null,
   ): Promise<Result<ContextBootstrapOutput, DaemonError>> {
-    const asOf = new Date().toISOString();
+    const asOf = this.now().toISOString();
     const repoId = deriveRepoId(input.repo_path);
     const receiptId = generateUlid();
 
@@ -378,7 +381,7 @@ export class ContextCompiler {
     const deltaBaseline = deltaBaselineResult.value;
 
     // Collect Section 1 alert candidates: delta lifecycle impact alerts + active repo contested alerts
-    const impactAlertsResult = this.collectInvalidationAlerts(session, repoId, deltaBaseline);
+    const impactAlertsResult = this.collectInvalidationAlerts(session, repoId, deltaBaseline, asOf);
     if (!impactAlertsResult.ok) {
       return impactAlertsResult;
     }
@@ -442,6 +445,7 @@ export class ContextCompiler {
       updatedAfter: deltaBaseline?.created_at,
       updatedAfterId: deltaBaseline?.id,
       limit: MAX_BOOTSTRAP_CARDS_QUERY,
+      asOf,
     });
     if (!activeCardsResult.ok) {
       return err(
@@ -696,6 +700,7 @@ export class ContextCompiler {
     session: SessionRecord,
     repoId: string,
     deltaBaseline: MemoryReceipt | null,
+    asOf: string,
   ): Result<InvalidatedMemoryRef[], DaemonError> {
     if (deltaBaseline === null) {
       return ok([]);
@@ -740,6 +745,7 @@ export class ContextCompiler {
         tenantId: session.tenant_id,
         projectId: repoId,
         includeGlobalPersonal: true,
+        asOf,
       });
       if (!directResult.ok) {
         return err(
@@ -763,6 +769,7 @@ export class ContextCompiler {
         updatedAfter: deltaBaseline.created_at,
         updatedAfterId: deltaBaseline.id,
         alwaysIncludeContested: true,
+        asOf,
       });
       if (!ancestorResult.ok) {
         return err(

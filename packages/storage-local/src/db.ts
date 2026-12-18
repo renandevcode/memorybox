@@ -28,7 +28,7 @@ import {
   type Scope,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
-import { buildFts5Query } from './fts-query.js';
+import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
 import { LOCAL_SCHEMA_DDL } from './schema.js';
 
 const require = createRequire(import.meta.url);
@@ -54,6 +54,7 @@ export interface ReadAccessFilter {
   readonly scopes: readonly Scope[];
   readonly tenantId?: string | null;
   readonly includeInactive?: boolean;
+  readonly asOf?: string;
 }
 
 export interface MemorySearchQuery {
@@ -64,6 +65,7 @@ export interface MemorySearchQuery {
   readonly includeGlobalPersonal?: boolean;
   readonly epistemicTypes?: readonly EpistemicType[];
   readonly limit?: number;
+  readonly asOf?: string;
 }
 
 export interface ContestedFilter {
@@ -80,6 +82,7 @@ export interface RecentActiveCardsFilter {
   readonly updatedAfter?: string;
   readonly updatedAfterId?: string;
   readonly limit?: number;
+  readonly asOf?: string;
 }
 
 export interface BootstrapActiveCard {
@@ -98,6 +101,7 @@ export interface InvalidatedItemsFilter {
   readonly updatedAfter?: string;
   readonly updatedAfterId?: string;
   readonly alwaysIncludeContested?: boolean;
+  readonly asOf?: string;
 }
 
 export interface InvalidatedMemoryRef {
@@ -220,6 +224,13 @@ interface MemoryCardRow {
 
 interface BootstrapActiveCardRow extends MemoryCardRow {
   updated_at: string;
+}
+
+interface RelaxedSearchCandidateRow extends MemoryCardRow {
+  body_md: string;
+  related_paths_json: string;
+  updated_at: string;
+  rank: number;
 }
 
 interface InvalidatedMemoryRow {
@@ -850,7 +861,10 @@ export class LocalDatabase {
 
     const whereClauses = ['m.id = ?', scopeTenantClause];
     if (access.includeInactive !== true) {
+      const asOf = access.asOf ?? new Date().toISOString();
       whereClauses.push("m.lifecycle = 'active'");
+      params.push(asOf);
+      whereClauses.push('(m.valid_to IS NULL OR m.valid_to > ?)');
     }
 
     try {
@@ -892,37 +906,47 @@ export class LocalDatabase {
       return ok([]);
     }
 
-    const params: unknown[] = [ftsQuery];
-    const whereClauses: string[] = ['memory_items_fts MATCH ?', "m.lifecycle = 'active'"];
+    const asOf = input.asOf ?? new Date().toISOString();
+    const baseParams: unknown[] = [];
+    const baseWhereClauses: string[] = [
+      'memory_items_fts MATCH ?',
+      "m.lifecycle = 'active'",
+      '(m.valid_to IS NULL OR m.valid_to > ?)',
+    ];
 
-    const scopeTenantClause = buildScopeTenantWhereClause(input.scopes, input.tenantId, params);
+    const aclParams: unknown[] = [asOf];
+    const scopeTenantClause = buildScopeTenantWhereClause(input.scopes, input.tenantId, aclParams);
     if (scopeTenantClause === null) {
       return ok([]);
     }
-    whereClauses.push(scopeTenantClause);
+    baseWhereClauses.push(scopeTenantClause);
+    baseParams.push(...aclParams);
 
     if (input.projectId !== undefined) {
       if (input.projectId === null) {
-        whereClauses.push('m.project_id IS NULL');
+        baseWhereClauses.push('m.project_id IS NULL');
       } else if (input.includeGlobalPersonal === true) {
-        params.push(input.projectId);
-        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+        baseParams.push(input.projectId);
+        // scopeTenantClause above already enforces allowed scopes & tenant_id in SQL WHERE.
+        baseWhereClauses.push(
+          "(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL) OR (m.scope = 'org' AND m.project_id IS NULL))",
+        );
       } else {
-        params.push(input.projectId);
-        whereClauses.push('m.project_id = ?');
+        baseParams.push(input.projectId);
+        baseWhereClauses.push('m.project_id = ?');
       }
     }
 
     if (input.epistemicTypes !== undefined && input.epistemicTypes.length > 0) {
       const uniqueTypes = [...new Set(input.epistemicTypes)];
       const placeholders = uniqueTypes.map(() => '?').join(', ');
-      params.push(...uniqueTypes);
-      whereClauses.push(`m.epistemic_type IN (${placeholders})`);
+      baseParams.push(...uniqueTypes);
+      baseWhereClauses.push(`m.epistemic_type IN (${placeholders})`);
     }
 
-    params.push(limit);
+    const whereSql = baseWhereClauses.join(' AND ');
 
-    const sql = `
+    const stage1Sql = `
       SELECT
         m.id,
         m.scope,
@@ -936,16 +960,84 @@ export class LocalDatabase {
         bm25(memory_items_fts, 0.0, 4.0, 2.0, 1.0, 1.5) AS rank
       FROM memory_items_fts
       INNER JOIN memory_items AS m ON m.rowid = memory_items_fts.rowid
-      WHERE ${whereClauses.join(' AND ')}
+      WHERE ${whereSql}
       ORDER BY rank ASC, m.updated_at DESC
       LIMIT ?
     `;
 
     try {
-      const rows = this.db.prepare(sql).all(...params) as MemoryCardRow[];
+      const stage1Rows = this.db
+        .prepare(stage1Sql)
+        .all(ftsQuery, ...baseParams, limit) as MemoryCardRow[];
+
+      if (stage1Rows.length > 0) {
+        const cards: MemoryCard[] = [];
+        for (const row of stage1Rows) {
+          const mapped = mapRowToMemoryCard(row);
+          if (!mapped.ok) {
+            return mapped;
+          }
+          cards.push(mapped.value);
+        }
+        return ok(cards);
+      }
+
+      const relaxed = buildRelaxedFts5Query(input.query);
+      if (relaxed === null) {
+        return ok([]);
+      }
+
+      const candidateLimit = Math.min(Math.max(limit * 4, 24), 60);
+      const stage2Sql = `
+        SELECT
+          m.id,
+          m.scope,
+          m.epistemic_type,
+          m.lifecycle,
+          m.origin,
+          m.title,
+          m.summary,
+          m.valid_from,
+          m.provenance_json,
+          m.body_md,
+          m.related_paths_json,
+          m.updated_at,
+          bm25(memory_items_fts, 0.0, 4.0, 2.0, 1.0, 1.5) AS rank
+        FROM memory_items_fts
+        INNER JOIN memory_items AS m ON m.rowid = memory_items_fts.rowid
+        WHERE ${whereSql}
+        ORDER BY rank ASC, m.updated_at DESC
+        LIMIT ?
+      `;
+
+      const candidateRows = this.db
+        .prepare(stage2Sql)
+        .all(relaxed.ftsQuery, ...baseParams, candidateLimit) as RelaxedSearchCandidateRow[];
+
+      const scored: Array<{ row: RelaxedSearchCandidateRow; matched: number }> = [];
+      for (const row of candidateRows) {
+        const searchableText = `${row.title}\n${row.summary}\n${row.body_md}\n${row.related_paths_json}`;
+        const matched = countMatchedSearchTerms(searchableText, relaxed.terms);
+        if (matched >= relaxed.minMatchedTerms) {
+          scored.push({ row, matched });
+        }
+      }
+
+      scored.sort((a, b) => {
+        if (a.matched !== b.matched) {
+          return b.matched - a.matched;
+        }
+        if (a.row.rank !== b.row.rank) {
+          return a.row.rank - b.row.rank;
+        }
+        if (a.row.updated_at > b.row.updated_at) return -1;
+        if (a.row.updated_at < b.row.updated_at) return 1;
+        return 0;
+      });
+
       const cards: MemoryCard[] = [];
-      for (const row of rows) {
-        const mapped = mapRowToMemoryCard(row);
+      for (const entry of scored.slice(0, limit)) {
+        const mapped = mapRowToMemoryCard(entry.row);
         if (!mapped.ok) {
           return mapped;
         }
@@ -1029,13 +1121,18 @@ export class LocalDatabase {
       );
     }
 
-    const params: unknown[] = [];
+    const asOf = filter.asOf ?? new Date().toISOString();
+    const params: unknown[] = [asOf];
     const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
     if (scopeTenantClause === null) {
       return ok([]);
     }
 
-    const whereClauses: string[] = ["m.lifecycle = 'active'", scopeTenantClause];
+    const whereClauses: string[] = [
+      "m.lifecycle = 'active'",
+      '(m.valid_to IS NULL OR m.valid_to > ?)',
+      scopeTenantClause,
+    ];
 
     if (filter.projectId !== undefined) {
       if (filter.projectId === null) {
@@ -1126,9 +1223,11 @@ export class LocalDatabase {
       return ok([]);
     }
 
-    const params: unknown[] = [];
+    const asOf = filter.asOf ?? new Date().toISOString();
+    const params: unknown[] = [asOf];
     const idPlaceholders = uniqueIds.map(() => '?').join(', ');
     params.push(...uniqueIds);
+    params.push(asOf);
 
     const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
     if (scopeTenantClause === null) {
@@ -1137,7 +1236,7 @@ export class LocalDatabase {
 
     const whereClauses: string[] = [
       `m.id IN (${idPlaceholders})`,
-      "m.lifecycle IN ('superseded', 'expired', 'rejected', 'contested')",
+      "(m.lifecycle IN ('superseded', 'expired', 'rejected', 'contested') OR (m.lifecycle = 'active' AND m.valid_to IS NOT NULL AND m.valid_to <= ?))",
       scopeTenantClause,
     ];
 
@@ -1158,11 +1257,19 @@ export class LocalDatabase {
     if (filter.updatedAfter !== undefined) {
       let timeClause: string;
       if (filter.updatedAfterId !== undefined) {
-        params.push(filter.updatedAfter, filter.updatedAfter, filter.updatedAfterId);
-        timeClause = '(m.updated_at > ? OR (m.updated_at = ? AND m.id > ?))';
+        params.push(
+          filter.updatedAfter,
+          filter.updatedAfter,
+          filter.updatedAfterId,
+          filter.updatedAfter,
+          asOf,
+        );
+        timeClause =
+          "((m.updated_at > ? OR (m.updated_at = ? AND m.id > ?)) OR (m.lifecycle = 'active' AND m.valid_to IS NOT NULL AND m.valid_to > ? AND m.valid_to <= ?))";
       } else {
-        params.push(filter.updatedAfter);
-        timeClause = 'm.updated_at > ?';
+        params.push(filter.updatedAfter, filter.updatedAfter, asOf);
+        timeClause =
+          "(m.updated_at > ? OR (m.lifecycle = 'active' AND m.valid_to IS NOT NULL AND m.valid_to > ? AND m.valid_to <= ?))";
       }
 
       if (filter.alwaysIncludeContested === true) {
@@ -1177,7 +1284,10 @@ export class LocalDatabase {
         m.id,
         m.scope,
         m.epistemic_type,
-        m.lifecycle,
+        CASE
+          WHEN m.lifecycle = 'active' AND m.valid_to IS NOT NULL AND m.valid_to <= ? THEN 'expired'
+          ELSE m.lifecycle
+        END AS lifecycle,
         m.title,
         m.updated_at,
         (
@@ -1193,16 +1303,18 @@ export class LocalDatabase {
       FROM memory_items AS m
       WHERE ${whereClauses.join(' AND ')}
       ORDER BY
-        CASE m.lifecycle
-          WHEN 'contested' THEN 1
-          WHEN 'superseded' THEN 2
-          WHEN 'expired' THEN 3
-          WHEN 'rejected' THEN 4
+        CASE
+          WHEN m.lifecycle = 'contested' THEN 1
+          WHEN m.lifecycle = 'superseded' THEN 2
+          WHEN m.lifecycle = 'expired' OR (m.lifecycle = 'active' AND m.valid_to IS NOT NULL AND m.valid_to <= ?) THEN 3
+          WHEN m.lifecycle = 'rejected' THEN 4
           ELSE 5
         END ASC,
         m.updated_at DESC,
         m.id DESC
     `;
+
+    params.push(asOf);
 
     try {
       const rows = this.db.prepare(sql).all(...params) as InvalidatedMemoryRow[];
