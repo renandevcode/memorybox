@@ -56,6 +56,15 @@ export interface ContestedFilter {
   readonly projectId?: string | null;
 }
 
+export interface RecentActiveCardsFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly updatedAfter?: string;
+  readonly limit?: number;
+}
+
 export interface IndexedPersonalEntry {
   readonly item: MemoryItem;
   readonly relativePath: string;
@@ -619,6 +628,89 @@ export class LocalDatabase {
     }
   }
 
+  public listRecentActiveCards(
+    filter: RecentActiveCardsFilter,
+  ): Result<MemoryCard[], StorageError> {
+    const limit = filter.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          'listRecentActiveCards limit must be an integer between 1 and 200',
+          { details: { limit } },
+        ),
+      );
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    const whereClauses: string[] = ["m.lifecycle = 'active'", scopeTenantClause];
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else if (filter.includeGlobalPersonal === true) {
+        params.push(filter.projectId);
+        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('m.project_id = ?');
+      }
+    }
+
+    if (filter.updatedAfter !== undefined) {
+      params.push(filter.updatedAfter);
+      whereClauses.push('m.updated_at > ?');
+    }
+
+    params.push(limit);
+
+    const sql = `
+      SELECT
+        m.id,
+        m.scope,
+        m.epistemic_type,
+        m.lifecycle,
+        m.origin,
+        m.title,
+        m.summary,
+        m.valid_from,
+        m.provenance_json
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY
+        CASE m.epistemic_type
+          WHEN 'constraint' THEN 1
+          WHEN 'decision' THEN 2
+          WHEN 'gotcha' THEN 3
+          WHEN 'observation' THEN 4
+          ELSE 5
+        END ASC,
+        m.updated_at DESC,
+        m.id DESC
+      LIMIT ?
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as MemoryCardRow[];
+      const cards: MemoryCard[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToMemoryCard(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        cards.push(mapped.value);
+      }
+      return ok(cards);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to list recent active cards', { cause }));
+    }
+  }
+
   public replacePersonalItemsTransaction(
     entries: readonly IndexedPersonalEntry[],
   ): Result<number, StorageError> {
@@ -829,6 +921,45 @@ export class LocalDatabase {
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', `Failed to save MemoryReceipt "${r.id}"`, { cause }),
+      );
+    }
+  }
+
+  public getMemoryReceiptById(id: string): Result<MemoryReceipt | null, StorageError> {
+    try {
+      const row = this.db.prepare('SELECT * FROM memory_receipts WHERE id = ? LIMIT 1').get(id) as
+        MemoryReceiptRow | undefined;
+
+      if (row === undefined) {
+        return ok(null);
+      }
+
+      const injectedIds = parseJsonColumn(row.injected_item_ids_json, 'injected_item_ids_json');
+      if (!injectedIds.ok) return injectedIds;
+
+      const parsed = MemoryReceiptSchema.safeParse({
+        id: row.id,
+        session_id: row.session_id,
+        agent: row.agent,
+        repo_id: row.repo_id,
+        injected_item_ids: injectedIds.value,
+        token_count: row.token_count,
+        bootstrap_hash: row.bootstrap_hash,
+        created_at: row.created_at,
+      });
+
+      if (!parsed.success) {
+        return err(
+          new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
+            details: { issues: parsed.error.issues },
+          }),
+        );
+      }
+
+      return ok(parsed.data);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to read MemoryReceipt "${id}"`, { cause }),
       );
     }
   }

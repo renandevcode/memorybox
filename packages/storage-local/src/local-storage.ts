@@ -14,6 +14,7 @@ import {
   type IndexedPersonalEntry,
   type MemorySearchQuery,
   type ReadAccessFilter,
+  type RecentActiveCardsFilter,
   type SqlitePragmaStatus,
 } from './db.js';
 import { StorageError, type StorageErrorCode } from './errors.js';
@@ -115,6 +116,12 @@ export class LocalStorage {
     return this.db.listContestedItems(filter);
   }
 
+  public listRecentActiveCards(
+    filter: RecentActiveCardsFilter,
+  ): Result<MemoryCard[], StorageError> {
+    return this.db.listRecentActiveCards(filter);
+  }
+
   public async reindex(options: ReindexOptions = {}): Promise<Result<ReindexReport, StorageError>> {
     const startedAt = performance.now();
 
@@ -187,6 +194,10 @@ export class LocalStorage {
 
   public saveMemoryReceipt(receipt: MemoryReceipt): Result<void, StorageError> {
     return this.db.saveMemoryReceipt(receipt);
+  }
+
+  public getMemoryReceiptById(id: string): Result<MemoryReceipt | null, StorageError> {
+    return this.db.getMemoryReceiptById(id);
   }
 
   public getLatestMemoryReceipt(repoId: string): Result<MemoryReceipt | null, StorageError> {

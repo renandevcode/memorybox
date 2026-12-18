@@ -1,0 +1,174 @@
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { err, ok, type DaemonRequest, type DaemonResponse, type Result } from '@memorybox/core';
+import { LocalStorage } from '@memorybox/storage-local';
+import { FileTokenStore, type TokenStore } from './auth/token-store.js';
+import { DaemonError } from './errors.js';
+import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
+import { ToolRouter } from './tool-router.js';
+import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
+
+export interface DaemonPaths {
+  readonly baseDir: string;
+  readonly vaultDir: string;
+  readonly dbPath: string;
+  readonly socketPath: string;
+  readonly tokenStorePath: string;
+}
+
+export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
+  const resolvedBase = path.resolve(baseDir ?? path.join(os.homedir(), '.memorybox'));
+  return {
+    baseDir: resolvedBase,
+    vaultDir: path.join(resolvedBase, 'personal'),
+    dbPath: path.join(resolvedBase, 'index.sqlite'),
+    socketPath: path.join(resolvedBase, 'run', 'daemon.sock'),
+    tokenStorePath: path.join(resolvedBase, 'run', 'tokens.json'),
+  };
+}
+
+export interface MemoryBoxDaemonOptions {
+  readonly vaultDir: string;
+  readonly dbPath: string;
+  readonly socketPath: string;
+  readonly tokenStore?: TokenStore;
+  readonly tokenStorePath?: string;
+  readonly maxFrameBytes?: number;
+  readonly handoffMetadataProvider?: HandoffMetadataProvider;
+  readonly constitutionHashProvider?: ConstitutionHashProvider;
+}
+
+export class MemoryBoxDaemon {
+  public readonly socketPath: string;
+  public readonly tokenStore: TokenStore;
+  private readonly options: MemoryBoxDaemonOptions;
+  private storage: LocalStorage | null = null;
+  private udsServer: UdsServer | null = null;
+  private toolRouter: ToolRouter | null = null;
+  private startedAtMs = 0;
+
+  public constructor(options: MemoryBoxDaemonOptions) {
+    this.options = options;
+    this.socketPath = path.resolve(options.socketPath);
+    if (options.tokenStore !== undefined) {
+      this.tokenStore = options.tokenStore;
+    } else {
+      const defaultTokensPath =
+        options.tokenStorePath ?? path.join(path.dirname(this.socketPath), 'tokens.json');
+      this.tokenStore = new FileTokenStore(defaultTokensPath);
+    }
+  }
+
+  public getStorage(): LocalStorage | null {
+    return this.storage;
+  }
+
+  public async start(): Promise<Result<void, DaemonError>> {
+    if (this.udsServer !== null) {
+      return ok(undefined);
+    }
+
+    const storageResult = LocalStorage.open({
+      vaultDir: this.options.vaultDir,
+      dbPath: this.options.dbPath,
+    });
+    if (!storageResult.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', storageResult.error.message, {
+          cause: storageResult.error,
+        }),
+      );
+    }
+
+    this.startedAtMs = Date.now();
+    this.storage = storageResult.value;
+    this.toolRouter = new ToolRouter({
+      storage: storageResult.value,
+      socketPath: this.socketPath,
+      startedAtMs: this.startedAtMs,
+      handoffMetadataProvider: this.options.handoffMetadataProvider,
+      constitutionHashProvider: this.options.constitutionHashProvider,
+    });
+
+    const server = new UdsServer({
+      socketPath: this.socketPath,
+      maxFrameBytes: this.options.maxFrameBytes ?? MAX_UDS_FRAME_BYTES,
+      onRequest: (request) => this.handleRequest(request),
+    });
+
+    const started = await server.start();
+    if (!started.ok) {
+      this.storage.close();
+      this.storage = null;
+      this.toolRouter = null;
+      return started;
+    }
+
+    this.udsServer = server;
+    return ok(undefined);
+  }
+
+  public async stop(): Promise<void> {
+    const server = this.udsServer;
+    const storage = this.storage;
+    this.udsServer = null;
+    this.storage = null;
+    this.toolRouter = null;
+
+    if (server !== null) {
+      await server.stop();
+    }
+
+    if (storage !== null) {
+      storage.close();
+    }
+  }
+
+  private async handleRequest(request: DaemonRequest): Promise<DaemonResponse> {
+    const authResult = await this.tokenStore.verifyToken(request.token);
+    if (!authResult.ok) {
+      return {
+        id: request.id,
+        ok: false,
+        error: authResult.error.toPayload(),
+      };
+    }
+
+    if (authResult.value === null) {
+      return {
+        id: request.id,
+        ok: false,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Invalid or revoked authentication token',
+        },
+      };
+    }
+
+    if (this.toolRouter === null) {
+      return {
+        id: request.id,
+        ok: false,
+        error: {
+          code: 'INTERNAL_ERROR',
+          message: 'Daemon router is not initialized',
+        },
+      };
+    }
+
+    const result = await this.toolRouter.dispatch(authResult.value, request.method, request.params);
+    if (!result.ok) {
+      return {
+        id: request.id,
+        ok: false,
+        error: result.error.toPayload(),
+      };
+    }
+
+    return {
+      id: request.id,
+      ok: true,
+      result: result.value,
+    };
+  }
+}

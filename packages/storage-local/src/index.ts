@@ -19,6 +19,7 @@ export {
   type IndexedPersonalEntry,
   type MemorySearchQuery,
   type ReadAccessFilter,
+  type RecentActiveCardsFilter,
   type SqlitePragmaStatus,
 } from './db.js';
 export {

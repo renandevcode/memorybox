@@ -1,0 +1,453 @@
+import {
+  ContextBootstrapInputSchema,
+  HandoffPacketSchema,
+  MemoryGetInputSchema,
+  MemoryHandoffInputSchema,
+  MemoryItemSchema,
+  MemoryProposeInputSchema,
+  MemorySearchInputSchema,
+  computeHandoffChecksum,
+  computeMemoryContentHash,
+  err,
+  generateUlid,
+  getInitialLifecycle,
+  ok,
+  type ContextBootstrapOutput,
+  type DaemonHealthOutput,
+  type DaemonMethod,
+  type HandoffPacket,
+  type MemoryGetOutput,
+  type MemoryHandoffOutput,
+  type MemoryItem,
+  type MemoryProposeOutput,
+  type MemorySearchOutput,
+  type Result,
+} from '@memorybox/core';
+import type { LocalStorage } from '@memorybox/storage-local';
+import {
+  assertAgentIdentity,
+  assertCanWriteScope,
+  assertProjectAllowed,
+  deriveWriteOrigin,
+  resolveEffectiveSearchScopes,
+} from './auth/session.js';
+import type { SessionRecord } from './auth/token-store.js';
+import { ContextCompiler } from './context-compiler.js';
+import { DaemonError } from './errors.js';
+import {
+  DefaultHandoffMetadataProvider,
+  deriveRepoId,
+  type ConstitutionHashProvider,
+  type HandoffMetadataProvider,
+} from './repo-context.js';
+import { deriveSummaryFromBody } from './token-budget.js';
+
+class AsyncMutex {
+  private chain: Promise<void> = Promise.resolve();
+
+  public async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this.chain;
+    this.chain = prev.then(() => next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
+export interface ToolRouterOptions {
+  readonly storage: LocalStorage;
+  readonly socketPath: string;
+  readonly startedAtMs: number;
+  readonly handoffMetadataProvider?: HandoffMetadataProvider;
+  readonly constitutionHashProvider?: ConstitutionHashProvider;
+}
+
+export class ToolRouter {
+  private readonly storage: LocalStorage;
+  private readonly socketPath: string;
+  private readonly startedAtMs: number;
+  private readonly handoffMetadataProvider: HandoffMetadataProvider;
+  private readonly contextCompiler: ContextCompiler;
+  private readonly writeMutex = new AsyncMutex();
+  private readonly lastRepoPathByTokenId = new Map<string, string>();
+
+  public constructor(options: ToolRouterOptions) {
+    this.storage = options.storage;
+    this.socketPath = options.socketPath;
+    this.startedAtMs = options.startedAtMs;
+    this.handoffMetadataProvider =
+      options.handoffMetadataProvider ?? new DefaultHandoffMetadataProvider();
+    this.contextCompiler = new ContextCompiler({
+      storage: options.storage,
+      constitutionHashProvider: options.constitutionHashProvider,
+    });
+  }
+
+  public async dispatch(
+    session: SessionRecord,
+    method: DaemonMethod,
+    params: unknown,
+  ): Promise<Result<unknown, DaemonError>> {
+    switch (method) {
+      case 'health':
+        return ok(this.handleHealth());
+      case 'context_bootstrap':
+        return this.handleContextBootstrap(session, params);
+      case 'memory_search':
+        return this.handleMemorySearch(session, params);
+      case 'memory_get':
+        return this.handleMemoryGet(session, params);
+      case 'memory_propose':
+        return this.writeMutex.runExclusive(() => this.handleMemoryPropose(session, params));
+      case 'memory_handoff':
+        return this.writeMutex.runExclusive(() => this.handleMemoryHandoff(session, params));
+    }
+  }
+
+  private handleHealth(): DaemonHealthOutput {
+    return {
+      status: 'ok',
+      pid: process.pid,
+      uptime_ms: Math.max(0, Date.now() - this.startedAtMs),
+      socket_path: this.socketPath,
+      sqlite_pragmas: this.storage.getPragmaStatus(),
+    };
+  }
+
+  private async handleContextBootstrap(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<ContextBootstrapOutput, DaemonError>> {
+    const parsed = ContextBootstrapInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid context_bootstrap parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const agentCheck = assertAgentIdentity(session, parsed.data.agent);
+    if (!agentCheck.ok) {
+      return agentCheck;
+    }
+
+    const repoId = deriveRepoId(parsed.data.repo_path);
+    const projectCheck = assertProjectAllowed(session, repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    this.lastRepoPathByTokenId.set(session.token_id, parsed.data.repo_path);
+    return this.contextCompiler.compile(session, agentCheck.value, parsed.data);
+  }
+
+  private handleMemorySearch(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<MemorySearchOutput, DaemonError> {
+    const parsed = MemorySearchInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid memory_search parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const effectiveScopes = resolveEffectiveSearchScopes(session, parsed.data.scope);
+    if (!effectiveScopes.ok) {
+      return effectiveScopes;
+    }
+
+    const projectId =
+      parsed.data.project_id ??
+      (parsed.data.repo_path !== undefined ? deriveRepoId(parsed.data.repo_path) : undefined);
+
+    const projectCheck = assertProjectAllowed(session, projectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const searchResult = this.storage.search({
+      query: parsed.data.query,
+      scopes: effectiveScopes.value,
+      tenantId: session.tenant_id,
+      projectId,
+      includeGlobalPersonal: projectId !== undefined,
+      epistemicTypes: parsed.data.epistemic_types,
+      limit: parsed.data.limit,
+    });
+
+    if (!searchResult.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', searchResult.error.message, {
+          cause: searchResult.error,
+        }),
+      );
+    }
+
+    return ok({
+      as_of: new Date().toISOString(),
+      stale: false,
+      cards: searchResult.value,
+    });
+  }
+
+  private handleMemoryGet(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<MemoryGetOutput, DaemonError> {
+    const parsed = MemoryGetInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid memory_get parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    // Invariant 6 & 4: Enforce scope, tenant_id, and lifecycle='active' in SQL.
+    const itemResult = this.storage.getById(parsed.data.id, {
+      scopes: session.allowed_scopes,
+      tenantId: session.tenant_id,
+      includeInactive: false,
+    });
+    if (!itemResult.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', itemResult.error.message, {
+          cause: itemResult.error,
+        }),
+      );
+    }
+
+    const item = itemResult.value;
+    if (item === null) {
+      return err(
+        new DaemonError('NOT_FOUND', `Memory item "${parsed.data.id}" not found or inaccessible`),
+      );
+    }
+
+    const projectCheck = assertProjectAllowed(session, item.project_id);
+    if (!projectCheck.ok) {
+      return err(
+        new DaemonError('NOT_FOUND', `Memory item "${parsed.data.id}" not found or inaccessible`),
+      );
+    }
+
+    return ok({
+      as_of: new Date().toISOString(),
+      stale: false,
+      item,
+    });
+  }
+
+  private async handleMemoryPropose(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<MemoryProposeOutput, DaemonError>> {
+    const parsed = MemoryProposeInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid memory_propose parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const scopeCheck = assertCanWriteScope(session, parsed.data.scope);
+    if (!scopeCheck.ok) {
+      return scopeCheck;
+    }
+
+    const resolvedProjectId =
+      parsed.data.project_id ??
+      (parsed.data.repo_path !== undefined
+        ? deriveRepoId(parsed.data.repo_path)
+        : this.lastRepoPathByTokenId.has(session.token_id)
+          ? deriveRepoId(this.lastRepoPathByTokenId.get(session.token_id)!)
+          : null);
+
+    const projectCheck = assertProjectAllowed(session, resolvedProjectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    // Invariant 4 & 5: Origin and lifecycle are enforced strictly from authenticated session.
+    const origin = deriveWriteOrigin(session);
+    const lifecycle = getInitialLifecycle(parsed.data.scope, origin);
+
+    const now = new Date().toISOString();
+    const id = generateUlid();
+    const tenantId = parsed.data.scope === 'personal' ? null : session.tenant_id;
+    const summary =
+      parsed.data.summary ?? deriveSummaryFromBody(parsed.data.body_md, parsed.data.title);
+    const relatedPaths = parsed.data.related_paths ?? [];
+    const replacesId = parsed.data.replaces_id ?? null;
+
+    const contentHash = computeMemoryContentHash({
+      title: parsed.data.title,
+      summary,
+      body_md: parsed.data.body_md,
+    });
+
+    const itemCandidate: MemoryItem = {
+      id,
+      tenant_id: tenantId,
+      project_id: resolvedProjectId,
+      scope: parsed.data.scope,
+      epistemic_type: parsed.data.epistemic_type,
+      lifecycle,
+      origin,
+      title: parsed.data.title,
+      summary,
+      body_md: parsed.data.body_md,
+      valid_from: now,
+      valid_to: null,
+      replaces_id: replacesId,
+      related_paths: relatedPaths,
+      commit_sha: null,
+      provenance: {
+        author_id: session.user_id,
+        source_ref: parsed.data.source_ref ?? `mcp:${session.client_kind}`,
+        session_id: session.token_id,
+      },
+      version: 1,
+      content_hash: contentHash,
+      updated_at: now,
+    };
+
+    const validatedItem = MemoryItemSchema.safeParse(itemCandidate);
+    if (!validatedItem.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Constructed MemoryItem failed validation', {
+          details: { issues: validatedItem.error.issues },
+        }),
+      );
+    }
+
+    if (validatedItem.data.scope === 'personal') {
+      // Invariant 2 & 3: Personal items are canonical Markdown first, then indexed in SQLite.
+      const saved = await this.storage.savePersonalItem(validatedItem.data);
+      if (!saved.ok) {
+        return err(new DaemonError('STORAGE_ERROR', saved.error.message, { cause: saved.error }));
+      }
+    } else {
+      // Shared scope items (project/org) go to local SQLite quarantine (proposed) without touching personal vault.
+      const indexed = this.storage.upsertIndexedItem(validatedItem.data, null);
+      if (!indexed.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', indexed.error.message, { cause: indexed.error }),
+        );
+      }
+    }
+
+    return ok({
+      as_of: now,
+      stale: false,
+      id: validatedItem.data.id,
+      lifecycle: validatedItem.data.lifecycle === 'active' ? 'active' : 'proposed',
+      requires_human_approval: validatedItem.data.lifecycle === 'proposed',
+    });
+  }
+
+  private async handleMemoryHandoff(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<MemoryHandoffOutput, DaemonError>> {
+    const parsed = MemoryHandoffInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid memory_handoff parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    if (session.client_kind !== 'claude-code' && session.client_kind !== 'codex') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `memory_handoff requires an authenticated agent session ("claude-code" or "codex"), got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const repoPath =
+      parsed.data.repo_path ?? this.lastRepoPathByTokenId.get(session.token_id) ?? null;
+    const repoId = repoPath !== null ? deriveRepoId(repoPath) : 'default';
+
+    const projectCheck = assertProjectAllowed(session, repoId === 'default' ? null : repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const metadata = await this.handoffMetadataProvider.extract(repoPath);
+    const now = new Date().toISOString();
+    const id = generateUlid();
+    const openQuestions = parsed.data.open_questions ?? [];
+    const blockers = parsed.data.blockers ?? [];
+
+    const checksum = computeHandoffChecksum({
+      repo_id: repoId,
+      agent_from: session.client_kind,
+      branch: metadata.branch,
+      head_sha: metadata.head_sha,
+      diff_stat: metadata.diff_stat,
+      modified_files: metadata.modified_files,
+      failing_checks: metadata.failing_checks,
+      summary: parsed.data.summary,
+      next_steps: parsed.data.next_steps,
+      open_questions: openQuestions,
+      blockers,
+    });
+
+    const packetCandidate: HandoffPacket = {
+      id,
+      repo_id: repoId,
+      agent_from: session.client_kind,
+      branch: metadata.branch,
+      head_sha: metadata.head_sha,
+      diff_stat: metadata.diff_stat,
+      modified_files: [...metadata.modified_files],
+      failing_checks: [...metadata.failing_checks],
+      summary: parsed.data.summary,
+      next_steps: parsed.data.next_steps,
+      open_questions: openQuestions,
+      blockers,
+      checksum,
+      created_at: now,
+    };
+
+    const validatedPacket = HandoffPacketSchema.safeParse(packetCandidate);
+    if (!validatedPacket.success) {
+      return err(
+        new DaemonError('INTERNAL_ERROR', 'Constructed HandoffPacket failed validation', {
+          details: { issues: validatedPacket.error.issues },
+        }),
+      );
+    }
+
+    const saved = this.storage.saveHandoffPacket(validatedPacket.data);
+    if (!saved.ok) {
+      return err(new DaemonError('STORAGE_ERROR', saved.error.message, { cause: saved.error }));
+    }
+
+    return ok({
+      as_of: now,
+      stale: false,
+      id: validatedPacket.data.id,
+      repo_id: validatedPacket.data.repo_id,
+      agent_from: validatedPacket.data.agent_from,
+      checksum: validatedPacket.data.checksum,
+      created_at: validatedPacket.data.created_at,
+    });
+  }
+}

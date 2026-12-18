@@ -6,6 +6,12 @@
     },
     {
       "path": "./packages/storage-local"
+    },
+    {
+      "path": "./packages/daemon"
+    },
+    {
+      "path": "./packages/mcp-shim"
     }
   ]
 }
