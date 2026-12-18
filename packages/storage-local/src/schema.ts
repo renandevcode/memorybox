@@ -87,6 +87,22 @@ CREATE TABLE IF NOT EXISTS memory_receipts (
 CREATE INDEX IF NOT EXISTS idx_receipts_repo_created
   ON memory_receipts (repo_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS memory_review_audit (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES memory_items(id),
+  target_item_id TEXT,
+  action TEXT NOT NULL CHECK (action IN ('approve', 'reject', 'conflict_contested', 'resolve_contested')),
+  actor_id TEXT NOT NULL,
+  actor_kind TEXT NOT NULL CHECK (actor_kind IN ('human', 'system')),
+  previous_lifecycle TEXT NOT NULL CHECK (previous_lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
+  new_lifecycle TEXT NOT NULL CHECK (new_lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_audit_item
+  ON memory_review_audit (item_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS sync_outbox (
   operation_id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL,

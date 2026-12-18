@@ -1,11 +1,17 @@
 import { z } from 'zod';
-import { AgentKindSchema, EpistemicTypeSchema, ScopeSchema } from '../enums.js';
+import {
+  AgentKindSchema,
+  EpistemicTypeSchema,
+  LifecycleSchema,
+  OriginSchema,
+  ScopeSchema,
+} from '../enums.js';
 import { ContentHashSchema } from '../hash.js';
 import { UlidSchema } from '../ulid.js';
 import { HandoffPacketSchema } from './handoff-packet.js';
 import { MemoryCardSchema, MemoryItemSchema } from './memory-item.js';
 import { BOOTSTRAP_MAX_TOKENS } from './memory-receipt.js';
-import { CommitShaSchema, IsoUtcDatetimeSchema } from './provenance.js';
+import { CommitShaSchema, IsoUtcDatetimeSchema, ProvenanceSchema } from './provenance.js';
 
 export const CLIENT_KINDS = ['claude-code', 'codex', 'cli'] as const;
 export const ClientKindSchema = z.enum(CLIENT_KINDS);
@@ -230,11 +236,124 @@ export const CliHandoffOutputSchema = z.object({
 });
 export type CliHandoffOutput = z.infer<typeof CliHandoffOutputSchema>;
 
+// Daemon quarantine review (internal UDS methods for CLI only, never exposed as MCP tools)
+export const REVIEW_SCOPES = ['project', 'org', 'all'] as const;
+export const ReviewScopeFilterSchema = z.enum(REVIEW_SCOPES);
+export type ReviewScopeFilter = z.infer<typeof ReviewScopeFilterSchema>;
+
+export const REVIEW_QUEUE_LIFECYCLES = ['proposed', 'contested'] as const;
+export const ReviewQueueLifecycleSchema = z.enum(REVIEW_QUEUE_LIFECYCLES);
+export type ReviewQueueLifecycle = z.infer<typeof ReviewQueueLifecycleSchema>;
+
+export const REVIEW_STATUS_FILTERS = ['proposed', 'contested', 'all'] as const;
+export const ReviewStatusFilterSchema = z.enum(REVIEW_STATUS_FILTERS);
+export type ReviewStatusFilter = z.infer<typeof ReviewStatusFilterSchema>;
+
+export const REVIEW_AUDIT_ACTIONS = [
+  'approve',
+  'reject',
+  'conflict_contested',
+  'resolve_contested',
+] as const;
+export const ReviewAuditActionSchema = z.enum(REVIEW_AUDIT_ACTIONS);
+export type ReviewAuditAction = z.infer<typeof ReviewAuditActionSchema>;
+
+export const REVIEW_AUDIT_ACTOR_KINDS = ['human', 'system'] as const;
+export const ReviewAuditActorKindSchema = z.enum(REVIEW_AUDIT_ACTOR_KINDS);
+export type ReviewAuditActorKind = z.infer<typeof ReviewAuditActorKindSchema>;
+
+export const ReviewAuditEventSchema = z.object({
+  id: UlidSchema,
+  item_id: UlidSchema,
+  target_item_id: UlidSchema.nullable(),
+  action: ReviewAuditActionSchema,
+  actor_id: z.string().min(1),
+  actor_kind: ReviewAuditActorKindSchema,
+  previous_lifecycle: LifecycleSchema,
+  new_lifecycle: LifecycleSchema,
+  reason: z.string().nullable(),
+  created_at: IsoUtcDatetimeSchema,
+});
+export type ReviewAuditEvent = z.infer<typeof ReviewAuditEventSchema>;
+
+export const ReviewQueueItemSchema = z.object({
+  id: UlidSchema,
+  tenant_id: z.string().min(1).nullable(),
+  project_id: z.string().min(1).nullable(),
+  scope: z.enum(['project', 'org']),
+  epistemic_type: EpistemicTypeSchema,
+  lifecycle: ReviewQueueLifecycleSchema,
+  origin: OriginSchema,
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().min(1).max(280),
+  replaces_id: UlidSchema.nullable(),
+  related_paths: z.array(z.string().min(1)),
+  provenance: ProvenanceSchema,
+  version: z.number().int().min(1),
+  valid_from: IsoUtcDatetimeSchema,
+  updated_at: IsoUtcDatetimeSchema,
+});
+export type ReviewQueueItem = z.infer<typeof ReviewQueueItemSchema>;
+
+export const ReviewListInputSchema = z
+  .object({
+    scope: ReviewScopeFilterSchema.optional(),
+    status: ReviewStatusFilterSchema.optional(),
+    project_id: z.string().trim().min(1).optional(),
+    repo_path: z.string().trim().min(1).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict();
+export type ReviewListInput = z.infer<typeof ReviewListInputSchema>;
+
+export const ReviewListOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  items: z.array(ReviewQueueItemSchema),
+});
+export type ReviewListOutput = z.infer<typeof ReviewListOutputSchema>;
+
+export const ReviewApproveInputSchema = z
+  .object({
+    id: UlidSchema,
+    reason: z.string().trim().min(1).max(500).optional(),
+    resolve_conflict: z.boolean().optional(),
+  })
+  .strict();
+export type ReviewApproveInput = z.infer<typeof ReviewApproveInputSchema>;
+
+export const ReviewApproveOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  outcome: z.enum(['approved', 'contested']),
+  item: MemoryItemSchema,
+  superseded_item: MemoryItemSchema.nullable(),
+  conflict_reason: z.string().min(1).nullable(),
+  audit_event: ReviewAuditEventSchema,
+});
+export type ReviewApproveOutput = z.infer<typeof ReviewApproveOutputSchema>;
+
+export const ReviewRejectInputSchema = z
+  .object({
+    id: UlidSchema,
+    reason: z.string().trim().min(1).max(500).optional(),
+  })
+  .strict();
+export type ReviewRejectInput = z.infer<typeof ReviewRejectInputSchema>;
+
+export const ReviewRejectOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  item: MemoryItemSchema,
+  audit_event: ReviewAuditEventSchema,
+});
+export type ReviewRejectOutput = z.infer<typeof ReviewRejectOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
   'reindex',
   'cli_handoff',
+  'review_list',
+  'review_approve',
+  'review_reject',
   'context_bootstrap',
   'memory_search',
   'memory_get',

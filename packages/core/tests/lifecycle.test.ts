@@ -121,7 +121,7 @@ describe('Lifecycle state machine', () => {
         expect(personalContested.error.code).toBe('SCOPE_VIOLATION');
       }
 
-      // Only human may resolve contested -> active or superseded
+      // Only human may resolve contested -> active, superseded, or rejected
       expect(
         canTransitionLifecycle({
           current: 'contested',
@@ -141,6 +141,14 @@ describe('Lifecycle state machine', () => {
       expect(
         canTransitionLifecycle({
           current: 'contested',
+          next: 'rejected',
+          actor: 'human',
+          scope: 'project',
+        }),
+      ).toBe(true);
+      expect(
+        canTransitionLifecycle({
+          current: 'contested',
           next: 'active',
           actor: 'agent',
           scope: 'project',
@@ -154,6 +162,68 @@ describe('Lifecycle state machine', () => {
           scope: 'project',
         }),
       ).toBe(false);
+      expect(
+        canTransitionLifecycle({
+          current: 'contested',
+          next: 'rejected',
+          actor: 'agent',
+          scope: 'project',
+        }),
+      ).toBe(false);
+      expect(
+        canTransitionLifecycle({
+          current: 'contested',
+          next: 'rejected',
+          actor: 'system',
+          scope: 'org',
+        }),
+      ).toBe(false);
+    });
+
+    it('restricts proposed -> contested to system in project/org scope (conflict on replaces_id)', () => {
+      expect(
+        canTransitionLifecycle({
+          current: 'proposed',
+          next: 'contested',
+          actor: 'system',
+          scope: 'project',
+        }),
+      ).toBe(true);
+      expect(
+        canTransitionLifecycle({
+          current: 'proposed',
+          next: 'contested',
+          actor: 'system',
+          scope: 'org',
+        }),
+      ).toBe(true);
+      expect(
+        canTransitionLifecycle({
+          current: 'proposed',
+          next: 'contested',
+          actor: 'agent',
+          scope: 'project',
+        }),
+      ).toBe(false);
+      expect(
+        canTransitionLifecycle({
+          current: 'proposed',
+          next: 'contested',
+          actor: 'human',
+          scope: 'project',
+        }),
+      ).toBe(false);
+
+      const personalResult = transitionLifecycle({
+        current: 'proposed',
+        next: 'contested',
+        actor: 'system',
+        scope: 'personal',
+      });
+      expect(personalResult.ok).toBe(false);
+      if (!personalResult.ok) {
+        expect(personalResult.error.code).toBe('SCOPE_VIOLATION');
+      }
     });
 
     it('blocks all outgoing transitions from terminal states', () => {

@@ -7,6 +7,9 @@ import {
   MemoryProposeInputSchema,
   MemorySearchInputSchema,
   ReindexInputSchema,
+  ReviewApproveInputSchema,
+  ReviewListInputSchema,
+  ReviewRejectInputSchema,
   computeMemoryContentHash,
   err,
   generateUlid,
@@ -23,8 +26,13 @@ import {
   type MemorySearchOutput,
   type ReindexOutput,
   type Result,
+  type ReviewApproveOutput,
+  type ReviewListOutput,
+  type ReviewQueueLifecycle,
+  type ReviewRejectOutput,
+  type Scope,
 } from '@memorybox/core';
-import type { LocalStorage } from '@memorybox/storage-local';
+import type { LocalStorage, StorageError } from '@memorybox/storage-local';
 import {
   assertAgentIdentity,
   assertCanWriteScope,
@@ -42,6 +50,30 @@ import {
   type HandoffMetadataProvider,
 } from './repo-context.js';
 import { deriveSummaryFromBody } from './token-budget.js';
+
+function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
+  const details = error.details !== undefined ? { ...error.details } : undefined;
+  switch (error.code) {
+    case 'NOT_FOUND':
+      return new DaemonError('NOT_FOUND', error.message, { cause: error, details });
+    case 'SCOPE_VIOLATION':
+      return new DaemonError('SCOPE_VIOLATION', error.message, { cause: error, details });
+    case 'INVALID_LIFECYCLE_TRANSITION':
+      return new DaemonError('INVALID_LIFECYCLE_TRANSITION', error.message, {
+        cause: error,
+        details,
+      });
+    case 'CONFLICT_RESOLUTION_REQUIRED':
+      return new DaemonError('CONFLICT_RESOLUTION_REQUIRED', error.message, {
+        cause: error,
+        details,
+      });
+    case 'INVALID_QUERY':
+      return new DaemonError('INVALID_REQUEST', error.message, { cause: error, details });
+    default:
+      return new DaemonError('STORAGE_ERROR', error.message, { cause: error, details });
+  }
+}
 
 class AsyncMutex {
   private chain: Promise<void> = Promise.resolve();
@@ -107,6 +139,16 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
       case 'cli_handoff':
         return this.handleCliHandoff(session, params);
+      case 'review_list':
+        return this.handleReviewList(session, params);
+      case 'review_approve':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(this.handleReviewApprove(session, params)),
+        );
+      case 'review_reject':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(this.handleReviewReject(session, params)),
+        );
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -238,6 +280,173 @@ export class ToolRouter {
         handoff_file_path: captured.value.handoffFilePath,
         git_exclude_updated: captured.value.gitExcludeUpdated,
       });
+    });
+  }
+
+  private handleReviewList(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<ReviewListOutput, DaemonError> {
+    // Invariant 4: Only authenticated human CLI sessions may inspect/act on the review queue.
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `review_list is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReviewListInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid review_list parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const allowedSharedScopes = session.allowed_scopes.filter(
+      (scope): scope is 'project' | 'org' => scope === 'project' || scope === 'org',
+    );
+
+    let effectiveScopes: readonly Scope[];
+    if (parsed.data.scope === undefined || parsed.data.scope === 'all') {
+      effectiveScopes = allowedSharedScopes;
+    } else if (!allowedSharedScopes.includes(parsed.data.scope)) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          `Session for "${session.client_kind}" is not authorized to review scope "${parsed.data.scope}"`,
+          {
+            details: {
+              requested_scope: parsed.data.scope,
+              allowed_scopes: session.allowed_scopes,
+            },
+          },
+        ),
+      );
+    } else {
+      effectiveScopes = [parsed.data.scope];
+    }
+
+    const projectId =
+      parsed.data.project_id ??
+      (parsed.data.repo_path !== undefined ? deriveRepoId(parsed.data.repo_path) : undefined);
+
+    const projectCheck = assertProjectAllowed(session, projectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const statuses: readonly ReviewQueueLifecycle[] =
+      parsed.data.status === undefined || parsed.data.status === 'all'
+        ? ['proposed', 'contested']
+        : [parsed.data.status];
+
+    const listResult = this.storage.listReviewQueue({
+      scopes: effectiveScopes,
+      tenantId: session.tenant_id,
+      projectId,
+      allowedProjectIds: session.allowed_project_ids,
+      statuses,
+      limit: parsed.data.limit,
+    });
+    if (!listResult.ok) {
+      return err(mapStorageErrorToDaemonError(listResult.error));
+    }
+
+    return ok({
+      as_of: new Date().toISOString(),
+      items: listResult.value,
+    });
+  }
+
+  private handleReviewApprove(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<ReviewApproveOutput, DaemonError> {
+    // Invariant 4: Only authenticated human CLI sessions may approve proposed/contested items.
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `review_approve is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReviewApproveInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid review_approve parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const result = this.storage.approveMemoryItem({
+      id: parsed.data.id,
+      actorId: session.user_id,
+      scopes: session.allowed_scopes,
+      tenantId: session.tenant_id,
+      allowedProjectIds: session.allowed_project_ids,
+      reason: parsed.data.reason,
+      resolveConflict: parsed.data.resolve_conflict,
+    });
+    if (!result.ok) {
+      return err(mapStorageErrorToDaemonError(result.error));
+    }
+
+    return ok({
+      as_of: new Date().toISOString(),
+      outcome: result.value.outcome,
+      item: result.value.item,
+      superseded_item: result.value.supersededItem,
+      conflict_reason: result.value.conflictReason,
+      audit_event: result.value.auditEvent,
+    });
+  }
+
+  private handleReviewReject(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<ReviewRejectOutput, DaemonError> {
+    // Invariant 4: Only authenticated human CLI sessions may reject proposed/contested items.
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `review_reject is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = ReviewRejectInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid review_reject parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const result = this.storage.rejectMemoryItem({
+      id: parsed.data.id,
+      actorId: session.user_id,
+      scopes: session.allowed_scopes,
+      tenantId: session.tenant_id,
+      allowedProjectIds: session.allowed_project_ids,
+      reason: parsed.data.reason,
+    });
+    if (!result.ok) {
+      return err(mapStorageErrorToDaemonError(result.error));
+    }
+
+    return ok({
+      as_of: new Date().toISOString(),
+      item: result.value.item,
+      audit_event: result.value.auditEvent,
     });
   }
 

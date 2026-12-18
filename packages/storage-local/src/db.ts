@@ -7,14 +7,21 @@ import {
   MemoryCardSchema,
   MemoryItemSchema,
   MemoryReceiptSchema,
+  ReviewAuditEventSchema,
+  ReviewQueueItemSchema,
   err,
+  generateUlid,
   ok,
+  transitionLifecycle,
   type EpistemicType,
   type HandoffPacket,
   type MemoryCard,
   type MemoryItem,
   type MemoryReceipt,
   type Result,
+  type ReviewAuditEvent,
+  type ReviewQueueItem,
+  type ReviewQueueLifecycle,
   type Scope,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
@@ -69,6 +76,47 @@ export interface RecentActiveCardsFilter {
   readonly includeGlobalPersonal?: boolean;
   readonly updatedAfter?: string;
   readonly limit?: number;
+}
+
+export interface ReviewQueueFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly statuses?: readonly ReviewQueueLifecycle[];
+  readonly limit?: number;
+}
+
+export interface ApproveMemoryItemInput {
+  readonly id: string;
+  readonly actorId: string;
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly reason?: string;
+  readonly resolveConflict?: boolean;
+}
+
+export interface ApproveMemoryItemResult {
+  readonly outcome: 'approved' | 'contested';
+  readonly item: MemoryItem;
+  readonly supersededItem: MemoryItem | null;
+  readonly conflictReason: string | null;
+  readonly auditEvent: ReviewAuditEvent;
+}
+
+export interface RejectMemoryItemInput {
+  readonly id: string;
+  readonly actorId: string;
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly reason?: string;
+}
+
+export interface RejectMemoryItemResult {
+  readonly item: MemoryItem;
+  readonly auditEvent: ReviewAuditEvent;
 }
 
 export interface IndexedPersonalEntry {
@@ -136,6 +184,19 @@ interface MemoryReceiptRow {
   injected_item_ids_json: string;
   token_count: number;
   bootstrap_hash: string;
+  created_at: string;
+}
+
+interface ReviewAuditEventRow {
+  id: string;
+  item_id: string;
+  target_item_id: string | null;
+  action: string;
+  actor_id: string;
+  actor_kind: string;
+  previous_lifecycle: string;
+  new_lifecycle: string;
+  reason: string | null;
   created_at: string;
 }
 
@@ -257,6 +318,125 @@ function mapRowToMemoryCard(row: MemoryCardRow): Result<MemoryCard, StorageError
   }
 
   return ok(parsed.data);
+}
+
+function mapRowToReviewQueueItem(row: MemoryItemRow): Result<ReviewQueueItem, StorageError> {
+  const relatedPaths = parseJsonColumn(row.related_paths_json, 'related_paths_json');
+  if (!relatedPaths.ok) {
+    return relatedPaths;
+  }
+
+  const provenance = parseJsonColumn(row.provenance_json, 'provenance_json');
+  if (!provenance.ok) {
+    return provenance;
+  }
+
+  const parsed = ReviewQueueItemSchema.safeParse({
+    id: row.id,
+    tenant_id: row.tenant_id,
+    project_id: row.project_id,
+    scope: row.scope,
+    epistemic_type: row.epistemic_type,
+    lifecycle: row.lifecycle,
+    origin: row.origin,
+    title: row.title,
+    summary: row.summary,
+    replaces_id: row.replaces_id,
+    related_paths: relatedPaths.value,
+    provenance: provenance.value,
+    version: row.version,
+    valid_from: row.valid_from,
+    updated_at: row.updated_at,
+  });
+
+  if (!parsed.success) {
+    return err(
+      new StorageError(
+        'SQLITE_ERROR',
+        `Stored memory_item "${row.id}" failed ReviewQueueItem validation`,
+        {
+          details: { id: row.id, issues: parsed.error.issues },
+        },
+      ),
+    );
+  }
+
+  return ok(parsed.data);
+}
+
+function mapRowToReviewAuditEvent(
+  row: ReviewAuditEventRow,
+): Result<ReviewAuditEvent, StorageError> {
+  const parsed = ReviewAuditEventSchema.safeParse({
+    id: row.id,
+    item_id: row.item_id,
+    target_item_id: row.target_item_id,
+    action: row.action,
+    actor_id: row.actor_id,
+    actor_kind: row.actor_kind,
+    previous_lifecycle: row.previous_lifecycle,
+    new_lifecycle: row.new_lifecycle,
+    reason: row.reason,
+    created_at: row.created_at,
+  });
+
+  if (!parsed.success) {
+    return err(
+      new StorageError(
+        'SQLITE_ERROR',
+        `Stored memory_review_audit "${row.id}" failed schema validation`,
+        {
+          details: { id: row.id, issues: parsed.error.issues },
+        },
+      ),
+    );
+  }
+
+  return ok(parsed.data);
+}
+
+function resolveSupersededValidTo(validFrom: string, nowIso: string): string {
+  const fromMs = Date.parse(validFrom);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isNaN(fromMs) && !Number.isNaN(nowMs) && nowMs < fromMs) {
+    return validFrom;
+  }
+  return nowIso;
+}
+
+function isReplacementBoundaryCompatible(
+  item: MemoryItem,
+  target: MemoryItem,
+  allowedProjectIds?: readonly string[] | null,
+): boolean {
+  if (target.scope === 'personal') {
+    return false;
+  }
+  if (target.scope !== item.scope) {
+    return false;
+  }
+  if (target.tenant_id !== item.tenant_id) {
+    return false;
+  }
+  if (item.scope === 'project' && target.project_id !== item.project_id) {
+    return false;
+  }
+  if (
+    item.project_id !== null &&
+    target.project_id !== null &&
+    target.project_id !== item.project_id
+  ) {
+    return false;
+  }
+  if (
+    allowedProjectIds !== null &&
+    allowedProjectIds !== undefined &&
+    target.project_id !== null &&
+    !allowedProjectIds.includes(target.project_id)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export class LocalDatabase {
@@ -1048,6 +1228,539 @@ export class LocalDatabase {
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', `Failed to read latest MemoryReceipt for "${repoId}"`, {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public listReviewQueue(filter: ReviewQueueFilter): Result<ReviewQueueItem[], StorageError> {
+    const limit = filter.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          'listReviewQueue limit must be an integer between 1 and 200',
+          { details: { limit } },
+        ),
+      );
+    }
+
+    const sharedScopes = [...new Set(filter.scopes)].filter(
+      (scope): scope is 'project' | 'org' => scope === 'project' || scope === 'org',
+    );
+    if (sharedScopes.length === 0) {
+      return ok([]);
+    }
+
+    const statuses: readonly ReviewQueueLifecycle[] =
+      filter.statuses !== undefined && filter.statuses.length > 0
+        ? [...new Set(filter.statuses)]
+        : ['proposed', 'contested'];
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(sharedScopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    const statusPlaceholders = statuses.map(() => '?').join(', ');
+    params.push(...statuses);
+
+    const whereClauses: string[] = [scopeTenantClause, `m.lifecycle IN (${statusPlaceholders})`];
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('m.project_id = ?');
+      }
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    params.push(limit);
+
+    const sql = `
+      SELECT m.*
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY
+        CASE m.lifecycle
+          WHEN 'contested' THEN 0
+          ELSE 1
+        END ASC,
+        m.updated_at DESC,
+        m.id DESC
+      LIMIT ?
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as MemoryItemRow[];
+      const items: ReviewQueueItem[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToReviewQueueItem(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        items.push(mapped.value);
+      }
+      return ok(items);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list quarantine review queue', { cause }),
+      );
+    }
+  }
+
+  public approveMemoryItem(
+    input: ApproveMemoryItemInput,
+  ): Result<ApproveMemoryItemResult, StorageError> {
+    const actorId = input.actorId.trim();
+    if (actorId.length === 0) {
+      return err(new StorageError('INVALID_QUERY', 'actorId must be a non-empty string'));
+    }
+
+    const reason =
+      input.reason !== undefined && input.reason.trim().length > 0 ? input.reason.trim() : null;
+
+    const selectByIdStmt = this.db.prepare('SELECT * FROM memory_items WHERE id = ? LIMIT 1');
+    const updateLifecycleStmt = this.db.prepare(
+      `UPDATE memory_items
+       SET lifecycle = @lifecycle,
+           valid_to = @valid_to,
+           version = @version,
+           updated_at = @updated_at
+       WHERE id = @id`,
+    );
+    const insertAuditStmt = this.db.prepare(
+      `INSERT INTO memory_review_audit (
+        id, item_id, target_item_id, action, actor_id, actor_kind,
+        previous_lifecycle, new_lifecycle, reason, created_at
+      ) VALUES (
+        @id, @item_id, @target_item_id, @action, @actor_id, @actor_kind,
+        @previous_lifecycle, @new_lifecycle, @reason, @created_at
+      )`,
+    );
+
+    const runTx = this.db.transaction((): Result<ApproveMemoryItemResult, StorageError> => {
+      const row = selectByIdStmt.get(input.id) as MemoryItemRow | undefined;
+      if (row === undefined) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      const mappedItem = mapRowToMemoryItem(row);
+      if (!mappedItem.ok) {
+        return mappedItem;
+      }
+      const item = mappedItem.value;
+
+      if (item.scope === 'personal') {
+        if (!input.scopes.includes('personal')) {
+          return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+        }
+        return err(
+          new StorageError(
+            'SCOPE_VIOLATION',
+            'Personal scope items do not enter quarantine and cannot be approved via review',
+            { details: { id: item.id, scope: item.scope } },
+          ),
+        );
+      }
+
+      if (!input.scopes.includes(item.scope)) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      const expectedTenantId =
+        typeof input.tenantId === 'string' && input.tenantId.length > 0 ? input.tenantId : null;
+      if (item.tenant_id !== expectedTenantId) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      if (
+        input.allowedProjectIds !== undefined &&
+        input.allowedProjectIds !== null &&
+        item.project_id !== null &&
+        !input.allowedProjectIds.includes(item.project_id)
+      ) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      if (item.lifecycle === 'contested' && input.resolveConflict !== true) {
+        return err(
+          new StorageError(
+            'CONFLICT_RESOLUTION_REQUIRED',
+            `Memory item "${item.id}" is in lifecycle "contested"; pass --resolve-conflict to explicitly promote it to "active" or reject it with "mb reject"`,
+            { details: { id: item.id, lifecycle: item.lifecycle, replaces_id: item.replaces_id } },
+          ),
+        );
+      }
+
+      if (item.lifecycle !== 'proposed' && item.lifecycle !== 'contested') {
+        return err(
+          new StorageError(
+            'INVALID_LIFECYCLE_TRANSITION',
+            `Cannot approve memory item "${item.id}" in lifecycle "${item.lifecycle}"`,
+            { details: { id: item.id, lifecycle: item.lifecycle } },
+          ),
+        );
+      }
+
+      // Inspect replacement target before any writes so errors leave DB completely untouched.
+      let target: MemoryItem | null = null;
+      if (item.replaces_id !== null) {
+        const targetRow = selectByIdStmt.get(item.replaces_id) as MemoryItemRow | undefined;
+        if (targetRow !== undefined) {
+          const mappedTarget = mapRowToMemoryItem(targetRow);
+          if (!mappedTarget.ok) {
+            return mappedTarget;
+          }
+          target = mappedTarget.value;
+
+          if (!isReplacementBoundaryCompatible(item, target, input.allowedProjectIds)) {
+            return err(
+              new StorageError(
+                'SCOPE_VIOLATION',
+                `Replacement target "${target.id}" crosses scope, tenant, or project boundary`,
+                {
+                  details: {
+                    item_id: item.id,
+                    item_scope: item.scope,
+                    item_project_id: item.project_id,
+                    target_id: target.id,
+                    target_scope: target.scope,
+                    target_project_id: target.project_id,
+                  },
+                },
+              ),
+            );
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+
+      // Case 1: Proposed item replacing a non-active or missing target -> conflict (contested).
+      if (
+        item.lifecycle === 'proposed' &&
+        item.replaces_id !== null &&
+        (target === null || target.lifecycle !== 'active')
+      ) {
+        const conflictTransition = transitionLifecycle({
+          current: item.lifecycle,
+          next: 'contested',
+          actor: 'system',
+          scope: item.scope,
+        });
+        if (!conflictTransition.ok) {
+          return err(
+            new StorageError('INVALID_LIFECYCLE_TRANSITION', conflictTransition.error.message, {
+              details: conflictTransition.error.details,
+            }),
+          );
+        }
+
+        const conflictReason =
+          target === null
+            ? `Replacement target "${item.replaces_id}" was not found (expected "active")`
+            : `Replacement target "${target.id}" is in lifecycle "${target.lifecycle}" (expected "active")`;
+
+        const updatedItem: MemoryItem = {
+          ...item,
+          lifecycle: 'contested',
+          version: item.version + 1,
+          updated_at: now,
+        };
+
+        const auditEvent: ReviewAuditEvent = {
+          id: generateUlid(),
+          item_id: item.id,
+          target_item_id: item.replaces_id,
+          action: 'conflict_contested',
+          actor_id: actorId,
+          actor_kind: 'system',
+          previous_lifecycle: item.lifecycle,
+          new_lifecycle: 'contested',
+          reason: conflictReason,
+          created_at: now,
+        };
+
+        updateLifecycleStmt.run({
+          id: updatedItem.id,
+          lifecycle: updatedItem.lifecycle,
+          valid_to: updatedItem.valid_to,
+          version: updatedItem.version,
+          updated_at: updatedItem.updated_at,
+        });
+        insertAuditStmt.run(auditEvent);
+
+        return ok({
+          outcome: 'contested',
+          item: updatedItem,
+          supersededItem: null,
+          conflictReason,
+          auditEvent,
+        });
+      }
+
+      // Case 2: Human approval (proposed -> active, or contested -> active with resolveConflict).
+      const promoteTransition = transitionLifecycle({
+        current: item.lifecycle,
+        next: 'active',
+        actor: 'human',
+        scope: item.scope,
+      });
+      if (!promoteTransition.ok) {
+        return err(
+          new StorageError('INVALID_LIFECYCLE_TRANSITION', promoteTransition.error.message, {
+            details: promoteTransition.error.details,
+          }),
+        );
+      }
+
+      let supersededItem: MemoryItem | null = null;
+      if (target !== null && target.lifecycle === 'active') {
+        const supersedeTransition = transitionLifecycle({
+          current: target.lifecycle,
+          next: 'superseded',
+          actor: 'human',
+          scope: target.scope,
+        });
+        if (!supersedeTransition.ok) {
+          return err(
+            new StorageError('INVALID_LIFECYCLE_TRANSITION', supersedeTransition.error.message, {
+              details: supersedeTransition.error.details,
+            }),
+          );
+        }
+
+        supersededItem = {
+          ...target,
+          lifecycle: 'superseded',
+          valid_to: resolveSupersededValidTo(target.valid_from, now),
+          version: target.version + 1,
+          updated_at: now,
+        };
+      }
+
+      const updatedItem: MemoryItem = {
+        ...item,
+        lifecycle: 'active',
+        version: item.version + 1,
+        updated_at: now,
+      };
+
+      const auditEvent: ReviewAuditEvent = {
+        id: generateUlid(),
+        item_id: item.id,
+        target_item_id: item.replaces_id,
+        action: item.lifecycle === 'contested' ? 'resolve_contested' : 'approve',
+        actor_id: actorId,
+        actor_kind: 'human',
+        previous_lifecycle: item.lifecycle,
+        new_lifecycle: 'active',
+        reason,
+        created_at: now,
+      };
+
+      if (supersededItem !== null) {
+        updateLifecycleStmt.run({
+          id: supersededItem.id,
+          lifecycle: supersededItem.lifecycle,
+          valid_to: supersededItem.valid_to,
+          version: supersededItem.version,
+          updated_at: supersededItem.updated_at,
+        });
+      }
+
+      updateLifecycleStmt.run({
+        id: updatedItem.id,
+        lifecycle: updatedItem.lifecycle,
+        valid_to: updatedItem.valid_to,
+        version: updatedItem.version,
+        updated_at: updatedItem.updated_at,
+      });
+      insertAuditStmt.run(auditEvent);
+
+      return ok({
+        outcome: 'approved',
+        item: updatedItem,
+        supersededItem,
+        conflictReason: null,
+        auditEvent,
+      });
+    });
+
+    try {
+      return runTx();
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to approve memory item "${input.id}"`, { cause }),
+      );
+    }
+  }
+
+  public rejectMemoryItem(
+    input: RejectMemoryItemInput,
+  ): Result<RejectMemoryItemResult, StorageError> {
+    const actorId = input.actorId.trim();
+    if (actorId.length === 0) {
+      return err(new StorageError('INVALID_QUERY', 'actorId must be a non-empty string'));
+    }
+
+    const reason =
+      input.reason !== undefined && input.reason.trim().length > 0 ? input.reason.trim() : null;
+
+    const selectByIdStmt = this.db.prepare('SELECT * FROM memory_items WHERE id = ? LIMIT 1');
+    const updateLifecycleStmt = this.db.prepare(
+      `UPDATE memory_items
+       SET lifecycle = @lifecycle,
+           version = @version,
+           updated_at = @updated_at
+       WHERE id = @id`,
+    );
+    const insertAuditStmt = this.db.prepare(
+      `INSERT INTO memory_review_audit (
+        id, item_id, target_item_id, action, actor_id, actor_kind,
+        previous_lifecycle, new_lifecycle, reason, created_at
+      ) VALUES (
+        @id, @item_id, @target_item_id, @action, @actor_id, @actor_kind,
+        @previous_lifecycle, @new_lifecycle, @reason, @created_at
+      )`,
+    );
+
+    const runTx = this.db.transaction((): Result<RejectMemoryItemResult, StorageError> => {
+      const row = selectByIdStmt.get(input.id) as MemoryItemRow | undefined;
+      if (row === undefined) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      const mappedItem = mapRowToMemoryItem(row);
+      if (!mappedItem.ok) {
+        return mappedItem;
+      }
+      const item = mappedItem.value;
+
+      if (item.scope === 'personal') {
+        if (!input.scopes.includes('personal')) {
+          return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+        }
+        return err(
+          new StorageError(
+            'SCOPE_VIOLATION',
+            'Personal scope items do not enter quarantine and cannot be rejected via review',
+            { details: { id: item.id, scope: item.scope } },
+          ),
+        );
+      }
+
+      if (!input.scopes.includes(item.scope)) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      const expectedTenantId =
+        typeof input.tenantId === 'string' && input.tenantId.length > 0 ? input.tenantId : null;
+      if (item.tenant_id !== expectedTenantId) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      if (
+        input.allowedProjectIds !== undefined &&
+        input.allowedProjectIds !== null &&
+        item.project_id !== null &&
+        !input.allowedProjectIds.includes(item.project_id)
+      ) {
+        return err(new StorageError('NOT_FOUND', `Memory item "${input.id}" not found`));
+      }
+
+      const transition = transitionLifecycle({
+        current: item.lifecycle,
+        next: 'rejected',
+        actor: 'human',
+        scope: item.scope,
+      });
+      if (!transition.ok) {
+        return err(
+          new StorageError('INVALID_LIFECYCLE_TRANSITION', transition.error.message, {
+            details: transition.error.details,
+          }),
+        );
+      }
+
+      const now = new Date().toISOString();
+      const updatedItem: MemoryItem = {
+        ...item,
+        lifecycle: 'rejected',
+        version: item.version + 1,
+        updated_at: now,
+      };
+
+      const auditEvent: ReviewAuditEvent = {
+        id: generateUlid(),
+        item_id: item.id,
+        target_item_id: item.replaces_id,
+        action: 'reject',
+        actor_id: actorId,
+        actor_kind: 'human',
+        previous_lifecycle: item.lifecycle,
+        new_lifecycle: 'rejected',
+        reason,
+        created_at: now,
+      };
+
+      updateLifecycleStmt.run({
+        id: updatedItem.id,
+        lifecycle: updatedItem.lifecycle,
+        version: updatedItem.version,
+        updated_at: updatedItem.updated_at,
+      });
+      insertAuditStmt.run(auditEvent);
+
+      return ok({
+        item: updatedItem,
+        auditEvent,
+      });
+    });
+
+    try {
+      return runTx();
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to reject memory item "${input.id}"`, { cause }),
+      );
+    }
+  }
+
+  public listReviewAuditEvents(itemId: string): Result<ReviewAuditEvent[], StorageError> {
+    try {
+      const rows = this.db
+        .prepare(
+          'SELECT * FROM memory_review_audit WHERE item_id = ? ORDER BY created_at DESC, id DESC',
+        )
+        .all(itemId) as ReviewAuditEventRow[];
+
+      const events: ReviewAuditEvent[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToReviewAuditEvent(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        events.push(mapped.value);
+      }
+      return ok(events);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to list review audit events for "${itemId}"`, {
           cause,
         }),
       );

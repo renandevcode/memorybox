@@ -9,6 +9,7 @@ export {
 } from './commands/doctor.js';
 export { runHandoffCommand } from './commands/handoff.js';
 export { runReindexCommand } from './commands/reindex.js';
+export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
   BackupManifestEntrySchema,
@@ -89,6 +90,9 @@ export {
   callDaemonHandoff,
   callDaemonHealth,
   callDaemonReindex,
+  callDaemonReviewApprove,
+  callDaemonReviewList,
+  callDaemonReviewReject,
   isDaemonSocketActive,
   resolveCliToken,
   type CliUdsError,

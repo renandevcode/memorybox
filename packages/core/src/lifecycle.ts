@@ -58,6 +58,7 @@ const TRANSITION_TABLE: Readonly<Record<Lifecycle, Partial<Record<Lifecycle, Tra
   proposed: {
     active: { allowedActors: ['human'], disallowedScopes: ['personal'] },
     rejected: { allowedActors: ['human'], disallowedScopes: ['personal'] },
+    contested: { allowedActors: ['system'], disallowedScopes: ['personal'] },
   },
   active: {
     superseded: { allowedActors: ['human', 'system'] },
@@ -67,6 +68,7 @@ const TRANSITION_TABLE: Readonly<Record<Lifecycle, Partial<Record<Lifecycle, Tra
   contested: {
     active: { allowedActors: ['human'], disallowedScopes: ['personal'] },
     superseded: { allowedActors: ['human'], disallowedScopes: ['personal'] },
+    rejected: { allowedActors: ['human'], disallowedScopes: ['personal'] },
   },
   rejected: {},
   superseded: {},

@@ -7,14 +7,21 @@ import {
   type MemoryItem,
   type MemoryReceipt,
   type Result,
+  type ReviewAuditEvent,
+  type ReviewQueueItem,
 } from '@memorybox/core';
 import {
   LocalDatabase,
+  type ApproveMemoryItemInput,
+  type ApproveMemoryItemResult,
   type ContestedFilter,
   type IndexedPersonalEntry,
   type MemorySearchQuery,
   type ReadAccessFilter,
   type RecentActiveCardsFilter,
+  type RejectMemoryItemInput,
+  type RejectMemoryItemResult,
+  type ReviewQueueFilter,
   type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
 } from './db.js';
@@ -125,6 +132,26 @@ export class LocalStorage {
     filter: RecentActiveCardsFilter,
   ): Result<MemoryCard[], StorageError> {
     return this.db.listRecentActiveCards(filter);
+  }
+
+  public listReviewQueue(filter: ReviewQueueFilter): Result<ReviewQueueItem[], StorageError> {
+    return this.db.listReviewQueue(filter);
+  }
+
+  public approveMemoryItem(
+    input: ApproveMemoryItemInput,
+  ): Result<ApproveMemoryItemResult, StorageError> {
+    return this.db.approveMemoryItem(input);
+  }
+
+  public rejectMemoryItem(
+    input: RejectMemoryItemInput,
+  ): Result<RejectMemoryItemResult, StorageError> {
+    return this.db.rejectMemoryItem(input);
+  }
+
+  public listReviewAuditEvents(itemId: string): Result<ReviewAuditEvent[], StorageError> {
+    return this.db.listReviewAuditEvents(itemId);
   }
 
   public async reindex(options: ReindexOptions = {}): Promise<Result<ReindexReport, StorageError>> {

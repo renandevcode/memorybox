@@ -7,6 +7,9 @@ import {
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
   ReindexOutputSchema,
+  ReviewApproveOutputSchema,
+  ReviewListOutputSchema,
+  ReviewRejectOutputSchema,
   err,
   ok,
   type CliHandoffInput,
@@ -17,6 +20,12 @@ import {
   type ReindexInput,
   type ReindexOutput,
   type Result,
+  type ReviewApproveInput,
+  type ReviewApproveOutput,
+  type ReviewListInput,
+  type ReviewListOutput,
+  type ReviewRejectInput,
+  type ReviewRejectOutput,
 } from '@memorybox/core';
 import type { ZodType, ZodTypeDef } from 'zod';
 
@@ -322,6 +331,54 @@ export async function callDaemonHandoff(
     'cli_handoff',
     params,
     CliHandoffOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonReviewList(
+  socketPath: string,
+  token: string,
+  params: ReviewListInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReviewListOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'review_list',
+    params,
+    ReviewListOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonReviewApprove(
+  socketPath: string,
+  token: string,
+  params: ReviewApproveInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReviewApproveOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'review_approve',
+    params,
+    ReviewApproveOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonReviewReject(
+  socketPath: string,
+  token: string,
+  params: ReviewRejectInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReviewRejectOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'review_reject',
+    params,
+    ReviewRejectOutputSchema,
     timeoutMs,
   );
 }
