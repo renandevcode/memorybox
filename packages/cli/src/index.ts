@@ -24,6 +24,12 @@ export { runReceiptsCommand } from './commands/receipts.js';
 export { runReindexCommand } from './commands/reindex.js';
 export { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 export { runSessionCommand } from './commands/session.js';
+export {
+  formatSprintSummaryMarkdown,
+  runSummaryCommand,
+  type RunSummaryCommandOptions,
+  type SprintSummaryReport,
+} from './commands/summary.js';
 export { runSyncCommand } from './commands/sync.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
@@ -43,6 +49,12 @@ export {
   type HubReviewClientError,
   type HubReviewResult,
 } from './hub-review-client.js';
+export {
+  fetchTeamSummary,
+  type FetchTeamSummaryOptions,
+  type HubSummaryClientError,
+  type HubSummaryResult,
+} from './hub-summary-client.js';
 export {
   ANTIGRAVITY_EAGER_TOOLS,
   ANTIGRAVITY_HOOK_ENTRY_NAME,
@@ -161,6 +173,7 @@ export {
   callDaemonCliNotifyAck,
   callDaemonCliNotifyList,
   callDaemonCliNotifySend,
+  callDaemonCliSummary,
   callDaemonContextBootstrap,
   callDaemonHandoff,
   callDaemonHealth,

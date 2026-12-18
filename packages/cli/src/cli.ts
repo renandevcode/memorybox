@@ -12,6 +12,7 @@ import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 import { runSessionCommand } from './commands/session.js';
+import { runSummaryCommand } from './commands/summary.js';
 import { runSyncCommand } from './commands/sync.js';
 import { runUninstallCommand } from './commands/uninstall.js';
 import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
@@ -40,6 +41,7 @@ Commands:
   reject     Reject a quarantined memory item (proposed | contested -> rejected)
   receipts   Inspect MemoryReceipt audit records persisted by context_bootstrap
   lint       Check active memory items for Git commit drift, expiration, or unsafe paths
+  summary    Generate a deterministic evidence-based sprint summary (--since <date>)
   session    Inspect or manage session taint state (status | taint | untaint)
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
@@ -115,6 +117,8 @@ export async function runCli(
       return runReceiptsCommand(rest, io);
     case 'lint':
       return runLintCommand(rest, io);
+    case 'summary':
+      return runSummaryCommand(rest, io);
     case 'session':
       return runSessionCommand(rest, io);
     case 'sync':

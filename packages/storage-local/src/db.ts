@@ -9,6 +9,9 @@ import {
   MemoryReceiptSchema,
   ReviewAuditEventSchema,
   ReviewQueueItemSchema,
+  SUMMARY_APPROVED_EPISTEMIC_TYPES,
+  SUMMARY_DEFAULT_LIMIT,
+  SUMMARY_MAX_LIMIT,
   TeamNotificationRecordSchema,
   err,
   formatSecretScanSummary,
@@ -27,6 +30,11 @@ import {
   type ReviewQueueItem,
   type ReviewQueueLifecycle,
   type Scope,
+  type SummaryApprovedEpistemicType,
+  type SummaryApprovedItem,
+  type SummaryReceiptStats,
+  type SummaryReviewAuditEntry,
+  type SummaryReviewAuditStats,
   type SyncOperationType,
   type TeamNotificationRecord,
 } from '@memorybox/core';
@@ -137,6 +145,46 @@ export interface ActiveItemsForLintFilter {
   readonly includeGlobalPersonal?: boolean;
   readonly epistemicTypes?: readonly EpistemicType[];
   readonly limit?: number;
+}
+
+export interface ApprovedItemsInWindowFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly since: string;
+  readonly until: string;
+  readonly epistemicTypes?: readonly SummaryApprovedEpistemicType[];
+  readonly limit?: number;
+}
+
+export interface ApprovedItemsInWindowResult {
+  readonly items: readonly SummaryApprovedItem[];
+  readonly truncated: boolean;
+}
+
+export interface ReviewAuditWindowFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly since: string;
+  readonly until: string;
+  readonly limit?: number;
+}
+
+export interface ReviewAuditWindowResult {
+  readonly stats: SummaryReviewAuditStats;
+  readonly events: readonly SummaryReviewAuditEntry[];
+}
+
+export interface ReceiptWindowFilter {
+  readonly repoId?: string;
+  readonly allowedRepoIds?: readonly string[] | null;
+  readonly since: string;
+  readonly until: string;
 }
 
 export interface ReceiptAuditAccessFilter {
@@ -3185,6 +3233,380 @@ export class LocalDatabase {
       return ok(records);
     } catch (cause) {
       return err(new StorageError('SQLITE_ERROR', 'Failed to list team notifications', { cause }));
+    }
+  }
+
+  public listApprovedItemsInWindow(
+    filter: ApprovedItemsInWindowFilter,
+  ): Result<ApprovedItemsInWindowResult, StorageError> {
+    const limit = filter.limit ?? SUMMARY_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > SUMMARY_MAX_LIMIT) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          `listApprovedItemsInWindow limit must be an integer between 1 and ${SUMMARY_MAX_LIMIT}`,
+          { details: { limit } },
+        ),
+      );
+    }
+
+    if (filter.scopes.length === 0) {
+      return ok({ items: [], truncated: false });
+    }
+
+    const types = filter.epistemicTypes ?? SUMMARY_APPROVED_EPISTEMIC_TYPES;
+    if (types.length === 0) {
+      return ok({ items: [], truncated: false });
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok({ items: [], truncated: false });
+    }
+
+    const whereClauses: string[] = ["m.lifecycle = 'active'", scopeTenantClause];
+
+    const typePlaceholders = types.map(() => '?').join(', ');
+    params.push(...types);
+    whereClauses.push(`m.epistemic_type IN (${typePlaceholders})`);
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else if (filter.includeGlobalPersonal === true) {
+        params.push(filter.projectId);
+        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('m.project_id = ?');
+      }
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    const approvedAtSubquery = `(
+      SELECT a.created_at
+      FROM memory_review_audit AS a
+      WHERE a.item_id = m.id
+        AND a.action IN ('approve', 'resolve_contested')
+      ORDER BY a.created_at DESC, a.id DESC
+      LIMIT 1
+    )`;
+
+    const approvedBySubquery = `(
+      SELECT a.actor_id
+      FROM memory_review_audit AS a
+      WHERE a.item_id = m.id
+        AND a.action IN ('approve', 'resolve_contested')
+      ORDER BY a.created_at DESC, a.id DESC
+      LIMIT 1
+    )`;
+
+    const effectiveTimestampExpr = `COALESCE(${approvedAtSubquery}, CASE WHEN m.scope = 'personal' THEN m.valid_from ELSE m.updated_at END)`;
+
+    params.push(filter.since, filter.until, limit + 1);
+
+    const sql = `
+      SELECT
+        m.*,
+        ${approvedAtSubquery} AS approved_at,
+        ${approvedBySubquery} AS approved_by,
+        ${effectiveTimestampExpr} AS effective_at
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+        AND ${effectiveTimestampExpr} >= ?
+        AND ${effectiveTimestampExpr} <= ?
+      ORDER BY effective_at DESC, m.id DESC
+      LIMIT ?
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as Array<
+        MemoryItemRow & {
+          approved_at: string | null;
+          approved_by: string | null;
+          effective_at: string;
+        }
+      >;
+
+      const truncated = rows.length > limit;
+      const pageRows = truncated ? rows.slice(0, limit) : rows;
+      const items: SummaryApprovedItem[] = [];
+
+      for (const row of pageRows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        const item = mapped.value;
+        if (
+          item.lifecycle !== 'active' ||
+          (item.epistemic_type !== 'decision' &&
+            item.epistemic_type !== 'gotcha' &&
+            item.epistemic_type !== 'constraint')
+        ) {
+          continue;
+        }
+        items.push({
+          id: item.id,
+          scope: item.scope,
+          project_id: item.project_id,
+          epistemic_type: item.epistemic_type,
+          lifecycle: 'active',
+          origin: item.origin,
+          title: item.title,
+          summary: item.summary,
+          commit_sha: item.commit_sha,
+          related_paths: [...item.related_paths],
+          valid_from: item.valid_from,
+          updated_at: item.updated_at,
+          approved_at: row.approved_at ?? null,
+          approved_by: row.approved_by ?? null,
+          matched_commit_shas: [],
+        });
+      }
+
+      return ok({ items, truncated });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list approved memory items in summary window', {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public listReviewAuditEventsInWindow(
+    filter: ReviewAuditWindowFilter,
+  ): Result<ReviewAuditWindowResult, StorageError> {
+    const limit = filter.limit ?? SUMMARY_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > SUMMARY_MAX_LIMIT) {
+      return err(
+        new StorageError(
+          'INVALID_QUERY',
+          `listReviewAuditEventsInWindow limit must be an integer between 1 and ${SUMMARY_MAX_LIMIT}`,
+          { details: { limit } },
+        ),
+      );
+    }
+
+    const emptyStats: SummaryReviewAuditStats = {
+      approved: 0,
+      rejected: 0,
+      conflict_contested: 0,
+      resolve_contested: 0,
+      total: 0,
+    };
+
+    if (filter.scopes.length === 0) {
+      return ok({ stats: emptyStats, events: [] });
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok({ stats: emptyStats, events: [] });
+    }
+
+    const whereClauses: string[] = [scopeTenantClause, 'a.created_at >= ?', 'a.created_at <= ?'];
+    params.push(filter.since, filter.until);
+
+    if (filter.projectId !== undefined) {
+      if (filter.projectId === null) {
+        whereClauses.push('m.project_id IS NULL');
+      } else if (filter.includeGlobalPersonal === true) {
+        params.push(filter.projectId);
+        whereClauses.push("(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL))");
+      } else {
+        params.push(filter.projectId);
+        whereClauses.push('m.project_id = ?');
+      }
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    try {
+      const countRows = this.db
+        .prepare(
+          `SELECT a.action AS action, COUNT(*) AS cnt
+           FROM memory_review_audit AS a
+           INNER JOIN memory_items AS m ON m.id = a.item_id
+           WHERE ${whereSql}
+           GROUP BY a.action`,
+        )
+        .all(...params) as Array<{ action: string; cnt: number }>;
+
+      let approved = 0;
+      let rejected = 0;
+      let conflictContested = 0;
+      let resolveContested = 0;
+      for (const row of countRows) {
+        const count = Number(row.cnt) || 0;
+        if (row.action === 'approve') approved = count;
+        else if (row.action === 'reject') rejected = count;
+        else if (row.action === 'conflict_contested') conflictContested = count;
+        else if (row.action === 'resolve_contested') resolveContested = count;
+      }
+
+      const eventRows = this.db
+        .prepare(
+          `SELECT a.*, m.title AS item_title, m.epistemic_type AS item_epistemic_type
+           FROM memory_review_audit AS a
+           INNER JOIN memory_items AS m ON m.id = a.item_id
+           WHERE ${whereSql}
+           ORDER BY a.created_at DESC, a.id DESC
+           LIMIT ?`,
+        )
+        .all(...params, limit) as Array<
+        ReviewAuditEventRow & { item_title: string | null; item_epistemic_type: string | null }
+      >;
+
+      const events: SummaryReviewAuditEntry[] = [];
+      for (const row of eventRows) {
+        const mapped = mapRowToReviewAuditEvent(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        const ev = mapped.value;
+        const epistemic =
+          row.item_epistemic_type === 'observation' ||
+          row.item_epistemic_type === 'proposal' ||
+          row.item_epistemic_type === 'decision' ||
+          row.item_epistemic_type === 'constraint' ||
+          row.item_epistemic_type === 'gotcha'
+            ? row.item_epistemic_type
+            : null;
+        events.push({
+          id: ev.id,
+          item_id: ev.item_id,
+          item_title: row.item_title !== null ? row.item_title.slice(0, 240) : null,
+          epistemic_type: epistemic,
+          action: ev.action,
+          actor_id: ev.actor_id,
+          actor_kind: ev.actor_kind,
+          previous_lifecycle: ev.previous_lifecycle,
+          new_lifecycle: ev.new_lifecycle,
+          reason: ev.reason !== null ? ev.reason.slice(0, 400) : null,
+          created_at: ev.created_at,
+        });
+      }
+
+      return ok({
+        stats: {
+          approved,
+          rejected,
+          conflict_contested: conflictContested,
+          resolve_contested: resolveContested,
+          total: approved + rejected + conflictContested + resolveContested,
+        },
+        events,
+      });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list review audit events in summary window', {
+          cause,
+        }),
+      );
+    }
+  }
+
+  public summarizeMemoryReceiptsInWindow(
+    filter: ReceiptWindowFilter,
+  ): Result<SummaryReceiptStats, StorageError> {
+    const empty: SummaryReceiptStats = {
+      total_receipts: 0,
+      unique_sessions: 0,
+      by_agent: {},
+      avg_token_count: 0,
+      max_token_count: 0,
+    };
+
+    const params: unknown[] = [filter.since, filter.until];
+    const whereClauses: string[] = ['created_at >= ?', 'created_at <= ?'];
+
+    if (filter.repoId !== undefined) {
+      params.push(filter.repoId);
+      whereClauses.push('repo_id = ?');
+    }
+
+    if (filter.allowedRepoIds !== undefined && filter.allowedRepoIds !== null) {
+      if (filter.allowedRepoIds.length === 0) {
+        return ok(empty);
+      }
+      const placeholders = filter.allowedRepoIds.map(() => '?').join(', ');
+      params.push(...filter.allowedRepoIds);
+      whereClauses.push(`repo_id IN (${placeholders})`);
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    try {
+      const agg = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total_receipts,
+             COUNT(DISTINCT session_id) AS unique_sessions,
+             COALESCE(ROUND(AVG(token_count)), 0) AS avg_token_count,
+             COALESCE(MAX(token_count), 0) AS max_token_count
+           FROM memory_receipts
+           WHERE ${whereSql}`,
+        )
+        .get(...params) as
+        | {
+            total_receipts: number;
+            unique_sessions: number;
+            avg_token_count: number;
+            max_token_count: number;
+          }
+        | undefined;
+
+      const agentRows = this.db
+        .prepare(
+          `SELECT agent, COUNT(*) AS cnt
+           FROM memory_receipts
+           WHERE ${whereSql}
+           GROUP BY agent
+           ORDER BY agent ASC`,
+        )
+        .all(...params) as Array<{ agent: string; cnt: number }>;
+
+      const byAgent: Record<string, number> = {};
+      for (const row of agentRows) {
+        byAgent[row.agent] = Number(row.cnt) || 0;
+      }
+
+      return ok({
+        total_receipts: Number(agg?.total_receipts ?? 0),
+        unique_sessions: Number(agg?.unique_sessions ?? 0),
+        by_agent: byAgent,
+        avg_token_count: Math.max(0, Math.round(Number(agg?.avg_token_count ?? 0))),
+        max_token_count: Math.max(0, Math.round(Number(agg?.max_token_count ?? 0))),
+      });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to summarize memory receipts in window', {
+          cause,
+        }),
+      );
     }
   }
 

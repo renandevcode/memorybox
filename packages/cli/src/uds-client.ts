@@ -8,6 +8,7 @@ import {
   CliNotifyAckOutputSchema,
   CliNotifyListOutputSchema,
   CliNotifySendOutputSchema,
+  CliSummaryOutputSchema,
   ContextBootstrapOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
@@ -34,6 +35,8 @@ import {
   type CliNotifyListOutput,
   type CliNotifySendInput,
   type CliNotifySendOutput,
+  type CliSummaryInput,
+  type CliSummaryOutput,
   type ContextBootstrapInput,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -586,6 +589,22 @@ export async function callDaemonContextBootstrap(
     'context_bootstrap',
     params,
     ContextBootstrapOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonCliSummary(
+  socketPath: string,
+  token: string,
+  params: CliSummaryInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliSummaryOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_summary',
+    params,
+    CliSummaryOutputSchema,
     timeoutMs,
   );
 }

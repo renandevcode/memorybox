@@ -119,6 +119,19 @@ export {
   type AuditReceiptListOptions,
 } from './receipt-audit.js';
 export {
+  buildCommitUrl,
+  buildPrUrl,
+  classifyCoAuthor,
+  extractGitEvidence,
+  extractPrRefsFromText,
+  generateLocalSprintSummary,
+  matchApprovedItemsWithCommits,
+  parseCoAuthorsFromBody,
+  parseGitRemoteOrigin,
+  type ExtractGitEvidenceOptions,
+  type LocalSprintSummaryOptions,
+} from './summary/index.js';
+export {
   ContextCompiler,
   DEFAULT_BOOTSTRAP_SECTION_BUDGETS,
   type BootstrapSectionBudgets,

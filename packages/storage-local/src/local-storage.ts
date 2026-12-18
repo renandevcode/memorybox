@@ -9,6 +9,7 @@ import {
   type Result,
   type ReviewAuditEvent,
   type ReviewQueueItem,
+  type SummaryReceiptStats,
   type TeamNotificationRecord,
 } from '@memorybox/core';
 import {
@@ -16,6 +17,8 @@ import {
   type ActiveItemsForLintFilter,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,
+  type ApprovedItemsInWindowFilter,
+  type ApprovedItemsInWindowResult,
   type BootstrapActiveCard,
   type ContestedFilter,
   type EnqueueOutboxInput,
@@ -27,10 +30,13 @@ import {
   type PurgeTenantRecordsReport,
   type ReadAccessFilter,
   type ReceiptAuditAccessFilter,
+  type ReceiptWindowFilter,
   type RecentActiveCardsFilter,
   type RecentMemoryReceiptsFilter,
   type RejectMemoryItemInput,
   type RejectMemoryItemResult,
+  type ReviewAuditWindowFilter,
+  type ReviewAuditWindowResult,
   type ReviewQueueFilter,
   type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
@@ -362,6 +368,24 @@ export class LocalStorage implements LeaseStateRepository {
     filter: TeamNotificationsFilter,
   ): Result<TeamNotificationRecord[], StorageError> {
     return this.db.listTeamNotifications(filter);
+  }
+
+  public listApprovedItemsInWindow(
+    filter: ApprovedItemsInWindowFilter,
+  ): Result<ApprovedItemsInWindowResult, StorageError> {
+    return this.db.listApprovedItemsInWindow(filter);
+  }
+
+  public listReviewAuditEventsInWindow(
+    filter: ReviewAuditWindowFilter,
+  ): Result<ReviewAuditWindowResult, StorageError> {
+    return this.db.listReviewAuditEventsInWindow(filter);
+  }
+
+  public summarizeMemoryReceiptsInWindow(
+    filter: ReceiptWindowFilter,
+  ): Result<SummaryReceiptStats, StorageError> {
+    return this.db.summarizeMemoryReceiptsInWindow(filter);
   }
 
   public close(): void {

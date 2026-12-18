@@ -117,3 +117,5 @@ export {
   type NotificationRoutesOptions,
 } from './routes/notifications.js';
 export { registerReviewRoutes, type ReviewRoutesOptions } from './routes/review.js';
+export { executeTeamSummary } from './summary/service.js';
+export { registerSummaryRoutes, type SummaryRoutesOptions } from './routes/summary.js';

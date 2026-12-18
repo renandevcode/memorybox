@@ -17,6 +17,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerCaptureRoutes } from './routes/capture.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerReviewRoutes } from './routes/review.js';
+import { registerSummaryRoutes } from './routes/summary.js';
 import { registerSyncRoutes } from './routes/sync.js';
 
 export interface SyncHubServerDeps {
@@ -93,6 +94,7 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
   registerAuthRoutes(server);
   registerSyncRoutes(server, { leasePrivateKey, notifyRateLimiter, now });
   registerReviewRoutes(server, { now });
+  registerSummaryRoutes(server, { now });
   registerNotificationRoutes(server, { leasePrivateKey, notifyRateLimiter, now });
   registerCaptureRoutes(server, {
     now,

@@ -5,6 +5,7 @@ import {
   CliNotifyAckInputSchema,
   CliNotifyListInputSchema,
   CliNotifySendInputSchema,
+  CliSummaryInputSchema,
   ContextBootstrapInputSchema,
   LintRepoInputSchema,
   MemoryGetInputSchema,
@@ -42,6 +43,7 @@ import {
   type CliNotifyAckOutput,
   type CliNotifyListOutput,
   type CliNotifySendOutput,
+  type CliSummaryOutput,
   type ClientKind,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
@@ -95,6 +97,7 @@ import {
   type ConstitutionHashProvider,
   type HandoffMetadataProvider,
 } from './repo-context.js';
+import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
 
@@ -251,6 +254,8 @@ export class ToolRouter {
         return this.handleCliNotifyList(session, params);
       case 'cli_notify_ack':
         return this.writeMutex.runExclusive(() => this.handleCliNotifyAck(session, params));
+      case 'cli_summary':
+        return this.handleCliSummary(session, params);
       case 'review_list':
         return this.handleReviewList(session, params);
       case 'review_approve':
@@ -1627,6 +1632,61 @@ export class ToolRouter {
       id: validatedItem.data.id,
       lifecycle: validatedItem.data.lifecycle === 'active' ? 'active' : 'proposed',
       requires_human_approval: validatedItem.data.lifecycle === 'proposed',
+    });
+  }
+
+  private async handleCliSummary(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<CliSummaryOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_summary is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliSummaryInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_summary parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const requestedScopesResult = resolveEffectiveSearchScopes(session, input.scope ?? 'all');
+    if (!requestedScopesResult.ok) {
+      return requestedScopesResult;
+    }
+
+    const resolvedProjectId = input.project_id ?? deriveRepoId(input.repo_path);
+    const projectCheck = assertProjectAllowed(session, resolvedProjectId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const leaseEval = this.evaluateCorporateScopesForRead(session, requestedScopesResult.value);
+
+    return generateLocalSprintSummary({
+      storage: this.storage,
+      repoPath: input.repo_path,
+      since: input.since,
+      until: input.until,
+      projectId: resolvedProjectId,
+      scopes: leaseEval.allowedScopes,
+      tenantId: session.tenant_id,
+      allowedProjectIds: session.allowed_project_ids,
+      includeGlobalPersonal: input.include_global_personal,
+      maxCommits: input.max_commits,
+      limit: input.limit,
+      stale: leaseEval.stale,
+      staleReason: leaseEval.staleReason,
+      staleMessage: leaseEval.staleMessage,
+      now: this.now,
     });
   }
 

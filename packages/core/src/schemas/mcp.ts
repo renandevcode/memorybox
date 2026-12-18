@@ -18,6 +18,15 @@ import {
   TeamNotificationRecordSchema,
 } from './notifications.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema, ProvenanceSchema } from './provenance.js';
+import {
+  GitEvidenceSummarySchema,
+  SUMMARY_MAX_COMMITS,
+  SUMMARY_MAX_LIMIT,
+  SummaryApprovedItemSchema,
+  SummaryReceiptStatsSchema,
+  SummaryReviewAuditEntrySchema,
+  SummaryReviewAuditStatsSchema,
+} from './summary.js';
 
 export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli'] as const;
 export const ClientKindSchema = z.enum(CLIENT_KINDS);
@@ -714,6 +723,39 @@ export const CliNotifyAckOutputSchema = z.object({
 });
 export type CliNotifyAckOutput = z.infer<typeof CliNotifyAckOutputSchema>;
 
+// Daemon sprint evidence summary (internal UDS method for CLI only, never exposed as MCP tool)
+export const CliSummaryInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1),
+    since: IsoUtcDatetimeSchema,
+    until: IsoUtcDatetimeSchema,
+    project_id: z.string().trim().min(1).max(200).optional(),
+    scope: SearchScopeSchema.optional(),
+    include_global_personal: z.boolean().optional().default(true),
+    max_commits: z.number().int().min(1).max(SUMMARY_MAX_COMMITS).optional(),
+    limit: z.number().int().min(1).max(SUMMARY_MAX_LIMIT).optional(),
+  })
+  .strict();
+export type CliSummaryInput = z.infer<typeof CliSummaryInputSchema>;
+
+export const CliSummaryOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  repo_id: z.string().min(1),
+  project_id: z.string().min(1).nullable(),
+  since: IsoUtcDatetimeSchema,
+  until: IsoUtcDatetimeSchema,
+  stale: z.boolean(),
+  stale_reason: StaleReasonSchema.optional(),
+  stale_message: z.string().min(1).optional(),
+  git: GitEvidenceSummarySchema,
+  approved_items: z.array(SummaryApprovedItemSchema),
+  approved_items_truncated: z.boolean(),
+  review_audit_stats: SummaryReviewAuditStatsSchema,
+  review_audit_events: z.array(SummaryReviewAuditEntrySchema),
+  receipt_stats: SummaryReceiptStatsSchema,
+});
+export type CliSummaryOutput = z.infer<typeof CliSummaryOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
@@ -723,6 +765,7 @@ export const DAEMON_METHODS = [
   'cli_notify_send',
   'cli_notify_list',
   'cli_notify_ack',
+  'cli_summary',
   'review_list',
   'review_approve',
   'review_reject',
