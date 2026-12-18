@@ -13,13 +13,17 @@ import {
   SUMMARY_DEFAULT_LIMIT,
   SUMMARY_MAX_LIMIT,
   TeamNotificationRecordSchema,
+  TelemetryEventRecordSchema,
   err,
   formatSecretScanSummary,
   generateUlid,
   ok,
+  sanitizeTelemetryErrorCode,
   scanFieldsForSecrets,
   transitionLifecycle,
   type AgentKind,
+  type ClientKind,
+  type DaemonMethod,
   type EpistemicType,
   type HandoffPacket,
   type MemoryCard,
@@ -37,6 +41,9 @@ import {
   type SummaryReviewAuditStats,
   type SyncOperationType,
   type TeamNotificationRecord,
+  type TelemetryEventRecord,
+  type TelemetryEventType,
+  type TelemetryRevokedCode,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
 import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
@@ -157,6 +164,43 @@ export interface ApprovedItemsInWindowFilter {
   readonly until: string;
   readonly epistemicTypes?: readonly SummaryApprovedEpistemicType[];
   readonly limit?: number;
+}
+
+export interface InsertTelemetryEventInput {
+  readonly id?: string;
+  readonly event_type: TelemetryEventType;
+  readonly method?: DaemonMethod | null;
+  readonly client_kind?: ClientKind | null;
+  readonly agent?: AgentKind | null;
+  readonly ok: boolean;
+  readonly error_code?: string | null;
+  readonly duration_ms?: number | null;
+  readonly token_count?: number | null;
+  readonly receipt_id?: string | null;
+  readonly session_id?: string | null;
+  readonly pushed_accepted?: number | null;
+  readonly pushed_already_processed?: number | null;
+  readonly pushed_conflicts?: number | null;
+  readonly pushed_failed?: number | null;
+  readonly pulled_events?: number | null;
+  readonly revoked_code?: TelemetryRevokedCode | null;
+  readonly created_at?: string;
+}
+
+export interface TelemetryStorageStats {
+  readonly count: number;
+  readonly oldest_event_at: string | null;
+  readonly newest_event_at: string | null;
+}
+
+export interface TelemetryWindowFilter {
+  readonly since: string;
+  readonly until: string;
+}
+
+export interface PruneTelemetryEventsOptions {
+  readonly cutoffIso: string;
+  readonly maxEvents: number;
 }
 
 export interface ApprovedItemsInWindowResult {
@@ -394,6 +438,27 @@ interface MemoryReceiptRow {
   injected_item_ids_json: string;
   token_count: number;
   bootstrap_hash: string;
+  created_at: string;
+}
+
+interface TelemetryEventRow {
+  id: string;
+  event_type: string;
+  method: string | null;
+  client_kind: string | null;
+  agent: string | null;
+  ok: number;
+  error_code: string | null;
+  duration_ms: number | null;
+  token_count: number | null;
+  receipt_id: string | null;
+  session_id: string | null;
+  pushed_accepted: number | null;
+  pushed_already_processed: number | null;
+  pushed_conflicts: number | null;
+  pushed_failed: number | null;
+  pulled_events: number | null;
+  revoked_code: string | null;
   created_at: string;
 }
 
@@ -693,6 +758,41 @@ function mapRowToMemoryReceipt(row: MemoryReceiptRow): Result<MemoryReceipt, Sto
   if (!parsed.success) {
     return err(
       new StorageError('SQLITE_ERROR', `Stored MemoryReceipt "${row.id}" failed validation`, {
+        details: { issues: parsed.error.issues },
+      }),
+    );
+  }
+
+  return ok(parsed.data);
+}
+
+function mapRowToTelemetryEvent(
+  row: TelemetryEventRow,
+): Result<TelemetryEventRecord, StorageError> {
+  const parsed = TelemetryEventRecordSchema.safeParse({
+    id: row.id,
+    event_type: row.event_type,
+    method: row.method ?? null,
+    client_kind: row.client_kind ?? null,
+    agent: row.agent ?? null,
+    ok: row.ok === 1,
+    error_code: row.error_code ?? null,
+    duration_ms: row.duration_ms ?? null,
+    token_count: row.token_count ?? null,
+    receipt_id: row.receipt_id ?? null,
+    session_id: row.session_id ?? null,
+    pushed_accepted: row.pushed_accepted ?? null,
+    pushed_already_processed: row.pushed_already_processed ?? null,
+    pushed_conflicts: row.pushed_conflicts ?? null,
+    pushed_failed: row.pushed_failed ?? null,
+    pulled_events: row.pulled_events ?? null,
+    revoked_code: row.revoked_code ?? null,
+    created_at: row.created_at,
+  });
+
+  if (!parsed.success) {
+    return err(
+      new StorageError('SQLITE_ERROR', `Stored telemetry_event "${row.id}" failed validation`, {
         details: { issues: parsed.error.issues },
       }),
     );
@@ -3606,6 +3706,213 @@ export class LocalDatabase {
         new StorageError('SQLITE_ERROR', 'Failed to summarize memory receipts in window', {
           cause,
         }),
+      );
+    }
+  }
+
+  public insertTelemetryEvent(input: InsertTelemetryEventInput): Result<void, StorageError> {
+    const id = input.id ?? generateUlid();
+    const createdAt = input.created_at ?? new Date().toISOString();
+    const sanitizedErrorCode = sanitizeTelemetryErrorCode(input.error_code);
+    const durationMs =
+      input.duration_ms !== undefined && input.duration_ms !== null
+        ? Math.max(0, Math.round(input.duration_ms * 100) / 100)
+        : null;
+
+    const validated = TelemetryEventRecordSchema.safeParse({
+      id,
+      event_type: input.event_type,
+      method: input.method ?? null,
+      client_kind: input.client_kind ?? null,
+      agent: input.agent ?? null,
+      ok: input.ok,
+      error_code: sanitizedErrorCode,
+      duration_ms: durationMs,
+      token_count: input.token_count ?? null,
+      receipt_id: input.receipt_id ?? null,
+      session_id: input.session_id ?? null,
+      pushed_accepted: input.pushed_accepted ?? null,
+      pushed_already_processed: input.pushed_already_processed ?? null,
+      pushed_conflicts: input.pushed_conflicts ?? null,
+      pushed_failed: input.pushed_failed ?? null,
+      pulled_events: input.pulled_events ?? null,
+      revoked_code: input.revoked_code ?? null,
+      created_at: createdAt,
+    });
+
+    if (!validated.success) {
+      return err(
+        new StorageError('INVALID_QUERY', 'Telemetry event failed schema validation', {
+          details: { issues: validated.error.issues },
+        }),
+      );
+    }
+
+    const row = validated.data;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO telemetry_events (
+            id, event_type, method, client_kind, agent, ok, error_code,
+            duration_ms, token_count, receipt_id, session_id,
+            pushed_accepted, pushed_already_processed, pushed_conflicts,
+            pushed_failed, pulled_events, revoked_code, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.id,
+          row.event_type,
+          row.method,
+          row.client_kind,
+          row.agent,
+          row.ok ? 1 : 0,
+          row.error_code,
+          row.duration_ms,
+          row.token_count,
+          row.receipt_id,
+          row.session_id,
+          row.pushed_accepted,
+          row.pushed_already_processed,
+          row.pushed_conflicts,
+          row.pushed_failed,
+          row.pulled_events,
+          row.revoked_code,
+          row.created_at,
+        );
+      return ok(undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to insert telemetry event', { cause }));
+    }
+  }
+
+  public pruneTelemetryEvents(options: PruneTelemetryEventsOptions): Result<number, StorageError> {
+    const maxEvents = Math.max(0, Math.floor(options.maxEvents));
+    try {
+      const tx = this.db.transaction(() => {
+        const deletedByAge = this.db
+          .prepare('DELETE FROM telemetry_events WHERE created_at < ?')
+          .run(options.cutoffIso).changes;
+
+        const deletedByCap = this.db
+          .prepare(
+            `DELETE FROM telemetry_events
+             WHERE id NOT IN (
+               SELECT id FROM telemetry_events
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?
+             )`,
+          )
+          .run(maxEvents).changes;
+
+        return deletedByAge + deletedByCap;
+      });
+      return ok(tx());
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to prune telemetry events', { cause }));
+    }
+  }
+
+  public clearTelemetryEvents(): Result<number, StorageError> {
+    try {
+      const info = this.db.prepare('DELETE FROM telemetry_events').run();
+      return ok(info.changes);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to clear telemetry events', { cause }));
+    }
+  }
+
+  public getTelemetryStorageStats(): Result<TelemetryStorageStats, StorageError> {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS cnt,
+             MIN(created_at) AS oldest_event_at,
+             MAX(created_at) AS newest_event_at
+           FROM telemetry_events`,
+        )
+        .get() as
+        | {
+            cnt: number;
+            oldest_event_at: string | null;
+            newest_event_at: string | null;
+          }
+        | undefined;
+
+      return ok({
+        count: Number(row?.cnt ?? 0),
+        oldest_event_at: row?.oldest_event_at ?? null,
+        newest_event_at: row?.newest_event_at ?? null,
+      });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to query telemetry storage stats', { cause }),
+      );
+    }
+  }
+
+  public listTelemetryEventsInWindow(
+    filter: TelemetryWindowFilter,
+  ): Result<TelemetryEventRecord[], StorageError> {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT *
+           FROM telemetry_events
+           WHERE created_at >= ? AND created_at <= ?
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(filter.since, filter.until) as TelemetryEventRow[];
+
+      const events: TelemetryEventRecord[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToTelemetryEvent(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        events.push(mapped.value);
+      }
+      return ok(events);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list telemetry events in window', { cause }),
+      );
+    }
+  }
+
+  public getMemoryReceiptsByIds(ids: readonly string[]): Result<MemoryReceipt[], StorageError> {
+    const uniqueIds = [...new Set(ids.filter((id) => id.trim().length > 0))];
+    if (uniqueIds.length === 0) {
+      return ok([]);
+    }
+
+    const CHUNK_SIZE = 400;
+    const receipts: MemoryReceipt[] = [];
+    try {
+      for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.db
+          .prepare(
+            `SELECT *
+             FROM memory_receipts
+             WHERE id IN (${placeholders})
+             ORDER BY created_at ASC, id ASC`,
+          )
+          .all(...chunk) as MemoryReceiptRow[];
+
+        for (const row of rows) {
+          const mapped = mapRowToMemoryReceipt(row);
+          if (!mapped.ok) {
+            return mapped;
+          }
+          receipts.push(mapped.value);
+        }
+      }
+      return ok(receipts);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to load memory receipts by IDs', { cause }),
       );
     }
   }

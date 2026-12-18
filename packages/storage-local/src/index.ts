@@ -32,10 +32,12 @@ export {
   type ContestedFilter,
   type EnqueueOutboxInput,
   type IndexedPersonalEntry,
+  type InsertTelemetryEventInput,
   type InvalidatedItemsFilter,
   type InvalidatedLifecycle,
   type InvalidatedMemoryRef,
   type MemorySearchQuery,
+  type PruneTelemetryEventsOptions,
   type PurgeTenantRecordsOptions,
   type PurgeTenantRecordsReport,
   type ReadAccessFilter,
@@ -53,6 +55,8 @@ export {
   type SyncOutboxRecord,
   type SyncOutboxStatus,
   type TeamNotificationsFilter,
+  type TelemetryStorageStats,
+  type TelemetryWindowFilter,
   type UpdateOutboxStatusOptions,
 } from './db.js';
 export {

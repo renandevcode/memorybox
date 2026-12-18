@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import type { ClientKind, LeaseStatusSummary } from '@memorybox/core';
-import { loadSyncConfig } from '@memorybox/daemon';
+import { loadSyncConfig, loadTelemetryConfig } from '@memorybox/daemon';
 import {
   LocalStorage,
   PersonalVault,
@@ -793,6 +793,52 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
         file_keystore_opt_in: fileKeyStoreActive,
         keystore_backend: keystoreBackend,
         leases: leaseSummaries,
+      },
+    });
+  }
+
+  // 9. Local opt-in telemetry status (100% local, zero phone-home)
+  if (daemonStatus.running && daemonStatus.health !== null) {
+    const enabled = daemonStatus.health.telemetry_enabled === true;
+    const warning = daemonStatus.health.telemetry_config_warning ?? null;
+    checks.push({
+      id: 'local_telemetry',
+      label: 'Local telemetry',
+      status: warning !== null ? 'warn' : 'pass',
+      message:
+        warning !== null
+          ? `disabled (${warning})`
+          : enabled
+            ? 'enabled (local-only, zero phone-home)'
+            : 'disabled (opt-in; run "mb telemetry enable" to collect local metrics)',
+      details: {
+        mode: 'daemon-uds',
+        enabled,
+        local_only: true,
+        phone_home: false,
+        config_path: daemonPaths.telemetryConfigPath,
+        warning,
+      },
+    });
+  } else {
+    const telemetryLoaded = await loadTelemetryConfig(daemonPaths.telemetryConfigPath);
+    checks.push({
+      id: 'local_telemetry',
+      label: 'Local telemetry',
+      status: telemetryLoaded.warning !== null ? 'warn' : 'pass',
+      message:
+        telemetryLoaded.warning !== null
+          ? `disabled (${telemetryLoaded.warning})`
+          : telemetryLoaded.config.enabled
+            ? `enabled (local-only, zero phone-home; retention=${telemetryLoaded.config.retention_days}d, max=${telemetryLoaded.config.max_events})`
+            : 'disabled (opt-in; run "mb telemetry enable" to collect local metrics)',
+      details: {
+        mode: 'offline',
+        enabled: telemetryLoaded.config.enabled,
+        local_only: true,
+        phone_home: false,
+        config_path: telemetryLoaded.configPath,
+        warning: telemetryLoaded.warning,
       },
     });
   }

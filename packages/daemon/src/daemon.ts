@@ -14,6 +14,7 @@ import { FileTokenStore, type TokenStore } from './auth/token-store.js';
 import { DaemonError } from './errors.js';
 import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
 import { SyncClient, type SyncFetchFn } from './sync/index.js';
+import { LocalTelemetryService, TELEMETRY_CONFIG_FILENAME } from './telemetry/index.js';
 import { ToolRouter } from './tool-router.js';
 import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
 
@@ -28,6 +29,7 @@ export interface DaemonPaths {
   readonly logFilePath: string;
   readonly backupsDir: string;
   readonly cacheDir: string;
+  readonly telemetryConfigPath: string;
 }
 
 export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
@@ -44,6 +46,7 @@ export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
     logFilePath: path.join(runDir, 'daemon.log'),
     backupsDir: path.join(resolvedBase, 'backups'),
     cacheDir: path.join(resolvedBase, 'cache'),
+    telemetryConfigPath: path.join(resolvedBase, TELEMETRY_CONFIG_FILENAME),
   };
 }
 
@@ -52,6 +55,7 @@ export interface MemoryBoxDaemonOptions {
   readonly dbPath: string;
   readonly socketPath: string;
   readonly cacheDir?: string;
+  readonly telemetryConfigPath?: string;
   readonly tokenStore?: TokenStore;
   readonly tokenStorePath?: string;
   readonly dekKeyStore?: DekKeyStore;
@@ -74,9 +78,11 @@ export class MemoryBoxDaemon {
   public readonly corporateCache: CorporateCache;
   private readonly options: MemoryBoxDaemonOptions;
   private readonly fileKeyStoreOptIn: boolean;
+  private readonly telemetryConfigPath: string;
   private storage: LocalStorage | null = null;
   private udsServer: UdsServer | null = null;
   private toolRouter: ToolRouter | null = null;
+  private telemetryService: LocalTelemetryService | null = null;
   private startedAtMs = 0;
 
   public constructor(options: MemoryBoxDaemonOptions) {
@@ -93,6 +99,8 @@ export class MemoryBoxDaemon {
 
     const baseDir = path.dirname(path.resolve(options.dbPath));
     const cacheDir = options.cacheDir ?? path.join(baseDir, 'cache');
+    this.telemetryConfigPath =
+      options.telemetryConfigPath ?? path.join(baseDir, TELEMETRY_CONFIG_FILENAME);
     const keysDir = path.join(path.dirname(this.socketPath), 'keys');
     this.fileKeyStoreOptIn = options.allowFileKeyStore ?? isFileKeyStoreOptIn(process.env);
 
@@ -111,6 +119,10 @@ export class MemoryBoxDaemon {
 
   public getStorage(): LocalStorage | null {
     return this.storage;
+  }
+
+  public getTelemetryService(): LocalTelemetryService | null {
+    return this.telemetryService;
   }
 
   public async start(): Promise<Result<void, DaemonError>> {
@@ -146,6 +158,13 @@ export class MemoryBoxDaemon {
       fetchFn: this.options.syncFetch,
       now: nowFn,
     });
+    const telemetryService = new LocalTelemetryService({
+      storage: storageResult.value,
+      configPath: this.telemetryConfigPath,
+      now: nowFn,
+    });
+    await telemetryService.initialize();
+    this.telemetryService = telemetryService;
 
     this.toolRouter = new ToolRouter({
       storage: storageResult.value,
@@ -158,6 +177,7 @@ export class MemoryBoxDaemon {
       corporateCache: this.corporateCache,
       leaseGuard,
       syncClient,
+      telemetryService,
       hubPublicKeyPem: this.options.hubPublicKeyPem ?? null,
       defaultTenantId: this.options.defaultTenantId ?? null,
       defaultDeviceId: this.options.defaultDeviceId ?? null,
@@ -189,6 +209,7 @@ export class MemoryBoxDaemon {
     this.udsServer = null;
     this.storage = null;
     this.toolRouter = null;
+    this.telemetryService = null;
 
     if (server !== null) {
       await server.stop();

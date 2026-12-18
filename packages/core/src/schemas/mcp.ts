@@ -239,6 +239,8 @@ export const DaemonHealthOutputSchema = z.object({
   leases: z.array(LeaseStatusSummarySchema).optional(),
   keystore_backend: z.string().min(1).optional(),
   file_keystore_opt_in: z.boolean().optional(),
+  telemetry_enabled: z.boolean().optional(),
+  telemetry_config_warning: z.string().min(1).nullable().optional(),
 });
 export type DaemonHealthOutput = z.infer<typeof DaemonHealthOutputSchema>;
 
@@ -776,6 +778,10 @@ export const DAEMON_METHODS = [
   'receipt_get',
   'lint_repo',
   'sync_run',
+  'telemetry_status',
+  'telemetry_set',
+  'telemetry_reset',
+  'metrics_summary',
   'context_bootstrap',
   'memory_search',
   'memory_get',

@@ -13,6 +13,7 @@ import {
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
   LintRepoOutputSchema,
+  MetricsSummaryOutputSchema,
   ReceiptGetOutputSchema,
   ReceiptListOutputSchema,
   ReindexOutputSchema,
@@ -23,6 +24,9 @@ import {
   SessionTaintOutputSchema,
   SessionUntaintOutputSchema,
   SyncRunOutputSchema,
+  TelemetryResetOutputSchema,
+  TelemetrySetOutputSchema,
+  TelemetryStatusOutputSchema,
   err,
   ok,
   type CliHandoffInput,
@@ -44,6 +48,8 @@ import {
   type DaemonRequest,
   type LintRepoInput,
   type LintRepoOutput,
+  type MetricsSummaryInput,
+  type MetricsSummaryOutput,
   type ReceiptGetInput,
   type ReceiptGetOutput,
   type ReceiptListInput,
@@ -65,6 +71,10 @@ import {
   type SessionUntaintOutput,
   type SyncRunInput,
   type SyncRunOutput,
+  type TelemetryResetOutput,
+  type TelemetrySetInput,
+  type TelemetrySetOutput,
+  type TelemetryStatusOutput,
 } from '@memorybox/core';
 import type { ZodType, ZodTypeDef } from 'zod';
 
@@ -605,6 +615,68 @@ export async function callDaemonCliSummary(
     'cli_summary',
     params,
     CliSummaryOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonTelemetryStatus(
+  socketPath: string,
+  token: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<TelemetryStatusOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'telemetry_status',
+    {},
+    TelemetryStatusOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonTelemetrySet(
+  socketPath: string,
+  token: string,
+  params: TelemetrySetInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<TelemetrySetOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'telemetry_set',
+    params,
+    TelemetrySetOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonTelemetryReset(
+  socketPath: string,
+  token: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<TelemetryResetOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'telemetry_reset',
+    {},
+    TelemetryResetOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonMetricsSummary(
+  socketPath: string,
+  token: string,
+  params: MetricsSummaryInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<MetricsSummaryOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'metrics_summary',
+    params,
+    MetricsSummaryOutputSchema,
     timeoutMs,
   );
 }

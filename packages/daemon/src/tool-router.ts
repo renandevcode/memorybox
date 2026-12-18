@@ -1,4 +1,5 @@
 import type { KeyObject } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import {
   CliHandoffInputSchema,
   CliNoteInputSchema,
@@ -13,6 +14,7 @@ import {
   MemoryItemSchema,
   MemoryProposeInputSchema,
   MemorySearchInputSchema,
+  MetricsSummaryInputSchema,
   ReceiptGetInputSchema,
   ReceiptListInputSchema,
   ReindexInputSchema,
@@ -25,6 +27,7 @@ import {
   SyncRunInputSchema,
   TEAM_NOTIFY_DEFAULT_TTL_MS,
   TEAM_NOTIFY_MAX_TTL_MS,
+  TelemetrySetInputSchema,
   computeMemoryContentHash,
   deriveNoteSummary,
   deriveNoteTitle,
@@ -54,6 +57,7 @@ import {
   type MemoryItem,
   type MemoryProposeOutput,
   type MemorySearchOutput,
+  type MetricsSummaryOutput,
   type ReceiptGetOutput,
   type ReceiptListOutput,
   type ReindexOutput,
@@ -70,6 +74,9 @@ import {
   type StaleReason,
   type SyncRunOutput,
   type TeamNotificationCard,
+  type TelemetryResetOutput,
+  type TelemetrySetOutput,
+  type TelemetryStatusOutput,
 } from '@memorybox/core';
 import {
   LeaseGuard,
@@ -99,6 +106,7 @@ import {
 } from './repo-context.js';
 import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
+import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
 
 function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
@@ -160,6 +168,7 @@ export interface ToolRouterOptions {
   readonly corporateCache?: CorporateCache;
   readonly leaseGuard?: LeaseGuard;
   readonly syncClient?: SyncClient;
+  readonly telemetryService?: LocalTelemetryService;
   readonly hubPublicKeyPem?: string | null;
   readonly defaultTenantId?: string | null;
   readonly defaultDeviceId?: string | null;
@@ -178,6 +187,7 @@ export class ToolRouter {
   private readonly corporateCache?: CorporateCache;
   private readonly leaseGuard: LeaseGuard;
   private readonly syncClient?: SyncClient;
+  private readonly telemetryService?: LocalTelemetryService;
   private readonly hubPublicKey: KeyObject | null;
   private readonly defaultTenantId: string | null;
   private readonly defaultDeviceId: string | null;
@@ -213,6 +223,7 @@ export class ToolRouter {
         now: this.now,
       });
     this.syncClient = options.syncClient;
+    this.telemetryService = options.telemetryService;
     this.defaultTenantId = options.defaultTenantId ?? null;
     this.defaultDeviceId = options.defaultDeviceId ?? null;
     this.fileKeyStoreOptIn = options.fileKeyStoreOptIn ?? false;
@@ -235,6 +246,24 @@ export class ToolRouter {
   }
 
   public async dispatch(
+    session: SessionRecord,
+    method: DaemonMethod,
+    params: unknown,
+  ): Promise<Result<unknown, DaemonError>> {
+    const startedAt = performance.now();
+    const result = await this.dispatchInternal(session, method, params);
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    this.telemetryService?.recordDaemonRpc({
+      method,
+      clientKind: session.client_kind,
+      durationMs,
+      ok: result.ok,
+      errorCode: result.ok ? null : result.error.code,
+    });
+    return result;
+  }
+
+  private async dispatchInternal(
     session: SessionRecord,
     method: DaemonMethod,
     params: unknown,
@@ -280,6 +309,16 @@ export class ToolRouter {
         return this.handleLintRepo(session, params);
       case 'sync_run':
         return this.writeMutex.runExclusive(() => this.handleSyncRun(session, params));
+      case 'telemetry_status':
+        return this.handleTelemetryStatus(session);
+      case 'telemetry_set':
+        return this.writeMutex.runExclusive(() => this.handleTelemetrySet(session, params));
+      case 'telemetry_reset':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(this.handleTelemetryReset(session)),
+        );
+      case 'metrics_summary':
+        return this.handleMetricsSummary(session, params);
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -306,6 +345,12 @@ export class ToolRouter {
         ? { keystore_backend: this.corporateCache.keyStore.backendName }
         : {}),
       file_keystore_opt_in: this.fileKeyStoreOptIn,
+      ...(this.telemetryService !== undefined
+        ? {
+            telemetry_enabled: this.telemetryService.isEnabled(),
+            telemetry_config_warning: this.telemetryService.getConfigWarning(),
+          }
+        : {}),
     };
   }
 
@@ -396,7 +441,7 @@ export class ToolRouter {
       return deviceIdResult;
     }
 
-    return this.syncClient.sync({
+    const syncResult = await this.syncClient.sync({
       tenantId,
       userId: session.user_id,
       deviceId: deviceIdResult.value,
@@ -405,6 +450,10 @@ export class ToolRouter {
       pullLimit: parsed.data.pull_limit,
       maxPullPages: parsed.data.max_pull_pages,
     });
+    if (syncResult.ok) {
+      this.telemetryService?.recordSyncRun(syncResult.value);
+    }
+    return syncResult;
   }
 
   private async handleReindex(
@@ -1093,6 +1142,7 @@ export class ToolRouter {
     session: SessionRecord,
     params: unknown,
   ): Promise<Result<ContextBootstrapOutput, DaemonError>> {
+    const bootstrapStartedAt = performance.now();
     const parsed = ContextBootstrapInputSchema.safeParse(params);
     if (!parsed.success) {
       return err(
@@ -1139,13 +1189,23 @@ export class ToolRouter {
           }
         : undefined;
 
-      return this.contextCompiler.compile(
+      const compiled = await this.contextCompiler.compile(
         session,
         agentCheck.value,
         parsed.data,
         handoffResult.value,
         corporateLeaseBlocked,
       );
+      if (compiled.ok) {
+        this.telemetryService?.recordBootstrap({
+          agent: agentCheck.value,
+          tokenCount: compiled.value.token_estimate,
+          durationMs: Math.max(0, performance.now() - bootstrapStartedAt),
+          receiptId: compiled.value.receipt_id,
+          sessionId: session.token_id,
+        });
+      }
+      return compiled;
     });
   }
 
@@ -2469,5 +2529,97 @@ export class ToolRouter {
       outbox_operation_id: outboxOperationId,
       queued_for_sync: outboxOperationId !== null,
     });
+  }
+
+  private handleTelemetryStatus(
+    session: SessionRecord,
+  ): Result<TelemetryStatusOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `telemetry_status is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+    if (this.telemetryService === undefined) {
+      return err(
+        new DaemonError('INTERNAL_ERROR', 'Telemetry service is not initialized on this Daemon'),
+      );
+    }
+    return this.telemetryService.getStatus();
+  }
+
+  private async handleTelemetrySet(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<TelemetrySetOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `telemetry_set is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+    if (this.telemetryService === undefined) {
+      return err(
+        new DaemonError('INTERNAL_ERROR', 'Telemetry service is not initialized on this Daemon'),
+      );
+    }
+    const parsed = TelemetrySetInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid telemetry_set parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+    return this.telemetryService.setConfig(parsed.data);
+  }
+
+  private handleTelemetryReset(session: SessionRecord): Result<TelemetryResetOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `telemetry_reset is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+    if (this.telemetryService === undefined) {
+      return err(
+        new DaemonError('INTERNAL_ERROR', 'Telemetry service is not initialized on this Daemon'),
+      );
+    }
+    return this.telemetryService.reset();
+  }
+
+  private handleMetricsSummary(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<MetricsSummaryOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `metrics_summary is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+    if (this.telemetryService === undefined) {
+      return err(
+        new DaemonError('INTERNAL_ERROR', 'Telemetry service is not initialized on this Daemon'),
+      );
+    }
+    const parsed = MetricsSummaryInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid metrics_summary parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+    return this.telemetryService.getMetricsSummary(parsed.data);
   }
 }

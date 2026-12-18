@@ -148,4 +148,31 @@ CREATE TABLE IF NOT EXISTS team_notifications (
 
 CREATE INDEX IF NOT EXISTS idx_local_notifications_pending
   ON team_notifications (tenant_id, to_principal_id, acked_at, expires_at, urgent DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+  id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL CHECK (event_type IN ('daemon_rpc', 'bootstrap', 'sync_run')),
+  method TEXT,
+  client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli')),
+  agent TEXT CHECK (agent IS NULL OR agent IN ('claude-code', 'codex', 'antigravity')),
+  ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0, 1)),
+  error_code TEXT,
+  duration_ms REAL,
+  token_count INTEGER,
+  receipt_id TEXT,
+  session_id TEXT,
+  pushed_accepted INTEGER,
+  pushed_already_processed INTEGER,
+  pushed_conflicts INTEGER,
+  pushed_failed INTEGER,
+  pulled_events INTEGER,
+  revoked_code TEXT CHECK (revoked_code IS NULL OR revoked_code IN ('LEASE_REVOKED', 'UNAUTHORIZED_REVOKED')),
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_type_created
+  ON telemetry_events (event_type, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_created
+  ON telemetry_events (created_at DESC);
 `;

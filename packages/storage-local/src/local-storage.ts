@@ -11,6 +11,7 @@ import {
   type ReviewQueueItem,
   type SummaryReceiptStats,
   type TeamNotificationRecord,
+  type TelemetryEventRecord,
 } from '@memorybox/core';
 import {
   LocalDatabase,
@@ -23,9 +24,11 @@ import {
   type ContestedFilter,
   type EnqueueOutboxInput,
   type IndexedPersonalEntry,
+  type InsertTelemetryEventInput,
   type InvalidatedItemsFilter,
   type InvalidatedMemoryRef,
   type MemorySearchQuery,
+  type PruneTelemetryEventsOptions,
   type PurgeTenantRecordsOptions,
   type PurgeTenantRecordsReport,
   type ReadAccessFilter,
@@ -43,6 +46,8 @@ import {
   type SyncOutboxRecord,
   type SyncOutboxStatus,
   type TeamNotificationsFilter,
+  type TelemetryStorageStats,
+  type TelemetryWindowFilter,
   type UpdateOutboxStatusOptions,
 } from './db.js';
 import { StorageError, type StorageErrorCode } from './errors.js';
@@ -386,6 +391,32 @@ export class LocalStorage implements LeaseStateRepository {
     filter: ReceiptWindowFilter,
   ): Result<SummaryReceiptStats, StorageError> {
     return this.db.summarizeMemoryReceiptsInWindow(filter);
+  }
+
+  public insertTelemetryEvent(input: InsertTelemetryEventInput): Result<void, StorageError> {
+    return this.db.insertTelemetryEvent(input);
+  }
+
+  public pruneTelemetryEvents(options: PruneTelemetryEventsOptions): Result<number, StorageError> {
+    return this.db.pruneTelemetryEvents(options);
+  }
+
+  public clearTelemetryEvents(): Result<number, StorageError> {
+    return this.db.clearTelemetryEvents();
+  }
+
+  public getTelemetryStorageStats(): Result<TelemetryStorageStats, StorageError> {
+    return this.db.getTelemetryStorageStats();
+  }
+
+  public listTelemetryEventsInWindow(
+    filter: TelemetryWindowFilter,
+  ): Result<TelemetryEventRecord[], StorageError> {
+    return this.db.listTelemetryEventsInWindow(filter);
+  }
+
+  public getMemoryReceiptsByIds(ids: readonly string[]): Result<MemoryReceipt[], StorageError> {
+    return this.db.getMemoryReceiptsByIds(ids);
   }
 
   public close(): void {

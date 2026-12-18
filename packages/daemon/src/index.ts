@@ -152,6 +152,20 @@ export {
   type SyncFetchFn,
   type SyncRunRequest,
 } from './sync/index.js';
+export {
+  LocalTelemetryService,
+  TELEMETRY_CONFIG_FILENAME,
+  TELEMETRY_EXCLUDED_RPC_METHODS,
+  computeMetricsSummary,
+  createDefaultTelemetryConfig,
+  loadTelemetryConfig,
+  saveTelemetryConfigAtomic,
+  type ComputeMetricsSummaryOptions,
+  type LoadedTelemetryConfig,
+  type LocalTelemetryServiceOptions,
+  type RecordBootstrapInput,
+  type RecordDaemonRpcInput,
+} from './telemetry/index.js';
 export { ToolRouter, type ToolRouterOptions } from './tool-router.js';
 export {
   MAX_UDS_FRAME_BYTES,

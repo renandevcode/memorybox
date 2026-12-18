@@ -6,6 +6,7 @@ import { runHandoffCommand } from './commands/handoff.js';
 import { runHookCommand } from './commands/hook.js';
 import { runInitCommand } from './commands/init.js';
 import { runLintCommand } from './commands/lint.js';
+import { runMetricsCommand } from './commands/metrics.js';
 import { runNoteCommand } from './commands/note.js';
 import { runAckCommand, runNotificationsCommand, runNotifyCommand } from './commands/notify.js';
 import { runReceiptsCommand } from './commands/receipts.js';
@@ -14,6 +15,7 @@ import { runApproveCommand, runRejectCommand, runReviewCommand } from './command
 import { runSessionCommand } from './commands/session.js';
 import { runSummaryCommand } from './commands/summary.js';
 import { runSyncCommand } from './commands/sync.js';
+import { runTelemetryCommand } from './commands/telemetry.js';
 import { runUninstallCommand } from './commands/uninstall.js';
 import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
 
@@ -42,6 +44,8 @@ Commands:
   receipts   Inspect MemoryReceipt audit records persisted by context_bootstrap
   lint       Check active memory items for Git commit drift, expiration, or unsafe paths
   summary    Generate a deterministic evidence-based sprint summary (--since <date>)
+  telemetry  Manage 100% local opt-in telemetry (status | enable | disable | reset)
+  metrics    View local observability metrics (tokens, latency, sync conflicts, reuse)
   session    Inspect or manage session taint state (status | taint | untaint)
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
@@ -119,6 +123,10 @@ export async function runCli(
       return runLintCommand(rest, io);
     case 'summary':
       return runSummaryCommand(rest, io);
+    case 'telemetry':
+      return runTelemetryCommand(rest, io);
+    case 'metrics':
+      return runMetricsCommand(rest, io);
     case 'session':
       return runSessionCommand(rest, io);
     case 'sync':

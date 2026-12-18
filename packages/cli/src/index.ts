@@ -18,6 +18,11 @@ export {
 } from './commands/hook.js';
 export { runInitCommand } from './commands/init.js';
 export { runLintCommand } from './commands/lint.js';
+export {
+  formatMetricsHuman,
+  runMetricsCommand,
+  type RunMetricsCommandOptions,
+} from './commands/metrics.js';
 export { runNoteCommand } from './commands/note.js';
 export { runAckCommand, runNotificationsCommand, runNotifyCommand } from './commands/notify.js';
 export { runReceiptsCommand } from './commands/receipts.js';
@@ -31,6 +36,7 @@ export {
   type SprintSummaryReport,
 } from './commands/summary.js';
 export { runSyncCommand } from './commands/sync.js';
+export { runTelemetryCommand } from './commands/telemetry.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
   ackHubNotification,
@@ -178,6 +184,7 @@ export {
   callDaemonHandoff,
   callDaemonHealth,
   callDaemonLintRepo,
+  callDaemonMetricsSummary,
   callDaemonReceiptGet,
   callDaemonReceiptList,
   callDaemonReindex,
@@ -188,6 +195,9 @@ export {
   callDaemonSessionTaint,
   callDaemonSessionUntaint,
   callDaemonSyncRun,
+  callDaemonTelemetryReset,
+  callDaemonTelemetrySet,
+  callDaemonTelemetryStatus,
   isDaemonSocketActive,
   resolveCliToken,
   type CliUdsError,
