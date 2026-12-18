@@ -3,15 +3,20 @@ import * as fs from 'node:fs/promises';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import {
+  CliHandoffOutputSchema,
   DaemonResponseSchema,
   ReindexOutputSchema,
   err,
   ok,
+  type CliHandoffInput,
+  type CliHandoffOutput,
+  type DaemonMethod,
   type DaemonRequest,
   type ReindexInput,
   type ReindexOutput,
   type Result,
 } from '@memorybox/core';
+import type { ZodType, ZodTypeDef } from 'zod';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -133,17 +138,19 @@ export async function resolveCliToken(
   return readTokenFromFile(options.defaultTokenFile);
 }
 
-export async function callDaemonReindex(
+async function sendDaemonRequest<TOutput>(
   socketPath: string,
   token: string,
-  params: ReindexInput,
+  method: DaemonMethod,
+  params: unknown,
+  outputSchema: ZodType<TOutput, ZodTypeDef, unknown>,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-): Promise<Result<ReindexOutput, CliUdsError>> {
+): Promise<Result<TOutput, CliUdsError>> {
   const requestId = randomUUID();
   const request: DaemonRequest = {
     id: requestId,
     token,
-    method: 'reindex',
+    method,
     params,
   };
 
@@ -151,17 +158,17 @@ export async function callDaemonReindex(
   if (Buffer.byteLength(payload, 'utf8') > MAX_FRAME_BYTES) {
     return err({
       code: 'DAEMON_PROTOCOL_ERROR',
-      message: 'Serialized reindex request exceeds maximum UDS frame size',
+      message: `Serialized ${method} request exceeds maximum UDS frame size`,
     });
   }
 
-  return new Promise<Result<ReindexOutput, CliUdsError>>((resolve) => {
+  return new Promise<Result<TOutput, CliUdsError>>((resolve) => {
     const socket = net.createConnection({ path: socketPath });
     let settled = false;
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
-    const finish = (result: Result<ReindexOutput, CliUdsError>): void => {
+    const finish = (result: Result<TOutput, CliUdsError>): void => {
       if (settled) {
         return;
       }
@@ -175,7 +182,7 @@ export async function callDaemonReindex(
       finish(
         err({
           code: 'DAEMON_TIMEOUT',
-          message: `Daemon reindex request timed out after ${timeoutMs}ms`,
+          message: `Daemon ${method} request timed out after ${timeoutMs}ms`,
         }),
       );
     }, timeoutMs);
@@ -250,12 +257,12 @@ export async function callDaemonReindex(
         return;
       }
 
-      const parsedResult = ReindexOutputSchema.safeParse(parsedEnvelope.data.result);
+      const parsedResult = outputSchema.safeParse(parsedEnvelope.data.result);
       if (!parsedResult.success) {
         finish(
           err({
             code: 'DAEMON_PROTOCOL_ERROR',
-            message: 'Daemon reindex response failed schema validation',
+            message: `Daemon ${method} response failed schema validation`,
           }),
         );
         return;
@@ -282,4 +289,29 @@ export async function callDaemonReindex(
       );
     });
   });
+}
+
+export async function callDaemonReindex(
+  socketPath: string,
+  token: string,
+  params: ReindexInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<ReindexOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'reindex', params, ReindexOutputSchema, timeoutMs);
+}
+
+export async function callDaemonHandoff(
+  socketPath: string,
+  token: string,
+  params: CliHandoffInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliHandoffOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_handoff',
+    params,
+    CliHandoffOutputSchema,
+    timeoutMs,
+  );
 }

@@ -1,4 +1,5 @@
 import { runCompileCommand } from './commands/compile.js';
+import { runHandoffCommand } from './commands/handoff.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
 
@@ -10,6 +11,7 @@ Usage: mb <command> [options]
 
 Commands:
   compile    Compile .memorybox/constitution/*.md into AGENTS.md and CLAUDE.md
+  handoff    Capture or inspect a deterministic passive HandoffPacket via Git
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
 Global Options:
@@ -51,6 +53,8 @@ export async function runCli(
   switch (command) {
     case 'compile':
       return runCompileCommand(rest, io);
+    case 'handoff':
+      return runHandoffCommand(rest, io);
     case 'reindex':
       return runReindexCommand(rest, io);
     default:

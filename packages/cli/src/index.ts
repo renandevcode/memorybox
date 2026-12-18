@@ -1,7 +1,9 @@
 export { CLI_VERSION, createDefaultCliIo, runCli } from './cli.js';
 export { runCompileCommand } from './commands/compile.js';
+export { runHandoffCommand } from './commands/handoff.js';
 export { runReindexCommand } from './commands/reindex.js';
 export {
+  callDaemonHandoff,
   callDaemonReindex,
   isDaemonSocketActive,
   resolveCliToken,

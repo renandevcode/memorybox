@@ -1,11 +1,42 @@
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { computeMemoryContentHash, generateUlid, type MemoryItem } from '@memorybox/core';
-import { MemoryBoxDaemon } from '@memorybox/daemon';
+import { LOCAL_HANDOFF_REL_PATH, MemoryBoxDaemon } from '@memorybox/daemon';
 import { LocalStorage } from '@memorybox/storage-local';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT_FAILURE, EXIT_OK, runCli, type CliIo } from '../src/index.js';
+
+function execGit(cwd: string, args: readonly string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      [...args],
+      {
+        cwd,
+        encoding: 'utf8',
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+      },
+      (error, stdout, stderr) => {
+        if (error !== null) {
+          reject(new Error(`git ${args.join(' ')} failed: ${stderr || error.message}`));
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+async function initTempGitRepo(prefix: string): Promise<string> {
+  const dir = await makeTempDir(prefix);
+  await execGit(dir, ['init', '-b', 'main']);
+  await execGit(dir, ['config', 'user.name', 'MemoryBox CLI Test']);
+  await execGit(dir, ['config', 'user.email', 'cli-test@memorybox.local']);
+  await execGit(dir, ['config', 'commit.gpgsign', 'false']);
+  return dir;
+}
 
 const tempDirs: string[] = [];
 
@@ -296,6 +327,149 @@ describe('mb CLI (compile & reindex)', () => {
         expect(searchRes.value).toHaveLength(1);
         expect(searchRes.value[0]?.id).toBe(item.id);
       }
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('captures and inspects passive handoff via mb handoff (offline and daemon-uds), keeping HANDOFF.local.md excluded in Git', async () => {
+    const baseDir = await makeTempDir('mb-cli-handoff-base-');
+    const repoDir = await initTempGitRepo('mb-cli-handoff-repo-');
+    await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const step = 1;\n', 'utf8');
+    await execGit(repoDir, ['add', 'app.ts']);
+    await execGit(repoDir, ['commit', '-m', 'chore: init']);
+    await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const step = 2;\n', 'utf8');
+
+    const vaultDir = path.join(baseDir, 'personal');
+    const dbPath = path.join(baseDir, 'index.sqlite');
+
+    // 1. Offline capture via mb handoff
+    const offlineCapIo = createBufferIo(repoDir);
+    const offlineCapCode = await runCli(
+      [
+        'handoff',
+        '--repo',
+        repoDir,
+        '--vault',
+        vaultDir,
+        '--db',
+        dbPath,
+        '--from',
+        'claude-code',
+        '--failing-check',
+        'pnpm test: 1 failing spec',
+        '--json',
+      ],
+      offlineCapIo.io,
+    );
+    expect(offlineCapCode).toBe(EXIT_OK);
+
+    const offlinePayload = JSON.parse(offlineCapIo.getStdout()) as {
+      ok: boolean;
+      mode: string;
+      handoff: {
+        source: string;
+        git_exclude_updated: boolean;
+        handoff_file_path: string | null;
+        packet: {
+          id: string;
+          agent_from: string;
+          branch: string;
+          modified_files: string[];
+          failing_checks: string[];
+          checksum: string;
+        } | null;
+      };
+    };
+    expect(offlinePayload.ok).toBe(true);
+    expect(offlinePayload.mode).toBe('offline');
+    expect(offlinePayload.handoff.source).toBe('captured');
+    expect(offlinePayload.handoff.git_exclude_updated).toBe(true);
+    expect(offlinePayload.handoff.handoff_file_path).toBe(
+      path.join(repoDir, LOCAL_HANDOFF_REL_PATH),
+    );
+    expect(offlinePayload.handoff.packet?.agent_from).toBe('claude-code');
+    expect(offlinePayload.handoff.packet?.branch).toBe('main');
+    expect(offlinePayload.handoff.packet?.modified_files).toEqual(['app.ts']);
+    expect(offlinePayload.handoff.packet?.failing_checks).toEqual(['pnpm test: 1 failing spec']);
+
+    const porcelain = await execGit(repoDir, ['status', '--porcelain']);
+    expect(porcelain).not.toContain('HANDOFF.local.md');
+    expect(porcelain).toContain('app.ts');
+
+    // 2. Offline --show inspects the same packet without creating a new one
+    const offlineShowIo = createBufferIo(repoDir);
+    const offlineShowCode = await runCli(
+      ['handoff', '--repo', repoDir, '--vault', vaultDir, '--db', dbPath, '--show', '--json'],
+      offlineShowIo.io,
+    );
+    expect(offlineShowCode).toBe(EXIT_OK);
+    const showPayload = JSON.parse(offlineShowIo.getStdout()) as {
+      ok: boolean;
+      mode: string;
+      handoff: { source: string; packet: { id: string } | null };
+    };
+    expect(showPayload.handoff.source).toBe('existing');
+    expect(showPayload.handoff.packet?.id).toBe(offlinePayload.handoff.packet?.id);
+
+    // 3. With Daemon running on UDS, mb handoff routes via UDS and enforces Invariant 1
+    const runDir = path.join(baseDir, 'run');
+    const socketPath = path.join(runDir, 'daemon.sock');
+    const tokenStorePath = path.join(runDir, 'tokens.json');
+    const daemon = new MemoryBoxDaemon({ vaultDir, dbPath, socketPath, tokenStorePath });
+    expect((await daemon.start()).ok).toBe(true);
+
+    try {
+      const cliTokenIssued = await daemon.tokenStore.issueToken({
+        client_kind: 'cli',
+        user_id: 'dev-cli-handoff',
+        allowed_scopes: ['personal', 'project'],
+      });
+      expect(cliTokenIssued.ok).toBe(true);
+      if (!cliTokenIssued.ok) return;
+
+      // Without CLI token, must refuse direct SQLite access (Invariant 1)
+      const noTokenIo = createBufferIo(repoDir);
+      const noTokenCode = await runCli(
+        ['handoff', '--repo', repoDir, '--base-dir', baseDir],
+        noTokenIo.io,
+      );
+      expect(noTokenCode).toBe(EXIT_FAILURE);
+      expect(noTokenIo.getStderr()).toContain('Invariant 1');
+
+      // With 0600 CLI token file, delegates via UDS
+      const tokenFile = path.join(runDir, 'cli.token');
+      await fs.writeFile(tokenFile, `${cliTokenIssued.value.rawToken}\n`, { mode: 0o600 });
+      await fs.chmod(tokenFile, 0o600);
+
+      const udsIo = createBufferIo(repoDir);
+      const udsCode = await runCli(
+        [
+          'handoff',
+          '--repo',
+          repoDir,
+          '--base-dir',
+          baseDir,
+          '--token-file',
+          tokenFile,
+          '--from',
+          'codex',
+          '--json',
+        ],
+        udsIo.io,
+      );
+      expect(udsCode).toBe(EXIT_OK);
+
+      const udsPayload = JSON.parse(udsIo.getStdout()) as {
+        ok: boolean;
+        mode: string;
+        handoff: { source: string; packet: { agent_from: string; modified_files: string[] } };
+      };
+      expect(udsPayload.ok).toBe(true);
+      expect(udsPayload.mode).toBe('daemon-uds');
+      expect(udsPayload.handoff.source).toBe('captured');
+      expect(udsPayload.handoff.packet.agent_from).toBe('codex');
+      expect(udsPayload.handoff.packet.modified_files).toEqual(['app.ts']);
     } finally {
       await daemon.stop();
     }

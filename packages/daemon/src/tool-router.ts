@@ -1,22 +1,21 @@
 import {
+  CliHandoffInputSchema,
   ContextBootstrapInputSchema,
-  HandoffPacketSchema,
   MemoryGetInputSchema,
   MemoryHandoffInputSchema,
   MemoryItemSchema,
   MemoryProposeInputSchema,
   MemorySearchInputSchema,
   ReindexInputSchema,
-  computeHandoffChecksum,
   computeMemoryContentHash,
   err,
   generateUlid,
   getInitialLifecycle,
   ok,
+  type CliHandoffOutput,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
   type DaemonMethod,
-  type HandoffPacket,
   type MemoryGetOutput,
   type MemoryHandoffOutput,
   type MemoryItem,
@@ -36,8 +35,8 @@ import {
 import type { SessionRecord } from './auth/token-store.js';
 import { ContextCompiler } from './context-compiler.js';
 import { DaemonError } from './errors.js';
+import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/index.js';
 import {
-  DefaultHandoffMetadataProvider,
   deriveRepoId,
   type ConstitutionHashProvider,
   type HandoffMetadataProvider,
@@ -75,7 +74,7 @@ export class ToolRouter {
   private readonly storage: LocalStorage;
   private readonly socketPath: string;
   private readonly startedAtMs: number;
-  private readonly handoffMetadataProvider: HandoffMetadataProvider;
+  private readonly passiveHandoffEngine: PassiveHandoffEngine;
   private readonly contextCompiler: ContextCompiler;
   private readonly writeMutex = new AsyncMutex();
   private readonly lastRepoPathByTokenId = new Map<string, string>();
@@ -84,8 +83,12 @@ export class ToolRouter {
     this.storage = options.storage;
     this.socketPath = options.socketPath;
     this.startedAtMs = options.startedAtMs;
-    this.handoffMetadataProvider =
-      options.handoffMetadataProvider ?? new DefaultHandoffMetadataProvider();
+    const handoffMetadataProvider =
+      options.handoffMetadataProvider ?? new GitHandoffMetadataProvider();
+    this.passiveHandoffEngine = new PassiveHandoffEngine({
+      storage: options.storage,
+      metadataProvider: handoffMetadataProvider,
+    });
     this.contextCompiler = new ContextCompiler({
       storage: options.storage,
       constitutionHashProvider: options.constitutionHashProvider,
@@ -102,6 +105,8 @@ export class ToolRouter {
         return ok(this.handleHealth());
       case 'reindex':
         return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
+      case 'cli_handoff':
+        return this.handleCliHandoff(session, params);
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
       case 'memory_search':
@@ -168,6 +173,73 @@ export class ToolRouter {
     });
   }
 
+  private async handleCliHandoff(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<CliHandoffOutput, DaemonError>> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `cli_handoff is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    const parsed = CliHandoffInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid cli_handoff parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const repoId = deriveRepoId(parsed.data.repo_path);
+    const projectCheck = assertProjectAllowed(session, repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const asOf = new Date().toISOString();
+    if (parsed.data.mode === 'show') {
+      const latest = this.passiveHandoffEngine.getLatest(parsed.data.repo_path);
+      if (!latest.ok) {
+        return latest;
+      }
+      return ok({
+        as_of: asOf,
+        source: latest.value !== null ? 'existing' : 'none',
+        packet: latest.value,
+        handoff_file_path: null,
+        git_exclude_updated: false,
+      });
+    }
+
+    return this.writeMutex.runExclusive(async () => {
+      const captured = await this.passiveHandoffEngine.captureCli({
+        repoPath: parsed.data.repo_path,
+        agentFrom: parsed.data.agent_from,
+        summary: parsed.data.summary,
+        nextSteps: parsed.data.next_steps,
+        openQuestions: parsed.data.open_questions,
+        blockers: parsed.data.blockers,
+        extraFailingChecks: parsed.data.failing_checks,
+        writeFile: parsed.data.write_file ?? true,
+      });
+      if (!captured.ok) {
+        return captured;
+      }
+      return ok({
+        as_of: asOf,
+        source: 'captured' as const,
+        packet: captured.value.packet,
+        handoff_file_path: captured.value.handoffFilePath,
+        git_exclude_updated: captured.value.gitExcludeUpdated,
+      });
+    });
+  }
+
   private async handleContextBootstrap(
     session: SessionRecord,
     params: unknown,
@@ -193,7 +265,27 @@ export class ToolRouter {
     }
 
     this.lastRepoPathByTokenId.set(session.token_id, parsed.data.repo_path);
-    return this.contextCompiler.compile(session, agentCheck.value, parsed.data);
+
+    // Extract live Git metadata outside writeMutex, then serialize passive capture + receipt write.
+    const extracted = await this.passiveHandoffEngine.extractMetadata(parsed.data.repo_path);
+    return this.writeMutex.runExclusive(async () => {
+      const handoffResult = await this.passiveHandoffEngine.commitPassiveForBootstrap(
+        parsed.data.repo_path,
+        repoId,
+        agentCheck.value,
+        extracted,
+      );
+      if (!handoffResult.ok) {
+        return handoffResult;
+      }
+
+      return this.contextCompiler.compile(
+        session,
+        agentCheck.value,
+        parsed.data,
+        handoffResult.value,
+      );
+    });
   }
 
   private handleMemorySearch(
@@ -436,65 +528,28 @@ export class ToolRouter {
       return projectCheck;
     }
 
-    const metadata = await this.handoffMetadataProvider.extract(repoPath);
-    const now = new Date().toISOString();
-    const id = generateUlid();
-    const openQuestions = parsed.data.open_questions ?? [];
-    const blockers = parsed.data.blockers ?? [];
-
-    const checksum = computeHandoffChecksum({
-      repo_id: repoId,
-      agent_from: session.client_kind,
-      branch: metadata.branch,
-      head_sha: metadata.head_sha,
-      diff_stat: metadata.diff_stat,
-      modified_files: metadata.modified_files,
-      failing_checks: metadata.failing_checks,
+    const captured = await this.passiveHandoffEngine.captureExplicit({
+      repoPath,
+      repoId,
+      agentFrom: session.client_kind,
       summary: parsed.data.summary,
-      next_steps: parsed.data.next_steps,
-      open_questions: openQuestions,
-      blockers,
+      nextSteps: parsed.data.next_steps,
+      openQuestions: parsed.data.open_questions ?? [],
+      blockers: parsed.data.blockers ?? [],
+      writeFile: true,
     });
-
-    const packetCandidate: HandoffPacket = {
-      id,
-      repo_id: repoId,
-      agent_from: session.client_kind,
-      branch: metadata.branch,
-      head_sha: metadata.head_sha,
-      diff_stat: metadata.diff_stat,
-      modified_files: [...metadata.modified_files],
-      failing_checks: [...metadata.failing_checks],
-      summary: parsed.data.summary,
-      next_steps: parsed.data.next_steps,
-      open_questions: openQuestions,
-      blockers,
-      checksum,
-      created_at: now,
-    };
-
-    const validatedPacket = HandoffPacketSchema.safeParse(packetCandidate);
-    if (!validatedPacket.success) {
-      return err(
-        new DaemonError('INTERNAL_ERROR', 'Constructed HandoffPacket failed validation', {
-          details: { issues: validatedPacket.error.issues },
-        }),
-      );
-    }
-
-    const saved = this.storage.saveHandoffPacket(validatedPacket.data);
-    if (!saved.ok) {
-      return err(new DaemonError('STORAGE_ERROR', saved.error.message, { cause: saved.error }));
+    if (!captured.ok) {
+      return captured;
     }
 
     return ok({
-      as_of: now,
+      as_of: captured.value.packet.created_at,
       stale: false,
-      id: validatedPacket.data.id,
-      repo_id: validatedPacket.data.repo_id,
-      agent_from: validatedPacket.data.agent_from,
-      checksum: validatedPacket.data.checksum,
-      created_at: validatedPacket.data.created_at,
+      id: captured.value.packet.id,
+      repo_id: captured.value.packet.repo_id,
+      agent_from: captured.value.packet.agent_from,
+      checksum: captured.value.packet.checksum,
+      created_at: captured.value.packet.created_at,
     });
   }
 }

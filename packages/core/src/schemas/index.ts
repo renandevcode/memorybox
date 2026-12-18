@@ -15,6 +15,10 @@ export { HandoffPacketSchema, type HandoffPacket } from './handoff-packet.js';
 export { BOOTSTRAP_MAX_TOKENS, MemoryReceiptSchema, type MemoryReceipt } from './memory-receipt.js';
 export {
   CLIENT_KINDS,
+  CLI_HANDOFF_MODES,
+  CliHandoffInputSchema,
+  CliHandoffModeSchema,
+  CliHandoffOutputSchema,
   ClientKindSchema,
   ContextBootstrapInputSchema,
   ContextBootstrapOutputSchema,
@@ -42,6 +46,9 @@ export {
   StaleReasonSchema,
   TeamNotificationCardSchema,
   type ClientKind,
+  type CliHandoffInput,
+  type CliHandoffMode,
+  type CliHandoffOutput,
   type ContextBootstrapInput,
   type ContextBootstrapOutput,
   type DaemonErrorPayload,

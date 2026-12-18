@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AgentKindSchema, EpistemicTypeSchema, ScopeSchema } from '../enums.js';
 import { ContentHashSchema } from '../hash.js';
 import { UlidSchema } from '../ulid.js';
+import { HandoffPacketSchema } from './handoff-packet.js';
 import { MemoryCardSchema, MemoryItemSchema } from './memory-item.js';
 import { BOOTSTRAP_MAX_TOKENS } from './memory-receipt.js';
 import { CommitShaSchema, IsoUtcDatetimeSchema } from './provenance.js';
@@ -23,11 +24,13 @@ export const HandoffSummarySchema = z.object({
   agent_from: AgentKindSchema,
   branch: z.string().min(1),
   head_sha: CommitShaSchema,
+  diff_stat: z.string().optional(),
   summary: z.string().min(1),
   next_steps: z.array(z.string().min(1)),
   open_questions: z.array(z.string().min(1)),
   blockers: z.array(z.string().min(1)),
   modified_files: z.array(z.string().min(1)),
+  failing_checks: z.array(z.string().min(1)).default([]),
   created_at: IsoUtcDatetimeSchema,
 });
 export type HandoffSummary = z.infer<typeof HandoffSummarySchema>;
@@ -190,10 +193,40 @@ export const ReindexOutputSchema = z.object({
 });
 export type ReindexOutput = z.infer<typeof ReindexOutputSchema>;
 
+// Daemon passive handoff (internal UDS method for CLI only, never exposed as MCP tool)
+export const CLI_HANDOFF_MODES = ['capture', 'show'] as const;
+export const CliHandoffModeSchema = z.enum(CLI_HANDOFF_MODES);
+export type CliHandoffMode = z.infer<typeof CliHandoffModeSchema>;
+
+export const CliHandoffInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1),
+    mode: CliHandoffModeSchema.default('capture'),
+    agent_from: AgentKindSchema.optional(),
+    summary: z.string().trim().min(1).optional(),
+    next_steps: z.array(z.string().trim().min(1)).optional(),
+    open_questions: z.array(z.string().trim().min(1)).optional(),
+    blockers: z.array(z.string().trim().min(1)).optional(),
+    failing_checks: z.array(z.string().trim().min(1)).optional(),
+    write_file: z.boolean().optional(),
+  })
+  .strict();
+export type CliHandoffInput = z.infer<typeof CliHandoffInputSchema>;
+
+export const CliHandoffOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  source: z.enum(['captured', 'existing', 'none']),
+  packet: HandoffPacketSchema.nullable(),
+  handoff_file_path: z.string().min(1).nullable(),
+  git_exclude_updated: z.boolean(),
+});
+export type CliHandoffOutput = z.infer<typeof CliHandoffOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
   'reindex',
+  'cli_handoff',
   'context_bootstrap',
   'memory_search',
   'memory_get',

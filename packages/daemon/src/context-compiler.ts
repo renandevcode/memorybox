@@ -43,14 +43,23 @@ function toCompactHandoffSummary(
     maxOpenQuestions: number;
     maxBlockers: number;
     maxModifiedFiles: number;
+    maxFailingChecks: number;
+    maxDiffStatChars: number;
     itemChars: number;
   },
 ): HandoffSummary {
+  const trimmedDiffStat = packet.diff_stat.trim();
+  const compactDiffStat =
+    limits.maxDiffStatChars > 0 && trimmedDiffStat.length > 0
+      ? truncateText(trimmedDiffStat, limits.maxDiffStatChars)
+      : undefined;
+
   return {
     id: packet.id,
     agent_from: packet.agent_from,
     branch: truncateText(packet.branch, 80),
     head_sha: packet.head_sha,
+    ...(compactDiffStat !== undefined ? { diff_stat: compactDiffStat } : {}),
     summary: truncateText(packet.summary, limits.summaryChars) || 'Handoff recorded',
     next_steps: packet.next_steps
       .slice(0, limits.maxNextSteps)
@@ -68,6 +77,10 @@ function toCompactHandoffSummary(
       .slice(0, limits.maxModifiedFiles)
       .map((s) => truncateText(s, 100))
       .filter((s) => s.length > 0),
+    failing_checks: packet.failing_checks
+      .slice(0, limits.maxFailingChecks)
+      .map((s) => truncateText(s, limits.itemChars))
+      .filter((s) => s.length > 0),
     created_at: packet.created_at,
   };
 }
@@ -83,6 +96,8 @@ function fitHandoffWithinBudget(
       maxOpenQuestions: 4,
       maxBlockers: 4,
       maxModifiedFiles: 10,
+      maxFailingChecks: 4,
+      maxDiffStatChars: 240,
       itemChars: 120,
     },
     {
@@ -91,6 +106,8 @@ function fitHandoffWithinBudget(
       maxOpenQuestions: 2,
       maxBlockers: 2,
       maxModifiedFiles: 6,
+      maxFailingChecks: 3,
+      maxDiffStatChars: 120,
       itemChars: 80,
     },
     {
@@ -99,6 +116,8 @@ function fitHandoffWithinBudget(
       maxOpenQuestions: 1,
       maxBlockers: 1,
       maxModifiedFiles: 3,
+      maxFailingChecks: 2,
+      maxDiffStatChars: 0,
       itemChars: 60,
     },
     {
@@ -107,7 +126,19 @@ function fitHandoffWithinBudget(
       maxOpenQuestions: 0,
       maxBlockers: 0,
       maxModifiedFiles: 0,
+      maxFailingChecks: 1,
+      maxDiffStatChars: 0,
       itemChars: 50,
+    },
+    {
+      summaryChars: 60,
+      maxNextSteps: 0,
+      maxOpenQuestions: 0,
+      maxBlockers: 0,
+      maxModifiedFiles: 0,
+      maxFailingChecks: 0,
+      maxDiffStatChars: 0,
+      itemChars: 40,
     },
   ];
 
@@ -137,6 +168,7 @@ export class ContextCompiler {
     session: SessionRecord,
     agent: AgentKind,
     input: ContextBootstrapInput,
+    resolvedHandoff?: HandoffPacket | null,
   ): Promise<Result<ContextBootstrapOutput, DaemonError>> {
     const asOf = new Date().toISOString();
     const repoId = deriveRepoId(input.repo_path);
@@ -172,13 +204,19 @@ export class ContextCompiler {
       );
     }
 
-    const latestHandoffResult = this.storage.getLatestHandoffPacket(repoId);
-    if (!latestHandoffResult.ok) {
-      return err(
-        new DaemonError('STORAGE_ERROR', latestHandoffResult.error.message, {
-          cause: latestHandoffResult.error,
-        }),
-      );
+    let latestHandoffPacket: HandoffPacket | null;
+    if (resolvedHandoff !== undefined) {
+      latestHandoffPacket = resolvedHandoff;
+    } else {
+      const latestHandoffResult = this.storage.getLatestHandoffPacket(repoId);
+      if (!latestHandoffResult.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', latestHandoffResult.error.message, {
+            cause: latestHandoffResult.error,
+          }),
+        );
+      }
+      latestHandoffPacket = latestHandoffResult.value;
     }
 
     const recentCardsResult = this.storage.listRecentActiveCards({
@@ -225,12 +263,12 @@ export class ContextCompiler {
     }
 
     // Section 2: Compact HandoffSummary from latest HandoffPacket
-    if (latestHandoffResult.value !== null) {
+    if (latestHandoffPacket !== null) {
       const remainingForHandoff = Math.min(
         MAX_HANDOFF_BUDGET,
         Math.max(0, this.maxTokens - estimateJsonTokens(draft)),
       );
-      const compactHandoff = fitHandoffWithinBudget(latestHandoffResult.value, remainingForHandoff);
+      const compactHandoff = fitHandoffWithinBudget(latestHandoffPacket, remainingForHandoff);
       if (compactHandoff !== undefined) {
         const withHandoff: ContextBootstrapOutput = { ...draft, handoff: compactHandoff };
         if (estimateJsonTokens(withHandoff) <= this.maxTokens) {
