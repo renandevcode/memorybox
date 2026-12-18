@@ -16,6 +16,15 @@ export { runSessionCommand } from './commands/session.js';
 export { runSyncCommand } from './commands/sync.js';
 export { runUninstallCommand } from './commands/uninstall.js';
 export {
+  approveTeamReviewItem,
+  fetchTeamReviewQueue,
+  rejectTeamReviewItem,
+  type HubApproveOutcome,
+  type HubReviewClientBaseOptions,
+  type HubReviewClientError,
+  type HubReviewResult,
+} from './hub-review-client.js';
+export {
   BackupManifestEntrySchema,
   BackupManifestSchema,
   CODEX_BEGIN_MARKER,
@@ -41,6 +50,7 @@ export {
   planTokenProvisioning,
   provisionClientTokens,
   readPidFile,
+  readSecureHubTokenFile,
   removeClaudeMcpConfig,
   removeClaudeStopHook,
   removeCodexMcpConfig,
@@ -55,6 +65,8 @@ export {
   resolveDaemonPaths,
   resolveDefaultUserId,
   resolveHomeDir,
+  resolveHubConnection,
+  resolveOptionalHubToken,
   resolveShimBinPath,
   revokeClientTokens,
   sha256Buffer,
@@ -78,10 +90,12 @@ export {
   type ConfigFileKind,
   type DaemonProcessError,
   type DaemonStatusInfo,
+  type HubAuthResult,
   type LoadedBackup,
   type PidFileRecord,
   type PlannedConfigWrite,
   type ProvisionedTokenItem,
+  type ResolvedHubConnection,
   type StartDaemonOptions,
   type StartDaemonResult,
   type StopDaemonResult,

@@ -8,6 +8,7 @@ import type { PgPoolLike } from './db/types.js';
 import { AccessDeniedError, SyncHubConfigError, SyncRequestError } from './errors.js';
 import { registerTenantAuth } from './http/tenant-auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerReviewRoutes } from './routes/review.js';
 import { registerSyncRoutes } from './routes/sync.js';
 
 export interface SyncHubServerDeps {
@@ -55,6 +56,7 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
         code: error.code,
         message: error.message,
         ...(error.findings !== undefined ? { findings: error.findings } : {}),
+        ...(error.details !== undefined ? { details: error.details } : {}),
       });
     }
     const statusCode =
@@ -71,6 +73,7 @@ export function createSyncHubServer(deps: SyncHubServerDeps): FastifyInstance {
 
   registerAuthRoutes(server);
   registerSyncRoutes(server, { leasePrivateKey, now });
+  registerReviewRoutes(server, { now });
 
   server.get('/healthz', async (_request, reply) => {
     return reply.code(200).send({

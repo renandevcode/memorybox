@@ -58,14 +58,18 @@ describePg('Sync Hub PostgreSQL 16 integration', () => {
 
   it('applies migrations with memorybox_migrator and is idempotent on re-run', async () => {
     const first = await runMigrations(migratorPool);
-    expect(first.total).toBe(2);
-    expect(first.applied.length + first.skipped.length).toBe(2);
+    expect(first.total).toBe(3);
+    expect(first.applied.length + first.skipped.length).toBe(3);
 
     const second = await runMigrations(migratorPool);
     expect(second).toEqual({
       applied: [],
-      skipped: ['0001_initial_schema.sql', '0002_rls_and_grants.sql'],
-      total: 2,
+      skipped: [
+        '0001_initial_schema.sql',
+        '0002_rls_and_grants.sql',
+        '0003_review_queue_indexes.sql',
+      ],
+      total: 3,
     });
   });
 

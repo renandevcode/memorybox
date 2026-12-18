@@ -59,6 +59,13 @@ export {
 } from './daemon-process.js';
 export { createUnifiedDiff, type UnifiedDiffOptions } from './diff.js';
 export {
+  readSecureHubTokenFile,
+  resolveHubConnection,
+  resolveOptionalHubToken,
+  type HubAuthResult,
+  type ResolvedHubConnection,
+} from './hub-auth.js';
+export {
   resolveBaseDir,
   resolveClaudeConfigPath,
   resolveClaudeSettingsPath,

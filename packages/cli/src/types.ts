@@ -9,4 +9,6 @@ export interface CliIo {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** Optional fetch override for deterministic CLI HTTP testing. */
+  readonly fetchFn?: typeof fetch;
 }

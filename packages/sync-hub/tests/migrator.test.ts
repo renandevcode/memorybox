@@ -84,6 +84,7 @@ describe('Sync Hub migration runner', () => {
     expect(migrations.map((m) => m.filename)).toEqual([
       '0001_initial_schema.sql',
       '0002_rls_and_grants.sql',
+      '0003_review_queue_indexes.sql',
     ]);
     for (const migration of migrations) {
       expect(migration.checksum).toMatch(/^sha256:[a-f0-9]{64}$/);
@@ -131,19 +132,27 @@ describe('Sync Hub migration runner', () => {
 
     const first = await runMigrations(pool);
     expect(first).toEqual({
-      applied: ['0001_initial_schema.sql', '0002_rls_and_grants.sql'],
+      applied: [
+        '0001_initial_schema.sql',
+        '0002_rls_and_grants.sql',
+        '0003_review_queue_indexes.sql',
+      ],
       skipped: [],
-      total: 2,
+      total: 3,
     });
-    expect(inserted).toHaveLength(2);
+    expect(inserted).toHaveLength(3);
     expect(executed[0]).toContain('pg_advisory_lock');
     expect(executed[executed.length - 1]).toContain('pg_advisory_unlock');
 
     const second = await runMigrations(pool);
     expect(second).toEqual({
       applied: [],
-      skipped: ['0001_initial_schema.sql', '0002_rls_and_grants.sql'],
-      total: 2,
+      skipped: [
+        '0001_initial_schema.sql',
+        '0002_rls_and_grants.sql',
+        '0003_review_queue_indexes.sql',
+      ],
+      total: 3,
     });
   });
 

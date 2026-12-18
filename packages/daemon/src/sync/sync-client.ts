@@ -805,7 +805,15 @@ export class SyncClient {
       return ok(undefined);
     }
 
-    // Forward-compatible handling for future lifecycle events (e.g., Sprint 3.5 approvals/resolutions)
+    if (
+      event.operation_type === 'APPROVE_ITEM' ||
+      event.operation_type === 'RESOLVE_CONTESTED' ||
+      event.operation_type === 'REJECT_ITEM'
+    ) {
+      return this.applyGovernanceEvent(tenantId, event);
+    }
+
+    // Forward-compatible handling for future lifecycle events
     const nextLifecycle = LifecycleSchema.safeParse(event.payload['lifecycle']);
     if (nextLifecycle.success) {
       const existingResult = this.storage.getById(event.entity_id, {
@@ -831,6 +839,161 @@ export class SyncClient {
           return err(
             new DaemonError('STORAGE_ERROR', indexed.error.message, { cause: indexed.error }),
           );
+        }
+      }
+    }
+
+    return ok(undefined);
+  }
+
+  private async applyGovernanceEvent(
+    tenantId: string,
+    event: SyncPullEvent,
+  ): Promise<Result<void, DaemonError>> {
+    const targetLifecycle = event.operation_type === 'REJECT_ITEM' ? 'rejected' : 'active';
+    const replacesId =
+      typeof event.payload['replaces_id'] === 'string' && event.payload['replaces_id'].length > 0
+        ? event.payload['replaces_id']
+        : null;
+
+    const existingResult = this.storage.getById(event.entity_id, {
+      scopes: ['project', 'org'],
+      tenantId,
+      includeInactive: true,
+    });
+    const existing = existingResult.ok ? existingResult.value : null;
+
+    let nextItem: MemoryItem | null = null;
+    if (existing !== null) {
+      const nextTitle =
+        typeof event.payload['title'] === 'string' && event.payload['title'].trim().length > 0
+          ? event.payload['title'].trim()
+          : existing.title;
+      const nextSummary =
+        typeof event.payload['summary'] === 'string' && event.payload['summary'].trim().length > 0
+          ? event.payload['summary'].trim()
+          : existing.summary;
+      const nextBodyMd =
+        typeof event.payload['body_md'] === 'string' && event.payload['body_md'].length > 0
+          ? event.payload['body_md']
+          : existing.body_md;
+      const nextRelatedPaths = Array.isArray(event.payload['related_paths'])
+        ? parseRelatedPaths(event.payload['related_paths'])
+        : existing.related_paths;
+      const nextValidTo =
+        event.payload['valid_to'] === null
+          ? null
+          : typeof event.payload['valid_to'] === 'string'
+            ? event.payload['valid_to']
+            : existing.valid_to;
+      const nextCommitSha =
+        event.payload['commit_sha'] === null
+          ? null
+          : typeof event.payload['commit_sha'] === 'string'
+            ? event.payload['commit_sha']
+            : existing.commit_sha;
+      const nextContentHash =
+        typeof event.payload['content_hash'] === 'string' &&
+        event.payload['content_hash'].startsWith('sha256:')
+          ? event.payload['content_hash']
+          : computeMemoryContentHash({
+              title: nextTitle,
+              summary: nextSummary,
+              body_md: nextBodyMd,
+            });
+
+      const merged: MemoryItem = {
+        ...existing,
+        lifecycle: targetLifecycle,
+        title: nextTitle,
+        summary: nextSummary,
+        body_md: nextBodyMd,
+        related_paths: nextRelatedPaths,
+        valid_to: nextValidTo,
+        commit_sha: nextCommitSha,
+        replaces_id: replacesId ?? existing.replaces_id,
+        version: Math.max(existing.version, event.resulting_version),
+        content_hash: nextContentHash,
+        updated_at: event.created_at,
+      };
+      const validated = MemoryItemSchema.safeParse(merged);
+      nextItem = validated.success ? validated.data : null;
+    } else {
+      const rebuilt = buildItemFromEventPayload(
+        {
+          ...event,
+          payload: {
+            ...event.payload,
+            lifecycle: targetLifecycle,
+          },
+        },
+        event.entity_id,
+        replacesId,
+        event.resulting_version,
+      );
+      nextItem = rebuilt;
+    }
+
+    if (nextItem !== null) {
+      const written = await this.corporateCache.writeItem(tenantId, nextItem);
+      if (!written.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', written.error.message, { cause: written.error }),
+        );
+      }
+      const indexed = this.storage.upsertIndexedItem(nextItem, null);
+      if (!indexed.ok) {
+        return err(
+          new DaemonError('STORAGE_ERROR', indexed.error.message, { cause: indexed.error }),
+        );
+      }
+    }
+
+    // If this approval/resolution superseded a prior item, mark it superseded locally too.
+    const supersededRaw = event.payload['superseded_item'];
+    if (
+      supersededRaw !== null &&
+      typeof supersededRaw === 'object' &&
+      !Array.isArray(supersededRaw)
+    ) {
+      const supRec = supersededRaw as Record<string, unknown>;
+      const supId = typeof supRec['id'] === 'string' ? supRec['id'] : null;
+      if (supId !== null && supId.length > 0) {
+        const supExisting = this.storage.getById(supId, {
+          scopes: ['project', 'org'],
+          tenantId,
+          includeInactive: true,
+        });
+        if (supExisting.ok && supExisting.value !== null) {
+          const supVersion =
+            typeof supRec['version'] === 'number' && Number.isInteger(supRec['version'])
+              ? Math.max(supExisting.value.version, supRec['version'])
+              : supExisting.value.version + 1;
+          const supValidTo =
+            typeof supRec['valid_to'] === 'string' ? supRec['valid_to'] : event.created_at;
+          const updatedTarget: MemoryItem = {
+            ...supExisting.value,
+            lifecycle: 'superseded',
+            valid_to: supValidTo,
+            version: supVersion,
+            updated_at: event.created_at,
+          };
+          const writtenTarget = await this.corporateCache.writeItem(tenantId, updatedTarget);
+          if (!writtenTarget.ok) {
+            return err(
+              new DaemonError('STORAGE_ERROR', writtenTarget.error.message, {
+                cause: writtenTarget.error,
+              }),
+            );
+          }
+          const indexedTarget = this.storage.upsertIndexedItem(updatedTarget, null);
+          if (!indexedTarget.ok) {
+            return err(
+              new DaemonError('STORAGE_ERROR', indexedTarget.error.message, {
+                cause: indexedTarget.error,
+              }),
+            );
+          }
         }
       }
     }

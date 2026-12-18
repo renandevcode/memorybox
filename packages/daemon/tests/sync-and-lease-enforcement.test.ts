@@ -662,4 +662,329 @@ describe('SyncClient (push + pull + 403 revocation crypto-shredding)', () => {
       }
     }
   });
+
+  it('applies pulled governance events (APPROVE_ITEM + superseded_item, RESOLVE_CONTESTED, REJECT_ITEM) into AES-256-GCM cache and SQLite projection', async () => {
+    const baseDir = await makeTempDir('mb-sync-gov-');
+    const repoDir = await makeTempDir('mb-sync-gov-repo-');
+    const storageRes = LocalStorage.open({
+      vaultDir: path.join(baseDir, 'personal'),
+      dbPath: path.join(baseDir, 'index.sqlite'),
+    });
+    expect(storageRes.ok).toBe(true);
+    if (!storageRes.ok) return;
+    const storage = storageRes.value;
+
+    try {
+      const { privatePem, publicPem } = generateHubKeypair();
+      const keyStore = new InMemoryDekKeyStore();
+      const cache = new CorporateCache({
+        cacheRootDir: path.join(baseDir, 'cache'),
+        keyStore,
+      });
+
+      const now = new Date('2026-12-18T15:00:00.000Z');
+      const originalActive = makeItem({
+        scope: 'org',
+        tenant_id: 'ten_acme',
+        project_id: null,
+        lifecycle: 'active',
+        title: 'Legacy caching guideline v1',
+        summary: 'Use in-memory LRU cache',
+        body_md: 'Original caching guideline body.',
+        version: 2,
+      });
+      const replacementProposed = makeItem({
+        scope: 'org',
+        tenant_id: 'ten_acme',
+        project_id: null,
+        lifecycle: 'proposed',
+        replaces_id: originalActive.id,
+        title: 'Modern caching guideline v2',
+        summary: 'Use AES-256-GCM corporate cache',
+        body_md: 'Updated caching guideline body.',
+        version: 1,
+      });
+      const contestedItem = makeItem({
+        scope: 'org',
+        tenant_id: 'ten_acme',
+        project_id: null,
+        lifecycle: 'contested',
+        title: 'Contested retry policy draft',
+        summary: 'Draft before merge',
+        body_md: 'Old contested body.',
+        version: 2,
+      });
+      const rejectedItem = makeItem({
+        scope: 'org',
+        tenant_id: 'ten_acme',
+        project_id: null,
+        lifecycle: 'active',
+        title: 'Unsafe bypass rule',
+        summary: 'Previously active item to be rejected',
+        body_md: 'Should be rejected and flagged in bootstrap delta.',
+        version: 1,
+      });
+
+      for (const itm of [originalActive, replacementProposed, contestedItem, rejectedItem]) {
+        expect((await cache.writeItem('ten_acme', itm)).ok).toBe(true);
+        expect(storage.upsertIndexedItem(itm, null).ok).toBe(true);
+      }
+
+      // Seed an initial valid lease + bootstrap receipt so delta alerts detect [SUPERSEDED] & [REJECTED]
+      const initialLease = signLease(
+        createLeasePayload({
+          tenant_id: 'ten_acme',
+          user_id: 'usr_alice',
+          device_id: 'dev_01',
+          acl_version: 1,
+          issued_at: new Date('2026-12-18T14:00:00.000Z'),
+        }),
+        privatePem,
+      );
+      storage.upsertLeaseState({
+        tenant_id: 'ten_acme',
+        user_id: 'usr_alice',
+        device_id: 'dev_01',
+        acl_version: 1,
+        sync_cursor: 20,
+        lease_issued_at: initialLease.issued_at,
+        lease_expires_at: initialLease.expires_at,
+        last_seen_utc: initialLease.issued_at,
+        lease_signature: initialLease.signature,
+        revoked: 0,
+      });
+
+      const router = new ToolRouter({
+        storage,
+        socketPath: path.join(baseDir, 'run', 'daemon.sock'),
+        startedAtMs: Date.now(),
+        corporateCache: cache,
+        leaseGuard: new LeaseGuard({
+          repository: storage,
+          hubPublicKey: publicPem,
+          now: () => now,
+        }),
+        now: () => now,
+      });
+      const agentSession = makeSession({ client_kind: 'claude-code', tenant_id: 'ten_acme' });
+      const initialBoot = await router.dispatch(agentSession, 'context_bootstrap', {
+        repo_path: repoDir,
+        agent: 'claude-code',
+      });
+      expect(initialBoot.ok).toBe(true);
+      const initialReceiptId = initialBoot.ok
+        ? (initialBoot.value as ContextBootstrapOutput).receipt_id
+        : '';
+
+      const mockFetch: SyncFetchFn = async () => {
+        const renewedLease = signLease(
+          createLeasePayload({
+            tenant_id: 'ten_acme',
+            user_id: 'usr_alice',
+            device_id: 'dev_01',
+            acl_version: 2,
+            issued_at: now,
+          }),
+          privatePem,
+        );
+        const pullResponse: SyncPullResponse = {
+          events: [
+            {
+              server_seq: 21,
+              operation_id: generateUlid(),
+              tenant_id: 'ten_acme',
+              project_id: null,
+              entity_id: replacementProposed.id,
+              actor_id: 'usr_admin',
+              device_id: 'dev_admin',
+              operation_type: 'APPROVE_ITEM',
+              expected_version: 1,
+              resulting_version: 2,
+              payload: {
+                scope: 'org',
+                project_id: null,
+                epistemic_type: 'decision',
+                lifecycle: 'active',
+                origin: 'agent',
+                title: replacementProposed.title,
+                summary: replacementProposed.summary,
+                body_md: replacementProposed.body_md,
+                valid_from: replacementProposed.valid_from,
+                valid_to: null,
+                replaces_id: originalActive.id,
+                related_paths: [],
+                commit_sha: null,
+                content_hash: replacementProposed.content_hash,
+                approved_by: 'usr_admin',
+                approved_at: now.toISOString(),
+                superseded_item: {
+                  id: originalActive.id,
+                  version: 3,
+                  lifecycle: 'superseded',
+                  valid_to: now.toISOString(),
+                },
+              },
+              provenance: { author_id: 'usr_admin', role: 'admin', action: 'APPROVE_ITEM' },
+              created_at: now.toISOString(),
+            },
+            {
+              server_seq: 22,
+              operation_id: generateUlid(),
+              tenant_id: 'ten_acme',
+              project_id: null,
+              entity_id: contestedItem.id,
+              actor_id: 'usr_admin',
+              device_id: 'dev_admin',
+              operation_type: 'RESOLVE_CONTESTED',
+              expected_version: 2,
+              resulting_version: 3,
+              payload: {
+                scope: 'org',
+                project_id: null,
+                epistemic_type: 'decision',
+                lifecycle: 'active',
+                origin: 'agent',
+                title: 'Reconciled retry policy final',
+                summary: 'Exponential backoff with jitter',
+                body_md: 'Use 100ms base backoff capped at 5s.',
+                valid_from: contestedItem.valid_from,
+                valid_to: null,
+                replaces_id: null,
+                related_paths: ['packages/daemon/src/sync/sync-client.ts'],
+                commit_sha: null,
+                resolution_strategy: 'replace_content',
+                superseded_item: null,
+              },
+              provenance: { author_id: 'usr_admin', role: 'admin', action: 'RESOLVE_CONTESTED' },
+              created_at: now.toISOString(),
+            },
+            {
+              server_seq: 23,
+              operation_id: generateUlid(),
+              tenant_id: 'ten_acme',
+              project_id: null,
+              entity_id: rejectedItem.id,
+              actor_id: 'usr_admin',
+              device_id: 'dev_admin',
+              operation_type: 'REJECT_ITEM',
+              expected_version: 1,
+              resulting_version: 2,
+              payload: {
+                scope: 'org',
+                project_id: null,
+                epistemic_type: 'decision',
+                lifecycle: 'rejected',
+                origin: 'agent',
+                title: rejectedItem.title,
+                summary: rejectedItem.summary,
+                body_md: rejectedItem.body_md,
+                valid_from: rejectedItem.valid_from,
+                valid_to: null,
+                replaces_id: null,
+                related_paths: [],
+                commit_sha: null,
+                reason: 'Violates security policy',
+              },
+              provenance: { author_id: 'usr_admin', role: 'admin', action: 'REJECT_ITEM' },
+              created_at: now.toISOString(),
+            },
+          ],
+          next_cursor: 23,
+          has_more: false,
+          acl_version: 2,
+          lease: renewedLease,
+        };
+        return new Response(JSON.stringify(pullResponse), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      const syncClient = new SyncClient({
+        storage,
+        corporateCache: cache,
+        hubUrl: 'https://hub.acme.example',
+        hubPublicKey: publicPem,
+        fetchFn: mockFetch,
+        now: () => now,
+      });
+
+      const syncRes = await syncClient.sync({
+        tenantId: 'ten_acme',
+        userId: 'usr_alice',
+        deviceId: 'dev_01',
+        authToken: 'hub-jwt-token',
+      });
+      expect(syncRes.ok).toBe(true);
+      if (!syncRes.ok) return;
+      expect(syncRes.value.pulled_events).toBe(3);
+
+      // 1. Replacement promoted to active, original marked superseded in both encrypted cache & SQLite
+      const cachedReplacement = await cache.readItem('ten_acme', replacementProposed.id);
+      expect(cachedReplacement.ok && cachedReplacement.value?.lifecycle).toBe('active');
+      const cachedOriginal = await cache.readItem('ten_acme', originalActive.id);
+      expect(cachedOriginal.ok && cachedOriginal.value?.lifecycle).toBe('superseded');
+      expect(cachedOriginal.ok && cachedOriginal.value?.valid_to).toBe(now.toISOString());
+
+      // 2. Contested item resolved to active with updated reconciled content
+      const cachedResolved = await cache.readItem('ten_acme', contestedItem.id);
+      expect(cachedResolved.ok && cachedResolved.value).toMatchObject({
+        lifecycle: 'active',
+        title: 'Reconciled retry policy final',
+        summary: 'Exponential backoff with jitter',
+        body_md: 'Use 100ms base backoff capped at 5s.',
+        version: 3,
+      });
+
+      // 3. Rejected item marked rejected in encrypted cache & SQLite
+      const cachedRejected = await cache.readItem('ten_acme', rejectedItem.id);
+      expect(cachedRejected.ok && cachedRejected.value?.lifecycle).toBe('rejected');
+
+      // 4. memory_search finds only active items (replacement + reconciled), never superseded or rejected
+      const searchGuideline = await router.dispatch(agentSession, 'memory_search', {
+        query: 'guideline',
+        scope: 'org',
+      });
+      expect(searchGuideline.ok).toBe(true);
+      if (searchGuideline.ok) {
+        const ids = (searchGuideline.value as MemorySearchOutput).cards.map((c) => c.id);
+        expect(ids).toEqual([replacementProposed.id]);
+      }
+
+      const searchBackoff = await router.dispatch(agentSession, 'memory_search', {
+        query: 'backoff',
+        scope: 'org',
+      });
+      expect(searchBackoff.ok).toBe(true);
+      if (searchBackoff.ok) {
+        const ids = (searchBackoff.value as MemorySearchOutput).cards.map((c) => c.id);
+        expect(ids).toEqual([contestedItem.id]);
+      }
+
+      const searchBypass = await router.dispatch(agentSession, 'memory_search', {
+        query: 'bypass',
+        scope: 'org',
+      });
+      expect(searchBypass.ok).toBe(true);
+      if (searchBypass.ok) {
+        const ids = (searchBypass.value as MemorySearchOutput).cards.map((c) => c.id);
+        expect(ids).toEqual([]);
+      }
+
+      // 5. Delta context_bootstrap emits [SUPERSEDED] and [REJECTED] alerts for previously injected items!
+      const deltaBoot = await router.dispatch(agentSession, 'context_bootstrap', {
+        repo_path: repoDir,
+        agent: 'claude-code',
+        since_receipt_id: initialReceiptId,
+      });
+      expect(deltaBoot.ok).toBe(true);
+      if (deltaBoot.ok) {
+        const alerts = (deltaBoot.value as ContextBootstrapOutput).contested_alerts;
+        expect(alerts.some((a) => a.startsWith(`[SUPERSEDED] ${originalActive.id}`))).toBe(true);
+        expect(alerts.some((a) => a.startsWith(`[REJECTED] ${rejectedItem.id}`))).toBe(true);
+      }
+    } finally {
+      storage.close();
+    }
+  });
 });

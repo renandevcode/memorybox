@@ -13,7 +13,13 @@ export const SYNC_OPERATION_TYPES = [
 export const SyncOperationTypeSchema = z.enum(SYNC_OPERATION_TYPES);
 export type SyncOperationType = z.infer<typeof SyncOperationTypeSchema>;
 
-export const SYNC_EVENT_TYPES = [...SYNC_OPERATION_TYPES, 'CONFLICT_CONTESTED'] as const;
+export const SYNC_EVENT_TYPES = [
+  ...SYNC_OPERATION_TYPES,
+  'CONFLICT_CONTESTED',
+  'APPROVE_ITEM',
+  'REJECT_ITEM',
+  'RESOLVE_CONTESTED',
+] as const;
 export const SyncEventTypeSchema = z.enum(SYNC_EVENT_TYPES);
 export type SyncEventType = z.infer<typeof SyncEventTypeSchema>;
 

@@ -87,3 +87,11 @@ export {
 export { executeSyncPush, type SyncPushResult } from './sync/push.js';
 export { executeSyncPull } from './sync/pull.js';
 export { registerSyncRoutes, type SyncRoutesOptions } from './routes/sync.js';
+export {
+  executeApproveReviewItem,
+  executeListReviewQueue,
+  executeRejectReviewItem,
+  type TeamReviewApproveResult,
+  type TeamReviewRejectResult,
+} from './review/service.js';
+export { registerReviewRoutes, type ReviewRoutesOptions } from './routes/review.js';

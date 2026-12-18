@@ -1,8 +1,7 @@
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import type { SyncRunOutput } from '@memorybox/core';
-import { resolveDaemonPaths } from '../setup/index.js';
+import { resolveDaemonPaths, resolveOptionalHubToken } from '../setup/index.js';
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from '../types.js';
 import { callDaemonSyncRun, isDaemonSocketActive, resolveCliToken } from '../uds-client.js';
 
@@ -34,57 +33,6 @@ function emitError(io: CliIo, jsonOutput: boolean, code: string, message: string
     io.stderr(`[${code}] ${message}\n`);
   }
   return EXIT_FAILURE;
-}
-
-async function readSecureHubTokenFile(
-  filePath: string,
-): Promise<{ ok: true; value: string } | { ok: false; code: string; message: string }> {
-  const resolved = path.resolve(filePath);
-  let stat: Awaited<ReturnType<typeof fs.stat>>;
-  try {
-    stat = await fs.stat(resolved);
-  } catch (cause) {
-    const code = (cause as NodeJS.ErrnoException).code;
-    return {
-      ok: false,
-      code: code === 'ENOENT' ? 'HUB_TOKEN_MISSING' : 'HUB_TOKEN_READ_ERROR',
-      message: `Failed to access Hub token file "${resolved}": ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
-  }
-
-  if (!stat.isFile()) {
-    return {
-      ok: false,
-      code: 'HUB_TOKEN_READ_ERROR',
-      message: `Hub token path "${resolved}" is not a regular file`,
-    };
-  }
-
-  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
-    return {
-      ok: false,
-      code: 'HUB_TOKEN_INSECURE_PERMISSIONS',
-      message: `Refusing to read Hub token file "${resolved}" with insecure permissions (${(stat.mode & 0o777).toString(8)}); expected 0600`,
-    };
-  }
-
-  try {
-    const raw = (await fs.readFile(resolved, 'utf8')).trim();
-    if (raw.length === 0) {
-      return {
-        ok: false,
-        code: 'HUB_TOKEN_MISSING',
-        message: `Hub token file "${resolved}" is empty`,
-      };
-    }
-    return { ok: true, value: raw };
-  } catch (cause) {
-    return {
-      ok: false,
-      code: 'HUB_TOKEN_READ_ERROR',
-      message: `Failed to read Hub token file "${resolved}": ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
-  }
 }
 
 function formatHumanSyncOutput(report: SyncRunOutput): string {
@@ -190,23 +138,15 @@ export async function runSyncCommand(args: readonly string[], io: CliIo): Promis
     return emitError(io, jsonOutput, cliToken.error.code, cliToken.error.message);
   }
 
-  let hubToken: string | undefined;
-  const effectiveHubTokenFile =
-    hubTokenFileFlag ?? io.env['MEMORYBOX_HUB_TOKEN_FILE']?.trim() ?? undefined;
-  if (effectiveHubTokenFile !== undefined && effectiveHubTokenFile.length > 0) {
-    const loadedHubToken = await readSecureHubTokenFile(
-      path.resolve(io.cwd, effectiveHubTokenFile),
-    );
-    if (!loadedHubToken.ok) {
-      return emitError(io, jsonOutput, loadedHubToken.code, loadedHubToken.message);
-    }
-    hubToken = loadedHubToken.value;
-  } else {
-    const envHubToken = io.env['MEMORYBOX_HUB_TOKEN']?.trim();
-    if (envHubToken !== undefined && envHubToken.length > 0) {
-      hubToken = envHubToken;
-    }
+  const hubTokenResult = await resolveOptionalHubToken({
+    explicitTokenFile: hubTokenFileFlag,
+    cwd: io.cwd,
+    env: io.env,
+  });
+  if (!hubTokenResult.ok) {
+    return emitError(io, jsonOutput, hubTokenResult.code, hubTokenResult.message);
   }
+  const hubToken = hubTokenResult.value;
 
   const syncResult = await callDaemonSyncRun(socketPath, cliToken.value, {
     ...(tenantIdFlag !== undefined ? { tenant_id: tenantIdFlag } : {}),
