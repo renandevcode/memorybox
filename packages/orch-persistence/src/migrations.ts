@@ -265,11 +265,62 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox (status, next_retry_at);
 `;
 
+const MIGRATION_002_SQL = `
+ALTER TABLE task_runs ADD COLUMN last_decision_feedback TEXT;
+ALTER TABLE task_runs ADD COLUMN last_deny_cause TEXT;
+
+ALTER TABLE decisions ADD COLUMN is_security_critical INTEGER NOT NULL DEFAULT 0 CHECK (is_security_critical IN (0, 1));
+ALTER TABLE decisions ADD COLUMN last_deny_cause TEXT;
+ALTER TABLE decisions ADD COLUMN telegram_chat_id TEXT;
+ALTER TABLE decisions ADD COLUMN telegram_message_id INTEGER;
+ALTER TABLE decisions ADD COLUMN card_sent_at TEXT;
+ALTER TABLE decisions ADD COLUMN card_send_count INTEGER NOT NULL DEFAULT 0 CHECK (card_send_count >= 0);
+ALTER TABLE decisions ADD COLUMN rule_proposed INTEGER NOT NULL DEFAULT 0 CHECK (rule_proposed IN (0, 1));
+
+CREATE INDEX IF NOT EXISTS idx_decisions_status_expires ON decisions (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_decisions_run ON decisions (run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS telegram_bot_state (
+  state_key TEXT PRIMARY KEY,
+  int_value INTEGER,
+  text_value TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_updates (
+  update_id INTEGER PRIMARY KEY,
+  from_id INTEGER,
+  chat_id INTEGER,
+  chat_type TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('callback_query', 'message', 'ignored')),
+  authorized INTEGER NOT NULL CHECK (authorized IN (0, 1)),
+  payload_redacted TEXT NOT NULL,
+  processed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_daily_cards (
+  card_log_id TEXT PRIMARY KEY,
+  utc_day TEXT NOT NULL,
+  decision_id TEXT NOT NULL,
+  is_security_bypass INTEGER NOT NULL DEFAULT 0 CHECK (is_security_bypass IN (0, 1)),
+  telegram_message_id INTEGER,
+  sent_at TEXT NOT NULL,
+  FOREIGN KEY (decision_id) REFERENCES decisions (decision_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_daily_cards_day ON telegram_daily_cards (utc_day);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
     name: '001_initial_schema',
     sql: MIGRATION_001_SQL,
+  },
+  {
+    version: 2,
+    name: '002_p1b_decisions_and_telegram',
+    sql: MIGRATION_002_SQL,
   },
 ];
 

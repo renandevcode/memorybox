@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { WorkerQuestion } from '@memorybox/contracts';
 import type {
   BillingMode,
   MakerAdapter,
@@ -18,6 +19,7 @@ export interface FakeAttemptPlan {
   readonly outcome?: MakerOutcomeKind;
   readonly edits?: readonly FakeFileEdit[];
   readonly summary?: string;
+  readonly workerQuestion?: WorkerQuestion;
   readonly inputTokens?: number;
   readonly outputTokens?: number;
   readonly costUsd?: number;
@@ -119,11 +121,13 @@ export class FakeAdapter implements MakerAdapter {
     }
 
     const durationMs = Math.max(1, Date.now() - startMs);
+    const resolvedOutcome: MakerOutcomeKind =
+      plan.outcome ?? (plan.workerQuestion !== undefined ? 'NEEDS_DECISION' : 'COMPLETED');
     return {
-      outcome: plan.outcome ?? 'COMPLETED',
+      outcome: resolvedOutcome,
       provider: this.provider,
       billingMode: this.billingMode,
-      exitCode: (plan.outcome ?? 'COMPLETED') === 'COMPLETED' ? 0 : 1,
+      exitCode: resolvedOutcome === 'COMPLETED' || resolvedOutcome === 'NEEDS_DECISION' ? 0 : 1,
       signal: null,
       inputTokens: plan.inputTokens ?? 100,
       outputTokens: plan.outputTokens ?? 50,
@@ -131,7 +135,8 @@ export class FakeAdapter implements MakerAdapter {
       durationMs,
       stdoutPath: null,
       stderrPath: null,
-      summary: plan.summary ?? `FakeAdapter attempt #${ctx.attemptNumber} completed`,
+      summary: plan.summary ?? `FakeAdapter attempt #${ctx.attemptNumber} (${resolvedOutcome})`,
+      workerQuestion: plan.workerQuestion,
       retryAfterMs: plan.retryAfterMs,
     };
   }

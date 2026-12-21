@@ -1,5 +1,9 @@
 import type { Provider } from '@memorybox/contracts';
 import type {
+  CheckerExecutor,
+  CheckerInvocationContext,
+  CheckerInvocationResult,
+  CheckerOutcomeKind,
   MakerExecutor,
   MakerInvocationContext,
   MakerInvocationResult,
@@ -25,4 +29,18 @@ export interface MakerAdapter extends MakerExecutor {
   execute(ctx: MakerInvocationContext): Promise<MakerInvocationResult>;
 }
 
-export type { MakerInvocationContext, MakerInvocationResult, MakerOutcomeKind };
+export interface CheckerAdapter extends CheckerExecutor {
+  readonly name: string;
+  readonly provider: Provider;
+  readonly billingMode: BillingMode;
+  review(ctx: CheckerInvocationContext): Promise<CheckerInvocationResult>;
+}
+
+export type {
+  CheckerInvocationContext,
+  CheckerInvocationResult,
+  CheckerOutcomeKind,
+  MakerInvocationContext,
+  MakerInvocationResult,
+  MakerOutcomeKind,
+};

@@ -60,7 +60,23 @@ export {
 } from './recovery.js';
 
 export {
+  DefaultCounterexampleExecutor,
+  parseSafeCounterexampleCommand,
+  runCounterexampleInDisposableWorktree,
+  type CounterexampleExecutionResult,
+  type CounterexampleExecutor,
+  type CounterexampleStatus,
+  type ParsedCounterexampleCommand,
+  type RunCounterexampleInput,
+} from './counterexample-runner.js';
+
+export {
+  DEFAULT_DECISION_TTL_MS,
   OrchestratorRunner,
+  type CheckerExecutor,
+  type CheckerInvocationContext,
+  type CheckerInvocationResult,
+  type CheckerOutcomeKind,
   type MakerExecutor,
   type MakerInvocationContext,
   type MakerInvocationResult,

@@ -84,6 +84,11 @@ export interface ExecutorSandboxConfig {
   readonly bwrapBinary?: string;
   readonly allowlistedEnv?: Readonly<Record<string, string>>;
   readonly pathEnv?: string;
+  /**
+   * When `true` (used by read-only exogenous Checkers), mounts `worktreeDir` with `--ro-bind`
+   * instead of `--bind` so the OS sandbox enforces read-only access in addition to CLI flags.
+   */
+  readonly worktreeReadOnly?: boolean;
 }
 
 export interface SandboxCommandSpec {
@@ -151,8 +156,14 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     }
   }
 
-  // Only the disposable worktree is read-write.
-  args.push('--bind', config.worktreeDir, config.worktreeDir, '--chdir', config.worktreeDir);
+  // Mount the disposable worktree read-write for Makers, or strictly read-only for Checkers.
+  args.push(
+    config.worktreeReadOnly === true ? '--ro-bind' : '--bind',
+    config.worktreeDir,
+    config.worktreeDir,
+    '--chdir',
+    config.worktreeDir,
+  );
 
   // Strict environment allowlist (SEC-004).
   const envPairs: Array<[string, string]> = [

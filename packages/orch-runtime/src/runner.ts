@@ -1,16 +1,41 @@
 import * as path from 'node:path';
-import type { OutboxEventEnvelope, PlanSpec, PlanTask, Provider } from '@memorybox/contracts';
+import {
+  WorkerQuestionSchema,
+  type CheckerResult,
+  type OutboxEventEnvelope,
+  type PlanSpec,
+  type PlanTask,
+  type Provider,
+  type RiskLevel,
+  type WorkerQuestion,
+} from '@memorybox/contracts';
 import {
   canConsumeRepairAttempt,
   checkPreExecutionBudgets,
+  classifyDecisionLevel,
+  computeFailureFingerprint,
   detectExecutionLoop,
+  evaluateReviewDecision,
   generateUlid,
+  resolveDecisionDeterministically,
+  validateExogenousChecker,
+  type ApprovedDecisionSnapshot,
   type GateCatalog,
   type TaskBudgets,
+  type WorktreeFileChange,
 } from '@memorybox/orch-core';
-import type { OrchestratorRepository, TaskRunRecord } from '@memorybox/orch-persistence';
+import type {
+  DecisionRecord,
+  OrchestratorRepository,
+  TaskRunRecord,
+} from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
-import { runDeterministicGates } from './gate-runner.js';
+import {
+  DefaultCounterexampleExecutor,
+  type CounterexampleExecutionResult,
+  type CounterexampleExecutor,
+} from './counterexample-runner.js';
+import { runDeterministicGates, type GateCheckOutcome } from './gate-runner.js';
 import {
   createCandidateCommit,
   ensureDisposableWorktree,
@@ -23,6 +48,7 @@ import { ProcessSupervisor } from './supervisor.js';
 
 export type MakerOutcomeKind =
   | 'COMPLETED'
+  | 'NEEDS_DECISION'
   | 'INFRA_FAILURE'
   | 'AUTH_ERROR'
   | 'INVALID_FLAG'
@@ -42,6 +68,7 @@ export interface MakerInvocationContext {
   readonly emptyRoDir: string;
   readonly baseSha: string;
   readonly previousGateFeedback: string | null;
+  readonly previousDecisionFeedback: string | null;
   readonly wallTimeoutMs: number;
   readonly idleTimeoutMs: number;
   readonly supervisor: ProcessSupervisor;
@@ -63,6 +90,7 @@ export interface MakerInvocationResult {
   readonly stdoutPath: string | null;
   readonly stderrPath: string | null;
   readonly summary: string;
+  readonly workerQuestion?: WorkerQuestion;
   readonly retryAfterMs?: number;
 }
 
@@ -73,9 +101,74 @@ export interface MakerExecutor {
   execute(ctx: MakerInvocationContext): Promise<MakerInvocationResult>;
 }
 
+export type CheckerOutcomeKind =
+  | 'COMPLETED'
+  | 'INFRA_FAILURE'
+  | 'AUTH_ERROR'
+  | 'INVALID_FLAG'
+  | 'QUOTA_EXHAUSTED'
+  | 'TIMEOUT_IDLE'
+  | 'TIMEOUT_WALL'
+  | 'CLI_ERROR';
+
+/**
+ * Exogenous Checker invocation context (`ORCHESTRATOR_SPEC §4`):
+ * Structurally contains ONLY `PlanSpec`, `PlanTask`, altered file list, redacted real diff,
+ * and deterministic `gate_runs` outputs — NEVER Maker self-justification prose.
+ */
+export interface CheckerInvocationContext {
+  readonly plan: PlanSpec;
+  readonly task: PlanTask;
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly worktreePath: string;
+  readonly artifactDir: string;
+  readonly emptyRoDir: string;
+  readonly baseSha: string;
+  readonly changes: readonly WorktreeFileChange[];
+  readonly diffRedacted: string;
+  readonly gateRuns: readonly GateCheckOutcome[];
+  readonly wallTimeoutMs: number;
+  readonly idleTimeoutMs: number;
+  readonly supervisor: ProcessSupervisor;
+  readonly onSpawned: (identity: ProcessIdentity) => void | Promise<void>;
+}
+
+export interface CheckerInvocationResult {
+  readonly outcome: CheckerOutcomeKind;
+  readonly provider: Provider;
+  readonly model?: string;
+  readonly cliVersion?: string;
+  readonly billingMode: string;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly costUsd: number;
+  readonly durationMs: number;
+  readonly stdoutPath: string | null;
+  readonly stderrPath: string | null;
+  readonly result?: CheckerResult;
+  readonly summary: string;
+  readonly retryAfterMs?: number;
+}
+
+export interface CheckerExecutor {
+  readonly name: string;
+  readonly provider: Provider;
+  readonly billingMode: string;
+  review(ctx: CheckerInvocationContext): Promise<CheckerInvocationResult>;
+}
+
 export interface RunnerLifecycleHooks {
   readonly onStageEntered?: (info: {
-    readonly stage: 'PREPARING' | 'EXECUTING' | 'GATE_RUNNING' | 'INTEGRATING';
+    readonly stage:
+      | 'PREPARING'
+      | 'EXECUTING'
+      | 'GATE_RUNNING'
+      | 'REVIEWING'
+      | 'BLOCKED_ON_DECISION'
+      | 'INTEGRATING';
     readonly runId: string;
     readonly taskId: string;
     readonly attemptId?: string;
@@ -94,22 +187,29 @@ export interface RunnerLifecycleHooks {
     readonly candidateCommit: string;
     readonly targetRef: string;
   }) => void | Promise<void>;
+  readonly onDecisionOpened?: (decision: DecisionRecord) => void | Promise<void>;
 }
+
+export const DEFAULT_DECISION_TTL_MS = 72 * 60 * 60 * 1000;
 
 export interface OrchestratorRunnerOptions {
   readonly repo: OrchestratorRepository;
   readonly orchestratorHome: string;
   readonly maker: MakerExecutor;
+  readonly checker?: CheckerExecutor;
+  readonly counterexampleExecutor?: CounterexampleExecutor;
   readonly catalog?: GateCatalog;
   readonly supervisor?: ProcessSupervisor;
   readonly holderId?: string;
   readonly sourceId?: string;
   readonly allowEmptyDiff?: boolean;
   /**
-   * P1A explicit opt-in enabling `GATE_RUNNING -> INTEGRATING` before P1B attaches the
-   * exogenous Checker (`REVIEWING`). Defaults to `true` for the P1A runner.
+   * Explicit opt-in enabling `GATE_RUNNING -> INTEGRATING` without an exogenous Checker.
+   * Defaults to `false` (strict P1B flow: `GATE_RUNNING -> REVIEWING -> INTEGRATING`).
    */
   readonly allowDirectIntegration?: boolean;
+  /** Default TTL for opened human ApprovalChallenges (defaults to 72h). */
+  readonly decisionTtlMs?: number;
   readonly hooks?: RunnerLifecycleHooks;
 }
 
@@ -128,32 +228,50 @@ function getTaskBudgets(task: PlanTask): TaskBudgets {
   };
 }
 
+function toRiskLevel(value: number | undefined): RiskLevel {
+  if (value === 0 || value === 1 || value === 2 || value === 3) {
+    return value;
+  }
+  return 1;
+}
+
 /**
- * Sequential P1A Orchestrator Runner:
- * `RECOVERING (boot) -> QUEUED/RETRY_QUEUED -> CLAIMED -> PREPARING -> EXECUTING -> GATE_RUNNING -> INTEGRATING -> APPROVED`.
+ * Sequential Orchestrator Runner (P1B default flow):
+ * `RECOVERING (boot) -> QUEUED/RETRY_QUEUED -> CLAIMED -> PREPARING -> EXECUTING`
+ *   -> `NEEDS_DECISION` -> `BLOCKED_ON_DECISION` -> Deterministic Resolver (`RETRY_QUEUED`) or `BLOCKED_ON_HUMAN`
+ *   -> `GATE_RUNNING` -> `REVIEWING` (Exogenous Checker, SEC-006) -> `INTEGRATING` -> `APPROVED`.
+ * When a task enters `BLOCKED_ON_HUMAN`, the scheduler skips it and advances to the next ready
+ * independent task in the plan.
  */
 export class OrchestratorRunner {
   private readonly repo: OrchestratorRepository;
   private readonly orchestratorHome: string;
   private readonly maker: MakerExecutor;
+  private readonly checker?: CheckerExecutor;
+  private readonly counterexampleExecutor: CounterexampleExecutor;
   private readonly catalog?: GateCatalog;
   private readonly supervisor: ProcessSupervisor;
   private readonly holderId: string;
   private readonly sourceId: string;
   private readonly allowEmptyDiff: boolean;
   private readonly allowDirectIntegration: boolean;
+  private readonly decisionTtlMs: number;
   private readonly hooks?: RunnerLifecycleHooks;
 
   constructor(options: OrchestratorRunnerOptions) {
     this.repo = options.repo;
     this.orchestratorHome = options.orchestratorHome;
     this.maker = options.maker;
+    this.checker = options.checker;
+    this.counterexampleExecutor =
+      options.counterexampleExecutor ?? new DefaultCounterexampleExecutor();
     this.catalog = options.catalog;
     this.supervisor = options.supervisor ?? new ProcessSupervisor();
     this.holderId = options.holderId ?? `orch-${process.pid}`;
     this.sourceId = options.sourceId ?? 'orchestrator';
     this.allowEmptyDiff = options.allowEmptyDiff ?? false;
-    this.allowDirectIntegration = options.allowDirectIntegration ?? true;
+    this.allowDirectIntegration = options.allowDirectIntegration ?? false;
+    this.decisionTtlMs = options.decisionTtlMs ?? DEFAULT_DECISION_TTL_MS;
     this.hooks = options.hooks;
   }
 
@@ -162,8 +280,6 @@ export class OrchestratorRunner {
     task: PlanTask,
     allPlanRuns: readonly TaskRunRecord[],
   ): string {
-    // Approved P1A convention: linear single dependency starts from parent's integrated_commit;
-    // independent or multi-dependency tasks start from PlanSpec.base_sha.
     if (task.depends_on.length === 1) {
       const parentTaskId = task.depends_on[0]!;
       const parentRun = allPlanRuns.find(
@@ -186,6 +302,8 @@ export class OrchestratorRunner {
     }
 
     for (const run of runs) {
+      // Non-idle scheduler: skips BLOCKED_ON_HUMAN, WAITING_QUOTA, APPROVED, etc.,
+      // picking the next ready independent task whose dependencies are all APPROVED.
       if (run.state !== 'QUEUED' && run.state !== 'RETRY_QUEUED') {
         continue;
       }
@@ -217,7 +335,6 @@ export class OrchestratorRunner {
     const maxIterations = options?.maxIterations ?? 100;
 
     for (let iter = 0; iter < maxIterations; iter += 1) {
-      // Check provider cooldown before claiming next task
       const providerHealth = this.repo.getProviderHealth(this.maker.provider);
       if (
         providerHealth?.status === 'COOLDOWN' &&
@@ -250,6 +367,8 @@ export class OrchestratorRunner {
 
     const plan = this.repo.getPlanSpec(initial.plan_id);
     const task = this.repo.getPlanTask(initial.plan_id, initial.task_id);
+    const taskRecord = this.repo.getTask(initial.plan_id, initial.task_id);
+    const taskEffectiveRiskLevel = toRiskLevel(taskRecord?.effective_risk_level);
     const budgets = getTaskBudgets(task);
 
     // Pre-claim budget check
@@ -343,7 +462,6 @@ export class OrchestratorRunner {
       expectedFencingToken: fencingToken,
     });
 
-    // Account model call upfront so crashes during EXECUTING preserve model_budget spend!
     this.repo.transitionTaskRun({
       runId,
       toState: 'EXECUTING',
@@ -386,6 +504,7 @@ export class OrchestratorRunner {
       emptyRoDir,
       baseSha: effectiveBaseSha,
       previousGateFeedback: claimedRun.last_gate_feedback,
+      previousDecisionFeedback: claimedRun.last_decision_feedback,
       wallTimeoutMs: budgets.max_wall_ms,
       idleTimeoutMs: budgets.max_idle_ms,
       supervisor: this.supervisor,
@@ -403,7 +522,6 @@ export class OrchestratorRunner {
       },
     });
 
-    // Ensure execution record exists even for in-process FakeAdapter calls
     if (executionId === null) {
       const rec = this.repo.recordExecutionSpawned({
         attemptId: attempt.attempt_id,
@@ -423,7 +541,7 @@ export class OrchestratorRunner {
     this.repo.recordExecutionFinished({
       executionId,
       status:
-        makerResult.outcome === 'COMPLETED'
+        makerResult.outcome === 'COMPLETED' || makerResult.outcome === 'NEEDS_DECISION'
           ? 'EXITED'
           : makerResult.outcome === 'TIMEOUT_IDLE' || makerResult.outcome === 'TIMEOUT_WALL'
             ? 'TIMED_OUT'
@@ -445,6 +563,140 @@ export class OrchestratorRunner {
         expectedFencingToken: fencingToken,
         costUsdDelta: makerResult.costUsd,
       });
+    }
+
+    // Handle NEEDS_DECISION -> BLOCKED_ON_DECISION -> Deterministic Resolver (Stage A) or BLOCKED_ON_HUMAN
+    if (makerResult.outcome === 'NEEDS_DECISION') {
+      this.repo.recordProviderSuccess(makerResult.provider);
+      const parsedQuestion = WorkerQuestionSchema.safeParse(
+        makerResult.workerQuestion !== undefined
+          ? { ...makerResult.workerQuestion, execution_id: executionId }
+          : undefined,
+      );
+
+      if (!parsedQuestion.success) {
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'FAILED',
+          countedAgainstRepair: false,
+        });
+        this.repo.markRunRecovering(runId, 'invalid_worker_question_payload');
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          eventType: 'decision.invalid_question',
+          eventPayload: { error: parsedQuestion.error.message },
+          updates: {
+            blocked_reason: `Invalid NEEDS_DECISION payload: ${parsedQuestion.error.message}`,
+          },
+        });
+      }
+
+      const question = parsedQuestion.data;
+      // ZERO repair_budget consumed on NEEDS_DECISION!
+      this.repo.finishAttempt({
+        attemptId: attempt.attempt_id,
+        status: 'NEEDS_DECISION',
+        countedAgainstRepair: false,
+      });
+
+      this.repo.transitionTaskRun({
+        runId,
+        toState: 'BLOCKED_ON_DECISION',
+        expectedFencingToken: fencingToken,
+        eventType: 'attempt.needs_decision',
+        eventPayload: {
+          attempt_id: attempt.attempt_id,
+          execution_id: executionId,
+          question_id: question.question_id,
+          suggested_category: question.category,
+        },
+      });
+
+      await this.hooks?.onStageEntered?.({
+        stage: 'BLOCKED_ON_DECISION',
+        runId,
+        taskId: task.id,
+        attemptId: attempt.attempt_id,
+        worktreePath,
+      });
+
+      // Deterministic classification (0–3) strictly by objective code rules
+      const classification = classifyDecisionLevel({
+        question,
+        plan,
+        task,
+        taskEffectiveRiskLevel,
+      });
+
+      const approvedSnapshots: ApprovedDecisionSnapshot[] = this.repo
+        .listApprovedDecisionsForContext({
+          planId: plan.plan_id,
+          workItemId: plan.work_item_id,
+        })
+        .filter((d) => d.chosen_option_id !== null)
+        .map((d) => {
+          const prevQ = JSON.parse(d.question_json) as WorkerQuestion;
+          const prevOpt = prevQ.options.find((o) => o.id === d.chosen_option_id);
+          return {
+            decision_id: d.decision_id,
+            question_text: prevQ.question,
+            chosen_option_id: d.chosen_option_id!,
+            chosen_option_label: prevOpt?.label,
+            affected_paths: prevQ.affected_paths,
+          };
+        });
+
+      const recentGateRuns = this.repo.listGateRuns(runId).map((g) => ({
+        gate_run_id: g.gate_run_id,
+        gate_id: g.gate_id,
+        status: g.status,
+        output_redacted: g.output_redacted,
+      }));
+
+      // Deterministic Resolver — Stage A (zero LLM)
+      const resolution = resolveDecisionDeterministically({
+        question,
+        classification,
+        plan,
+        task,
+        approvedDecisions: approvedSnapshots,
+        recentGateRuns,
+      });
+
+      if (resolution.resolved) {
+        const { run: requeued } = this.repo.recordDeterministicDecision({
+          runId,
+          executionId,
+          expectedFencingToken: fencingToken,
+          question,
+          riskLevel: classification.level,
+          chosenOptionId: resolution.chosen_option_id,
+          chosenOptionLabel: resolution.chosen_option_label,
+          rationale: resolution.rationale,
+          evidenceRefs: resolution.evidence_refs,
+          source: resolution.source,
+        });
+        return requeued;
+      }
+
+      // Escalate to BLOCKED_ON_HUMAN with ApprovalChallenge (Telegram HITL)
+      const expiresAt = new Date(Date.now() + this.decisionTtlMs).toISOString();
+      const { decision, run: blockedRun } = this.repo.createDecisionChallenge({
+        runId,
+        executionId,
+        expectedFencingToken: fencingToken,
+        question,
+        riskLevel: classification.level,
+        isSecurityCritical: classification.isSecurityCritical,
+        requiredChannel: 'telegram',
+        expiresAt,
+        blockedReason: `[Level ${classification.level}] ${resolution.detail}`,
+        sourceId: this.sourceId,
+      });
+
+      await this.hooks?.onDecisionOpened?.(decision);
+      return blockedRun;
     }
 
     // Handle Maker non-success outcomes
@@ -558,7 +810,6 @@ export class OrchestratorRunner {
     });
 
     if (!gateResult.passed) {
-      // Level 3 scope violations (forbidden_paths, protected tests, gate config) block immediately.
       if (gateResult.scopeGuard.requiresHumanApproval) {
         this.repo.finishAttempt({
           attemptId: attempt.attempt_id,
@@ -585,7 +836,6 @@ export class OrchestratorRunner {
         });
       }
 
-      // Check loop detectors (repeated failure_fingerprint or identical diff_hash)
       const previousAttempts = this.repo
         .listAttempts(runId)
         .filter((a) => a.attempt_id !== attempt.attempt_id && a.counted_against_repair === 1);
@@ -677,7 +927,472 @@ export class OrchestratorRunner {
       return requeued;
     }
 
-    // 5. INTEGRATING (P1A direct integration opt-in; P1B adds REVIEWING before INTEGRATING)
+    // 5. REVIEWING (Exogenous Checker, default P1B flow; skipped only on explicit allowDirectIntegration opt-in)
+    if (!this.allowDirectIntegration) {
+      // Invariant SEC-006: validate `checker.provider ∉ diff_authors` BEFORE entering REVIEWING!
+      const diffAuthors = Array.from(
+        new Set([...this.repo.listMakerProvidersForRun(runId), makerResult.provider]),
+      );
+      const checkerEligibility = validateExogenousChecker({
+        checkerProvider: this.checker?.provider,
+        diffAuthors,
+      });
+
+      if (!checkerEligibility.eligible || this.checker === undefined) {
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.ineligible_sec006',
+          eventPayload: {
+            checker_provider: this.checker?.provider ?? null,
+            diff_authors: diffAuthors,
+            reason: checkerEligibility.eligible ? 'Missing checker' : checkerEligibility.reason,
+          },
+          updates: {
+            last_diff_hash: gateResult.diffHash,
+            blocked_reason: checkerEligibility.eligible
+              ? 'No exogenous checker configured (SEC-006)'
+              : checkerEligibility.reason,
+          },
+        });
+      }
+
+      const preReviewRun = this.repo.getTaskRun(runId)!;
+      const checkerAttempt = this.repo.createAttempt({
+        runId,
+        role: 'checker',
+        expectedFencingToken: fencingToken,
+      });
+
+      this.repo.transitionTaskRun({
+        runId,
+        toState: 'REVIEWING',
+        expectedFencingToken: fencingToken,
+        eventType: 'review.started',
+        eventPayload: {
+          attempt_id: checkerAttempt.attempt_id,
+          checker_provider: this.checker.provider,
+          diff_authors: diffAuthors,
+        },
+        updates: {
+          model_calls_used: preReviewRun.model_calls_used + 1,
+          last_diff_hash: gateResult.diffHash,
+        },
+      });
+
+      await this.hooks?.onStageEntered?.({
+        stage: 'REVIEWING',
+        runId,
+        taskId: task.id,
+        attemptId: checkerAttempt.attempt_id,
+        worktreePath,
+      });
+
+      const checkerArtifactDir = path.join(
+        this.orchestratorHome,
+        'artifacts',
+        runId,
+        checkerAttempt.attempt_id,
+      );
+
+      let checkerExecutionId: string | null = null;
+      const checkerInvocation = await this.checker.review({
+        plan,
+        task,
+        runId,
+        attemptId: checkerAttempt.attempt_id,
+        worktreePath,
+        artifactDir: checkerArtifactDir,
+        emptyRoDir,
+        baseSha: effectiveBaseSha,
+        changes: gateResult.changes,
+        diffRedacted: gateResult.diffRedacted,
+        gateRuns: gateResult.checks,
+        wallTimeoutMs: budgets.max_wall_ms,
+        idleTimeoutMs: budgets.max_idle_ms,
+        supervisor: this.supervisor,
+        onSpawned: (identity) => {
+          const rec = this.repo.recordExecutionSpawned({
+            attemptId: checkerAttempt.attempt_id,
+            runId,
+            provider: this.checker!.provider,
+            billingMode: this.checker!.billingMode,
+            pid: identity.pid,
+            pgid: identity.pgid,
+            procStartTime: identity.procStartTime,
+          });
+          checkerExecutionId = rec.execution_id;
+        },
+      });
+
+      if (checkerExecutionId === null) {
+        const rec = this.repo.recordExecutionSpawned({
+          attemptId: checkerAttempt.attempt_id,
+          runId,
+          provider: checkerInvocation.provider,
+          model: checkerInvocation.model ?? null,
+          cliVersion: checkerInvocation.cliVersion ?? null,
+          billingMode: checkerInvocation.billingMode,
+          pid: null,
+          pgid: null,
+          procStartTime: null,
+        });
+        checkerExecutionId = rec.execution_id;
+      }
+
+      const sanitizedCheckerSummary = redactText(checkerInvocation.summary).redacted;
+      this.repo.recordExecutionFinished({
+        executionId: checkerExecutionId,
+        status:
+          checkerInvocation.outcome === 'COMPLETED'
+            ? 'EXITED'
+            : checkerInvocation.outcome === 'TIMEOUT_IDLE' ||
+                checkerInvocation.outcome === 'TIMEOUT_WALL'
+              ? 'TIMED_OUT'
+              : 'INFRA_FAILURE',
+        exitCode: checkerInvocation.exitCode,
+        signal: checkerInvocation.signal,
+        inputTokens: checkerInvocation.inputTokens,
+        outputTokens: checkerInvocation.outputTokens,
+        costUsd: checkerInvocation.costUsd,
+        durationMs: checkerInvocation.durationMs,
+        stdoutPath: checkerInvocation.stdoutPath,
+        stderrPath: checkerInvocation.stderrPath,
+        summary: sanitizedCheckerSummary,
+      });
+
+      if (checkerInvocation.costUsd > 0) {
+        this.repo.updateTaskRunBudgetCounters({
+          runId,
+          expectedFencingToken: fencingToken,
+          costUsdDelta: checkerInvocation.costUsd,
+        });
+      }
+
+      // Quota exhaustion on Checker -> WAITING_QUOTA without spending repair_budget
+      if (checkerInvocation.outcome === 'QUOTA_EXHAUSTED') {
+        const cooldownMs = checkerInvocation.retryAfterMs ?? 60_000;
+        this.repo.recordProviderFailure({
+          provider: checkerInvocation.provider,
+          errorKind: 'QUOTA_EXHAUSTED',
+          cooldownMs,
+        });
+        this.repo.finishAttempt({
+          attemptId: checkerAttempt.attempt_id,
+          status: 'FAILED',
+          countedAgainstRepair: false,
+        });
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'WAITING_QUOTA',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.waiting_quota',
+          eventPayload: {
+            provider: checkerInvocation.provider,
+            cooldown_ms: cooldownMs,
+          },
+          updates: {
+            blocked_reason: sanitizedCheckerSummary,
+          },
+        });
+      }
+
+      const checkerResult: CheckerResult =
+        checkerInvocation.outcome === 'COMPLETED' && checkerInvocation.result !== undefined
+          ? checkerInvocation.result
+          : {
+              verdict: 'UNAVAILABLE',
+              scope_compliant: gateResult.scopeGuard.compliant,
+              summary: sanitizedCheckerSummary || 'Checker unavailable',
+              evidence: [],
+              concerns: [],
+              unavailable_reason: checkerInvocation.outcome,
+            };
+
+      if (checkerResult.verdict !== 'UNAVAILABLE') {
+        this.repo.recordProviderSuccess(checkerInvocation.provider);
+      } else {
+        this.repo.recordProviderFailure({
+          provider: checkerInvocation.provider,
+          errorKind: checkerInvocation.outcome,
+        });
+      }
+
+      // Run proposed counterexamples in an isolated disposable worktree if REJECTED_WITH_EVIDENCE
+      const counterexampleResults: CounterexampleExecutionResult[] = [];
+      if (checkerResult.verdict === 'REJECTED_WITH_EVIDENCE') {
+        for (const ev of checkerResult.evidence) {
+          if (ev.command_or_test !== undefined && ev.command_or_test.trim().length > 0) {
+            const ceRes = await this.counterexampleExecutor.execute({
+              commandOrTest: ev.command_or_test,
+              repoPath: plan.repo_path,
+              makerWorktreePath: worktreePath,
+              orchestratorHome: this.orchestratorHome,
+              runId,
+              baseSha: effectiveBaseSha,
+              artifactDir: checkerArtifactDir,
+              emptyRoDir,
+              supervisor: this.supervisor,
+              catalog: this.catalog,
+            });
+            counterexampleResults.push(ceRes);
+          }
+        }
+      }
+
+      // Persist review row + checker.finished outbox atomically
+      const reviewStream = `run:${runId}`;
+      const checkerOutbox: OutboxEventEnvelope = {
+        schema_version: 1,
+        event_id: generateUlid(),
+        source_id: this.sourceId,
+        stream: reviewStream,
+        seq: this.repo.peekNextStreamSeq(reviewStream),
+        epoch: null,
+        occurred_at: new Date().toISOString(),
+        fencing_token: fencingToken,
+        provenance: {
+          origin: 'agent',
+          integrity: 'unverified',
+          taint: 'clean',
+          review: 'unreviewed',
+          channel: 'uds_orchestrator',
+        },
+        event_type: 'checker.finished',
+        payload: {
+          execution_id: checkerExecutionId,
+          checker_provider: checkerInvocation.provider,
+          checker_model: checkerInvocation.model,
+          result: checkerResult,
+        },
+      };
+
+      this.repo.recordReview({
+        runId,
+        attemptId: checkerAttempt.attempt_id,
+        executionId: checkerExecutionId,
+        checkerProvider: checkerInvocation.provider,
+        checkerModel: checkerInvocation.model ?? null,
+        result: checkerResult,
+        evidenceMetadata:
+          counterexampleResults.length > 0
+            ? {
+                evidence: checkerResult.evidence,
+                counterexamples: counterexampleResults,
+              }
+            : checkerResult.evidence,
+        outboxEnvelope: checkerOutbox,
+      });
+
+      const decision = evaluateReviewDecision({
+        gatesPassed: gateResult.passed,
+        scopeCompliant: gateResult.scopeGuard.compliant,
+        taskEffectiveRiskLevel,
+        checkerResult,
+      });
+
+      if (decision.action === 'REJECT_INVALID_APPROVAL') {
+        this.repo.finishAttempt({
+          attemptId: checkerAttempt.attempt_id,
+          status: 'FAILED',
+          countedAgainstRepair: false,
+        });
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'FAILED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.invalid_approval_rejected',
+          eventPayload: { reason: decision.reason, detail: decision.detail },
+          updates: {
+            blocked_reason: decision.detail,
+          },
+        });
+      }
+
+      if (decision.action === 'HOLD_FOR_HUMAN') {
+        this.repo.finishAttempt({
+          attemptId: checkerAttempt.attempt_id,
+          status: checkerResult.verdict === 'UNAVAILABLE' ? 'FAILED' : 'COMPLETED',
+          countedAgainstRepair: false,
+        });
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType:
+            decision.reason === 'CHECKER_UNAVAILABLE'
+              ? 'checker.unavailable_hold'
+              : 'checker.concerns_critical_hold',
+          eventPayload: {
+            reason: decision.reason,
+            detail: decision.detail,
+            concerns: checkerResult.concerns,
+          },
+          updates: {
+            blocked_reason: redactText(decision.detail).redacted,
+          },
+        });
+      }
+
+      if (decision.action === 'RETRY_MAKER') {
+        const evidenceLines = decision.evidence.map((ev) => {
+          const loc =
+            ev.file !== undefined
+              ? `${ev.file}${ev.line !== undefined ? `:${String(ev.line)}` : ''}`
+              : (ev.command_or_test ?? 'evidence');
+          return `- [${loc}] ${ev.violation}`;
+        });
+        const ceLines = counterexampleResults.map(
+          (ce) => `- Counterexample "${ce.command}" -> ${ce.status} (exit=${String(ce.exitCode)})`,
+        );
+        const checkerFeedback = redactText(
+          [
+            `Checker (${checkerInvocation.provider}) REJECTED_WITH_EVIDENCE: ${decision.summary}`,
+            ...evidenceLines,
+            ...ceLines,
+          ].join('\n'),
+        ).redacted;
+
+        const checkerFingerprint = computeFailureFingerprint('checker', 1, checkerFeedback);
+        const previousRepairAttempts = this.repo
+          .listAttempts(runId)
+          .filter(
+            (a) =>
+              a.attempt_id !== checkerAttempt.attempt_id &&
+              a.attempt_id !== attempt.attempt_id &&
+              a.counted_against_repair === 1,
+          );
+        const loopCheck = detectExecutionLoop({
+          previousFailureFingerprints: previousRepairAttempts
+            .map((a) => a.failure_fingerprint)
+            .filter((v): v is string => v !== null),
+          currentFailureFingerprint: checkerFingerprint,
+          previousDiffHashes: previousRepairAttempts
+            .map((a) => a.diff_hash)
+            .filter((v): v is string => v !== null),
+          currentDiffHash: gateResult.diffHash,
+        });
+
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.finishAttempt({
+          attemptId: checkerAttempt.attempt_id,
+          status: 'FAILED',
+          diffHash: gateResult.diffHash,
+          failureFingerprint: checkerFingerprint,
+          countedAgainstRepair: true,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+
+        const currentRun = this.repo.getTaskRun(runId)!;
+        const nextRepairCount = currentRun.repair_attempts_used + 1;
+
+        if (loopCheck.loopDetected) {
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'BLOCKED_ON_HUMAN',
+            expectedFencingToken: fencingToken,
+            eventType: 'loop.detected',
+            eventPayload: { reason: loopCheck.reason, detail: loopCheck.detail },
+            updates: {
+              repair_attempts_used: nextRepairCount,
+              last_diff_hash: gateResult.diffHash,
+              last_failure_fingerprint: checkerFingerprint,
+              last_gate_feedback: checkerFeedback,
+              blocked_reason: `${loopCheck.reason}: ${loopCheck.detail}`,
+            },
+          });
+        }
+
+        const canRepair = canConsumeRepairAttempt(budgets, {
+          repair_attempts_used: currentRun.repair_attempts_used,
+          model_calls_used: currentRun.model_calls_used,
+          estimated_cost_usd: currentRun.estimated_cost_usd,
+        });
+
+        const requeued = this.repo.transitionTaskRun({
+          runId,
+          toState: 'RETRY_QUEUED',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.rejected_retry_queued',
+          eventPayload: {
+            repair_attempts_used: nextRepairCount,
+            max_repair_attempts: budgets.max_repair_attempts,
+            counterexamples: counterexampleResults.map((c) => ({
+              command: c.command,
+              status: c.status,
+            })),
+          },
+          updates: {
+            repair_attempts_used: nextRepairCount,
+            last_diff_hash: gateResult.diffHash,
+            last_failure_fingerprint: checkerFingerprint,
+            last_gate_feedback: checkerFeedback,
+          },
+        });
+
+        if (!canRepair || currentRun.model_calls_used >= budgets.max_model_calls) {
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'FAILED_TERMINAL',
+            eventType: 'run.repair_budget_exhausted',
+            eventPayload: {
+              repair_attempts_used: nextRepairCount,
+              max_repair_attempts: budgets.max_repair_attempts,
+            },
+            updates: {
+              blocked_reason: `Budget exhausted after Checker rejection (repair=${nextRepairCount}/${budgets.max_repair_attempts})`,
+              completed_at: new Date().toISOString(),
+            },
+          });
+        }
+
+        return requeued;
+      }
+
+      // INTEGRATE (APPROVED or non-critical CONCERNS)
+      this.repo.finishAttempt({
+        attemptId: checkerAttempt.attempt_id,
+        status: 'COMPLETED',
+        diffHash: gateResult.diffHash,
+        countedAgainstRepair: false,
+      });
+    }
+
+    // 6. INTEGRATING
     this.repo.transitionTaskRun({
       runId,
       toState: 'INTEGRATING',
@@ -710,7 +1425,6 @@ export class OrchestratorRunner {
       message: `orch(${plan.plan_id}/${task.id}): ${task.title}`,
     });
 
-    // Persist durable integration_intent BEFORE git update-ref (verifying fencing_token — SEC-010)
     const intent = this.repo.createIntegrationIntent({
       runId,
       attemptId: attempt.attempt_id,
@@ -743,7 +1457,6 @@ export class OrchestratorRunner {
       targetRef: currentRun.target_ref,
     });
 
-    // Atomically confirm integration_intent COMMITTED + TaskRun APPROVED + outbox event
     const intStream = `run:${runId}`;
     const integrationOutbox: OutboxEventEnvelope = {
       schema_version: 1,

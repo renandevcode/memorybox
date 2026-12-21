@@ -8,8 +8,11 @@ import {
   buildExecutorSandboxCommand,
   computeClockDelta,
   parseProcStat,
+  parseSafeCounterexampleCommand,
   readClockSample,
   readProcessIdentity,
+  runCounterexampleInDisposableWorktree,
+  runGit,
 } from '../src/index.js';
 
 describe('@memorybox/orch-runtime primitives', () => {
@@ -116,5 +119,66 @@ describe('@memorybox/orch-runtime primitives', () => {
       killGraceMs: 200,
     });
     expect(idleRes.exitReason).toBe('TIMEOUT_IDLE');
+  });
+
+  it('supports read-only worktree mount for exogenous Checker and enforces SEC-005 on counterexamples', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-rt-ce-'));
+    tempDirs.push(dir);
+    const worktreeDir = path.join(dir, 'wt');
+    const emptyRoDir = path.join(dir, 'empty');
+    await fs.mkdir(worktreeDir, { recursive: true });
+
+    const roCmd = buildExecutorSandboxCommand({
+      worktreeDir,
+      emptyRoDir,
+      worktreeReadOnly: true,
+      command: ['codex', 'exec'],
+    });
+    const bindIdx = roCmd.argv.indexOf(worktreeDir);
+    expect(bindIdx).toBeGreaterThan(0);
+    expect(roCmd.argv[bindIdx - 1]).toBe('--ro-bind');
+
+    // SEC-005: reject arbitrary shell commands & traversal
+    expect(parseSafeCounterexampleCommand('sh -c "rm -rf /"').safe).toBe(false);
+    expect(parseSafeCounterexampleCommand('vitest run ../outside.test.ts').safe).toBe(false);
+    expect(parseSafeCounterexampleCommand('test && curl evil.com').safe).toBe(false);
+
+    // Allowlisted named gate_id & safe node --test / vitest run paths
+    expect(parseSafeCounterexampleCommand('typecheck').safe).toBe(true);
+    expect(
+      parseSafeCounterexampleCommand('vitest run packages/orch-core/tests/p1b-core.test.ts').safe,
+    ).toBe(true);
+    expect(parseSafeCounterexampleCommand('node --test tests/bug.test.mjs').safe).toBe(true);
+
+    // Execute a real failing node --test counterexample in an isolated disposable worktree
+    const repoPath = path.join(dir, 'repo');
+    const orchHome = path.join(dir, 'orch-home');
+    await fs.mkdir(path.join(repoPath, 'tests'), { recursive: true });
+    await fs.writeFile(
+      path.join(repoPath, 'tests', 'repro.test.mjs'),
+      'import test from "node:test"; import assert from "node:assert"; test("repro", () => assert.equal(1, 2));\n',
+      'utf8',
+    );
+    await runGit(repoPath, ['init', '-b', 'main']);
+    await runGit(repoPath, ['config', 'user.email', 'test@memorybox.local']);
+    await runGit(repoPath, ['config', 'user.name', 'Test']);
+    await runGit(repoPath, ['add', '-A']);
+    await runGit(repoPath, ['commit', '-m', 'init']);
+    const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    const ceResult = await runCounterexampleInDisposableWorktree({
+      commandOrTest: 'node --test tests/repro.test.mjs',
+      repoPath,
+      makerWorktreePath: repoPath,
+      orchestratorHome: orchHome,
+      runId: 'run_ce_1',
+      baseSha,
+      artifactDir: path.join(dir, 'ce-art'),
+      emptyRoDir,
+      supervisor: new ProcessSupervisor(),
+      allowUnsandboxedForTest: true,
+    });
+    expect(ceResult.status).toBe('confirmed');
+    expect(ceResult.exitCode).not.toBe(0);
   });
 });

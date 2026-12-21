@@ -68,3 +68,27 @@ export {
   type LoopDetectionResult,
   type TaskBudgets,
 } from './budgets.js';
+
+export {
+  classifyDecisionLevel,
+  type ClassifyDecisionLevelInput,
+  type DecisionLevelClassification,
+} from './autonomy-classifier.js';
+
+export {
+  resolveDecisionDeterministically,
+  type ApprovedDecisionSnapshot,
+  type DeterministicResolutionResult,
+  type DeterministicResolutionSource,
+  type GateRunEvidenceSnapshot,
+  type ResolveDecisionInput,
+} from './deterministic-resolver.js';
+
+export {
+  evaluateReviewDecision,
+  validateExogenousChecker,
+  type EvaluateReviewDecisionInput,
+  type ExogenousCheckerValidation,
+  type ReviewPolicyDecision,
+  type ValidateExogenousCheckerInput,
+} from './review-policy.js';

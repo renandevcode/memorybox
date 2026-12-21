@@ -57,7 +57,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1]);
+      expect(handle.appliedMigrations).toEqual([1, 2]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -85,6 +85,9 @@ describe('@memorybox/orch-persistence', () => {
         'provider_health',
         'events',
         'outbox',
+        'telegram_bot_state',
+        'telegram_updates',
+        'telegram_daily_cards',
       ]) {
         expect(names.has(required), `missing table ${required}`).toBe(true);
       }
@@ -189,6 +192,136 @@ describe('@memorybox/orch-persistence', () => {
         }),
       ).toThrow();
       expect(repo.getTaskRun(runId)?.state).toBe('CLAIMED');
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('supports atomic Decision CAS, timeout=DENY expiration, idempotent rule.proposed, and Telegram offset persistence', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pers-p1b-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec(makePlan());
+      const runId = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!.run_id;
+
+      const { lease } = repo.acquireLease({ runId, holderId: 'h1' });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'PREPARING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'test.prep',
+      });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'EXECUTING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'test.exec',
+      });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'BLOCKED_ON_DECISION',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'test.needs_dec',
+      });
+
+      const created = repo.createDecisionChallenge({
+        runId,
+        executionId: null,
+        expectedFencingToken: lease.fencing_token,
+        question: {
+          question_id: 'q-cas',
+          execution_id: 'exec-cas',
+          category: 'product',
+          question: 'Pick format',
+          options: [
+            { id: 'json', label: 'JSON' },
+            { id: 'yaml', label: 'YAML' },
+          ],
+          affected_paths: ['src/config.ts'],
+          evidence_refs: [],
+        },
+        riskLevel: 3,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        blockedReason: 'Waiting on human',
+      });
+      expect(created.run.state).toBe('BLOCKED_ON_HUMAN');
+      expect(created.decision.status).toBe('OPEN');
+
+      // First CAS succeeds
+      const first = repo.resolveDecisionByHumanCas({
+        decisionId: created.decision.decision_id,
+        chosenOptionId: 'json',
+        chosenOptionLabel: 'JSON',
+        answeredBy: 'telegram:12345',
+        humanMessageId: 'msg-99',
+        nowIso: '2026-12-21T12:00:00.000Z',
+      });
+      expect(first.applied).toBe(true);
+      if (first.applied) {
+        expect(first.run.state).toBe('RETRY_QUEUED');
+        expect(first.decision.scope).toBe('work_item');
+        expect(first.decision.reusable).toBe(0);
+      }
+
+      // Duplicate CAS is a strict no-op (exactly 1 decision.answered in outbox)
+      const second = repo.resolveDecisionByHumanCas({
+        decisionId: created.decision.decision_id,
+        chosenOptionId: 'yaml',
+        chosenOptionLabel: 'YAML',
+        answeredBy: 'telegram:12345',
+        humanMessageId: 'msg-100',
+        nowIso: '2026-12-21T12:00:05.000Z',
+      });
+      expect(second.applied).toBe(false);
+      const answeredOutbox = repo
+        .listOutbox('PENDING')
+        .filter((o) => o.event_type === 'decision.answered');
+      expect(answeredOutbox).toHaveLength(1);
+
+      // Idempotent rule.proposed ("Vale sempre?")
+      const prop1 = repo.proposeRuleFromDecisionCas({
+        decisionId: created.decision.decision_id,
+        title: 'Always use JSON',
+        bodyMd: 'Human approved JSON format.',
+      });
+      expect(prop1.applied).toBe(true);
+      const prop2 = repo.proposeRuleFromDecisionCas({
+        decisionId: created.decision.decision_id,
+        title: 'Always use JSON',
+        bodyMd: 'Duplicate click',
+      });
+      expect(prop2.applied).toBe(false);
+      const ruleOutbox = repo.listOutbox('PENDING').filter((o) => o.event_type === 'rule.proposed');
+      expect(ruleOutbox).toHaveLength(1);
+
+      // Telegram update persistence before offset advance
+      expect(repo.getTelegramPollOffset()).toBe(0);
+      const upd1 = repo.recordTelegramUpdateAndAdvanceOffset({
+        updateId: 500,
+        fromId: 12345,
+        chatId: 12345,
+        chatType: 'private',
+        kind: 'callback_query',
+        authorized: true,
+        payloadRedacted: 'd:dec:json',
+      });
+      expect(upd1.alreadyProcessed).toBe(false);
+      expect(upd1.nextOffset).toBe(501);
+      expect(repo.getTelegramPollOffset()).toBe(501);
+
+      const upd1Dup = repo.recordTelegramUpdateAndAdvanceOffset({
+        updateId: 500,
+        fromId: 12345,
+        chatId: 12345,
+        chatType: 'private',
+        kind: 'callback_query',
+        authorized: true,
+        payloadRedacted: 'd:dec:json',
+      });
+      expect(upd1Dup.alreadyProcessed).toBe(true);
     } finally {
       handle.close();
     }

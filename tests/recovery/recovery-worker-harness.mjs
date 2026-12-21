@@ -144,6 +144,7 @@ const runner = new OrchestratorRunner({
   maker,
   catalog,
   hooks,
+  allowDirectIntegration: true,
 });
 
 await runner.runAll({ planId });

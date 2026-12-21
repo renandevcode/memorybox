@@ -38,6 +38,9 @@
       "path": "./packages/orch-adapters"
     },
     {
+      "path": "./packages/orch-telegram"
+    },
+    {
       "path": "./packages/orch-cli"
     }
   ]

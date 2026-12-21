@@ -1,11 +1,21 @@
+import { createHash, randomBytes } from 'node:crypto';
 import type BetterSqlite3 from 'better-sqlite3';
 import {
+  ApprovalChallengeSchema,
+  CheckerResultSchema,
   OutboxEventEnvelopeSchema,
+  type ApprovalChannel,
+  type ApprovalStatus,
+  type ApprovalTargetType,
+  type CheckerResult,
+  type CheckerVerdict,
   type ContentHash,
   type GateStatus,
   type OutboxEventEnvelope,
   type PlanSpec,
   type PlanTask,
+  type RiskLevel,
+  type WorkerQuestion,
 } from '@memorybox/contracts';
 import {
   assertValidTaskRunTransition,
@@ -88,6 +98,8 @@ export interface TaskRunRecord {
   readonly last_diff_hash: string | null;
   readonly last_failure_fingerprint: string | null;
   readonly last_gate_feedback: string | null;
+  readonly last_decision_feedback: string | null;
+  readonly last_deny_cause: string | null;
   readonly snapshot_id: string | null;
   readonly briefing_hash: string | null;
   readonly worktree_path: string | null;
@@ -167,6 +179,77 @@ export interface GateRunRecord {
   readonly created_at: string;
 }
 
+export interface ReviewRecord {
+  readonly review_id: string;
+  readonly run_id: string;
+  readonly attempt_id: string;
+  readonly execution_id: string | null;
+  readonly checker_provider: string;
+  readonly checker_model: string | null;
+  readonly verdict: CheckerVerdict;
+  readonly scope_compliant: number;
+  readonly summary: string;
+  readonly evidence_json: string;
+  readonly concerns_json: string;
+  readonly created_at: string;
+}
+
+export interface DecisionRecord {
+  readonly decision_id: string;
+  readonly run_id: string;
+  readonly execution_id: string | null;
+  readonly challenge_id: string;
+  readonly target_type: ApprovalTargetType;
+  readonly content_hash: string;
+  readonly nonce: string;
+  readonly required_channel: ApprovalChannel;
+  readonly risk_level: RiskLevel;
+  readonly is_security_critical: number;
+  readonly status: ApprovalStatus;
+  readonly question_json: string;
+  readonly chosen_option_id: string | null;
+  readonly answered_by: string | null;
+  readonly human_message_id: string | null;
+  readonly scope: 'work_item' | 'project' | 'org';
+  readonly reusable: number;
+  readonly last_deny_cause: string | null;
+  readonly telegram_chat_id: string | null;
+  readonly telegram_message_id: number | null;
+  readonly card_sent_at: string | null;
+  readonly card_send_count: number;
+  readonly rule_proposed: number;
+  readonly expires_at: string;
+  readonly created_at: string;
+  readonly resolved_at: string | null;
+}
+
+export interface TelegramUpdateRecord {
+  readonly update_id: number;
+  readonly from_id: number | null;
+  readonly chat_id: number | null;
+  readonly chat_type: string | null;
+  readonly kind: 'callback_query' | 'message' | 'ignored';
+  readonly authorized: number;
+  readonly payload_redacted: string;
+  readonly processed_at: string;
+}
+
+export type HumanDecisionCasResult =
+  | {
+      readonly applied: true;
+      readonly decision: DecisionRecord;
+      readonly run: TaskRunRecord;
+    }
+  | {
+      readonly applied: false;
+      readonly reason: 'not_found' | 'already_resolved' | 'expired';
+      readonly decision: DecisionRecord | null;
+    };
+
+export type RuleProposalCasResult =
+  | { readonly applied: true; readonly proposalId: string; readonly decision: DecisionRecord }
+  | { readonly applied: false; readonly reason: 'not_found' | 'not_approved' | 'already_proposed' };
+
 export type IntegrationIntentStatus = 'PENDING' | 'COMMITTED' | 'ABORTED' | 'CONFLICT';
 
 export interface IntegrationIntentRecord {
@@ -243,6 +326,8 @@ export interface TransitionTaskRunInput {
     readonly last_diff_hash?: string | null;
     readonly last_failure_fingerprint?: string | null;
     readonly last_gate_feedback?: string | null;
+    readonly last_decision_feedback?: string | null;
+    readonly last_deny_cause?: string | null;
     readonly snapshot_id?: string | null;
     readonly briefing_hash?: string | null;
     readonly worktree_path?: string | null;
@@ -694,6 +779,8 @@ export class OrchestratorRepository {
                last_diff_hash = ?,
                last_failure_fingerprint = ?,
                last_gate_feedback = ?,
+               last_decision_feedback = ?,
+               last_deny_cause = ?,
                snapshot_id = ?,
                briefing_hash = ?,
                worktree_path = ?,
@@ -716,6 +803,10 @@ export class OrchestratorRepository {
             ? u.last_failure_fingerprint
             : current.last_failure_fingerprint,
           u.last_gate_feedback !== undefined ? u.last_gate_feedback : current.last_gate_feedback,
+          u.last_decision_feedback !== undefined
+            ? u.last_decision_feedback
+            : current.last_decision_feedback,
+          u.last_deny_cause !== undefined ? u.last_deny_cause : current.last_deny_cause,
           u.snapshot_id !== undefined ? u.snapshot_id : current.snapshot_id,
           u.briefing_hash !== undefined ? u.briefing_hash : current.briefing_hash,
           u.worktree_path !== undefined ? u.worktree_path : current.worktree_path,
@@ -1363,5 +1454,913 @@ export class OrchestratorRepository {
         .all(status) as OutboxRecord[];
     }
     return this.db.prepare('SELECT * FROM outbox ORDER BY outbox_id ASC').all() as OutboxRecord[];
+  }
+
+  /**
+   * Returns all distinct Maker providers that executed for a TaskRun (authoritative `diff_authors`
+   * source for SEC-006: `checker.provider ∉ diff_authors`).
+   */
+  listMakerProvidersForRun(runId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT e.provider AS provider
+         FROM executions e
+         INNER JOIN attempts a ON a.attempt_id = e.attempt_id
+         WHERE e.run_id = ? AND a.role = 'maker'
+         ORDER BY e.provider ASC`,
+      )
+      .all(runId) as Array<{ readonly provider: string }>;
+    return rows.map((r) => r.provider);
+  }
+
+  /**
+   * Atomically persists a Checker review in `reviews`, appends `checker.finished` to `events`,
+   * and optionally enqueues the validated `OutboxEventEnvelope` in `outbox`.
+   */
+  recordReview(input: {
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly executionId?: string | null;
+    readonly checkerProvider: string;
+    readonly checkerModel?: string | null;
+    readonly result: CheckerResult;
+    readonly evidenceMetadata?: unknown;
+    readonly outboxEnvelope?: OutboxEventEnvelope;
+  }): ReviewRecord {
+    const validated = CheckerResultSchema.parse(input.result);
+    const tx = this.db.transaction((): ReviewRecord => {
+      const reviewId = generateEntityId('rev');
+      const now = new Date().toISOString();
+      const run = this.getTaskRun(input.runId);
+      const evidencePayload =
+        input.evidenceMetadata !== undefined ? input.evidenceMetadata : validated.evidence;
+
+      this.db
+        .prepare(
+          `INSERT INTO reviews (
+            review_id, run_id, attempt_id, execution_id, checker_provider, checker_model,
+            verdict, scope_compliant, summary, evidence_json, concerns_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          reviewId,
+          input.runId,
+          input.attemptId,
+          input.executionId ?? null,
+          input.checkerProvider,
+          input.checkerModel ?? null,
+          validated.verdict,
+          validated.scope_compliant ? 1 : 0,
+          validated.summary,
+          JSON.stringify(evidencePayload),
+          JSON.stringify(validated.concerns),
+          now,
+        );
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'checker.finished',
+        fencingToken: run?.fencing_token ?? null,
+        payload: {
+          review_id: reviewId,
+          checker_provider: input.checkerProvider,
+          checker_model: input.checkerModel ?? null,
+          verdict: validated.verdict,
+          scope_compliant: validated.scope_compliant,
+          concerns_count: validated.concerns.length,
+        },
+        createdAt: now,
+      });
+
+      if (input.outboxEnvelope !== undefined) {
+        this.appendOutboxInternal(input.outboxEnvelope, now);
+      }
+
+      return this.db
+        .prepare('SELECT * FROM reviews WHERE review_id = ?')
+        .get(reviewId) as ReviewRecord;
+    });
+    return tx();
+  }
+
+  listReviews(runId: string): ReviewRecord[] {
+    return this.db
+      .prepare('SELECT * FROM reviews WHERE run_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(runId) as ReviewRecord[];
+  }
+
+  /**
+   * Records a Stage A deterministic resolution (Level 0–2) and atomically transitions the
+   * TaskRun `BLOCKED_ON_DECISION -> RETRY_QUEUED` with the resolution attached to
+   * `last_decision_feedback` (zero `repair_budget` consumed; never `origin: 'human'`).
+   */
+  recordDeterministicDecision(input: {
+    readonly runId: string;
+    readonly executionId: string | null;
+    readonly expectedFencingToken: number;
+    readonly question: WorkerQuestion;
+    readonly riskLevel: RiskLevel;
+    readonly chosenOptionId: string;
+    readonly chosenOptionLabel: string;
+    readonly rationale: string;
+    readonly evidenceRefs: readonly string[];
+    readonly source: string;
+  }): { readonly decision: DecisionRecord; readonly run: TaskRunRecord } {
+    const tx = this.db.transaction(() => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      if (current.fencing_token !== input.expectedFencingToken) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+      assertValidTaskRunTransition(current.state, 'RETRY_QUEUED');
+
+      const now = new Date().toISOString();
+      const decisionId = generateEntityId('dec');
+      const challengeId = generateEntityId('chl');
+      const contentHash = `sha256:${createHash('sha256')
+        .update(JSON.stringify({ run_id: input.runId, question: input.question }), 'utf8')
+        .digest('hex')}`;
+      const nonce = randomBytes(16).toString('hex');
+
+      this.db
+        .prepare(
+          `INSERT INTO decisions (
+            decision_id, run_id, execution_id, challenge_id, target_type, content_hash,
+            nonce, required_channel, risk_level, is_security_critical, status, question_json,
+            chosen_option_id, answered_by, human_message_id, scope, reusable,
+            expires_at, created_at, resolved_at
+          ) VALUES (?, ?, ?, ?, 'decision', ?, ?, 'interactive_verified', ?, 0, 'APPROVED', ?, ?, 'deterministic_resolver', NULL, 'work_item', 0, ?, ?, ?)`,
+        )
+        .run(
+          decisionId,
+          input.runId,
+          input.executionId,
+          challengeId,
+          contentHash,
+          nonce,
+          input.riskLevel,
+          JSON.stringify(input.question),
+          input.chosenOptionId,
+          now,
+          now,
+          now,
+        );
+
+      const feedback = [
+        `Decision ${decisionId} resolved deterministically (${input.source}):`,
+        `Question: ${input.question.question}`,
+        `Chosen option: ${input.chosenOptionId} — ${input.chosenOptionLabel}`,
+        `Rationale: ${input.rationale}`,
+        `Evidence: ${input.evidenceRefs.join(', ')}`,
+      ].join('\n');
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'RETRY_QUEUED',
+               last_decision_feedback = ?,
+               blocked_reason = NULL,
+               last_deny_cause = NULL,
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(feedback, now, input.runId);
+
+      this.releaseLease(input.runId, input.expectedFencingToken);
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'decision.resolved_deterministic',
+        fencingToken: current.fencing_token,
+        payload: {
+          from_state: current.state,
+          to_state: 'RETRY_QUEUED',
+          decision_id: decisionId,
+          chosen_option_id: input.chosenOptionId,
+          source: input.source,
+          evidence_refs: input.evidenceRefs,
+        },
+        createdAt: now,
+      });
+
+      const decision = this.getDecision(decisionId)!;
+      const run = this.getTaskRun(input.runId)!;
+      return { decision, run };
+    });
+    return tx();
+  }
+
+  /**
+   * Creates an OPEN `ApprovalChallenge` decision record (SEC-002), transitions the TaskRun
+   * to `BLOCKED_ON_HUMAN`, releases the execution lease, and appends `decision.requested` to
+   * `events` and `outbox` in ONE SQLite transaction.
+   */
+  createDecisionChallenge(input: {
+    readonly runId: string;
+    readonly executionId: string | null;
+    readonly expectedFencingToken?: number;
+    readonly question: WorkerQuestion;
+    readonly riskLevel: RiskLevel;
+    readonly isSecurityCritical?: boolean;
+    readonly requiredChannel?: ApprovalChannel;
+    readonly expiresAt: string;
+    readonly blockedReason: string;
+    readonly sourceId?: string;
+  }): { readonly decision: DecisionRecord; readonly run: TaskRunRecord } {
+    const tx = this.db.transaction(() => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      if (
+        input.expectedFencingToken !== undefined &&
+        current.fencing_token !== input.expectedFencingToken
+      ) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+      assertValidTaskRunTransition(current.state, 'BLOCKED_ON_HUMAN');
+
+      const now = new Date().toISOString();
+      const decisionId = generateEntityId('dec');
+      const challengeId = generateEntityId('chl');
+      const contentHash = `sha256:${createHash('sha256')
+        .update(JSON.stringify({ run_id: input.runId, question: input.question }), 'utf8')
+        .digest('hex')}`;
+      const nonce = randomBytes(16).toString('hex');
+      const requiredChannel = input.requiredChannel ?? 'telegram';
+
+      // Validate ApprovalChallenge shape against @memorybox/contracts before persisting
+      ApprovalChallengeSchema.parse({
+        challenge_id: challengeId,
+        target_type: 'decision',
+        content_hash: contentHash,
+        nonce,
+        required_channel: requiredChannel,
+        expires_at: input.expiresAt,
+        status: 'OPEN',
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO decisions (
+            decision_id, run_id, execution_id, challenge_id, target_type, content_hash,
+            nonce, required_channel, risk_level, is_security_critical, status, question_json,
+            scope, reusable, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, 'decision', ?, ?, ?, ?, ?, 'OPEN', ?, 'work_item', 0, ?, ?)`,
+        )
+        .run(
+          decisionId,
+          input.runId,
+          input.executionId,
+          challengeId,
+          contentHash,
+          nonce,
+          requiredChannel,
+          input.riskLevel,
+          input.isSecurityCritical === true ? 1 : 0,
+          JSON.stringify(input.question),
+          input.expiresAt,
+          now,
+        );
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'BLOCKED_ON_HUMAN',
+               blocked_reason = ?,
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(input.blockedReason, now, input.runId);
+
+      this.releaseLease(input.runId);
+
+      const stream = `run:${input.runId}`;
+      const eventInfo = this.appendEventInternal({
+        stream,
+        runId: input.runId,
+        eventType: 'decision.requested',
+        fencingToken: current.fencing_token,
+        payload: {
+          from_state: current.state,
+          to_state: 'BLOCKED_ON_HUMAN',
+          decision_id: decisionId,
+          challenge_id: challengeId,
+          risk_level: input.riskLevel,
+          expires_at: input.expiresAt,
+        },
+        createdAt: now,
+      });
+
+      const outboxEnvelope: OutboxEventEnvelope = {
+        schema_version: 1,
+        event_id: eventInfo.eventId,
+        source_id: input.sourceId ?? 'orchestrator',
+        stream,
+        seq: eventInfo.streamSeq,
+        epoch: null,
+        occurred_at: now,
+        fencing_token: current.fencing_token,
+        provenance: {
+          origin: 'system',
+          integrity: 'verified',
+          taint: 'clean',
+          review: 'unreviewed',
+          channel: 'uds_orchestrator',
+        },
+        event_type: 'decision.requested',
+        payload: {
+          decision_id: decisionId,
+          question: input.question,
+          risk_level: input.riskLevel,
+          expires_at: input.expiresAt,
+        },
+      };
+      this.appendOutboxInternal(outboxEnvelope, now);
+
+      return {
+        decision: this.getDecision(decisionId)!,
+        run: this.getTaskRun(input.runId)!,
+      };
+    });
+    return tx();
+  }
+
+  getDecision(decisionId: string): DecisionRecord | null {
+    const row = this.db.prepare('SELECT * FROM decisions WHERE decision_id = ?').get(decisionId) as
+      DecisionRecord | undefined;
+    return row ?? null;
+  }
+
+  listDecisions(filter?: {
+    readonly runId?: string;
+    readonly status?: ApprovalStatus;
+  }): DecisionRecord[] {
+    if (filter?.runId !== undefined && filter.status !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM decisions WHERE run_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.runId, filter.status) as DecisionRecord[];
+    }
+    if (filter?.runId !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM decisions WHERE run_id = ? ORDER BY created_at ASC, rowid ASC')
+        .all(filter.runId) as DecisionRecord[];
+    }
+    if (filter?.status !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM decisions WHERE status = ? ORDER BY created_at ASC, rowid ASC')
+        .all(filter.status) as DecisionRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM decisions ORDER BY created_at ASC, rowid ASC')
+      .all() as DecisionRecord[];
+  }
+
+  listApprovedDecisionsForContext(input: {
+    readonly planId: string;
+    readonly workItemId?: string | null;
+  }): DecisionRecord[] {
+    if (input.workItemId !== undefined && input.workItemId !== null) {
+      return this.db
+        .prepare(
+          `SELECT d.*
+           FROM decisions d
+           INNER JOIN task_runs r ON r.run_id = d.run_id
+           WHERE d.status = 'APPROVED'
+             AND (r.plan_id = ? OR r.work_item_id = ?)
+           ORDER BY d.resolved_at ASC, d.rowid ASC`,
+        )
+        .all(input.planId, input.workItemId) as DecisionRecord[];
+    }
+    return this.db
+      .prepare(
+        `SELECT d.*
+         FROM decisions d
+         INNER JOIN task_runs r ON r.run_id = d.run_id
+         WHERE d.status = 'APPROVED' AND r.plan_id = ?
+         ORDER BY d.resolved_at ASC, d.rowid ASC`,
+      )
+      .all(input.planId) as DecisionRecord[];
+  }
+
+  /**
+   * Atomic CAS resolving an OPEN decision from an authenticated human Telegram callback:
+   * `UPDATE decisions ... WHERE decision_id = ? AND status = 'OPEN' AND expires_at > ?`.
+   * Commits `decisions` + `task_runs` (`BLOCKED_ON_HUMAN -> RETRY_QUEUED`) + `events` +
+   * `outbox` (`decision.answered`, `scope: 'work_item'`, `reusable: false`) in ONE transaction.
+   * Duplicate callbacks are strictly idempotent no-ops.
+   */
+  resolveDecisionByHumanCas(input: {
+    readonly decisionId: string;
+    readonly chosenOptionId: string;
+    readonly chosenOptionLabel: string;
+    readonly answeredBy: string;
+    readonly humanMessageId: string;
+    readonly rawText?: string;
+    readonly sourceId?: string;
+    readonly nowIso?: string;
+  }): HumanDecisionCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): HumanDecisionCasResult => {
+      const existing = this.getDecision(input.decisionId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found', decision: null };
+      }
+
+      const updateRes = this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'APPROVED',
+               chosen_option_id = ?,
+               answered_by = ?,
+               human_message_id = ?,
+               scope = 'work_item',
+               reusable = 0,
+               last_deny_cause = NULL,
+               resolved_at = ?
+           WHERE decision_id = ?
+             AND status = 'OPEN'
+             AND expires_at > ?`,
+        )
+        .run(
+          input.chosenOptionId,
+          input.answeredBy,
+          input.humanMessageId,
+          now,
+          input.decisionId,
+          now,
+        );
+
+      if (updateRes.changes === 0) {
+        const refreshed = this.getDecision(input.decisionId);
+        const reason =
+          refreshed === null
+            ? 'not_found'
+            : refreshed.status === 'OPEN' && refreshed.expires_at <= now
+              ? 'expired'
+              : 'already_resolved';
+        return { applied: false, reason, decision: refreshed };
+      }
+
+      const run = this.getTaskRun(existing.run_id);
+      if (run === null) {
+        throw new EntityNotFoundError('TaskRun', existing.run_id);
+      }
+
+      const question = JSON.parse(existing.question_json) as WorkerQuestion;
+      const feedback = [
+        `Human decision ${existing.decision_id} approved via Telegram:`,
+        `Question: ${question.question}`,
+        `Chosen option: ${input.chosenOptionId} — ${input.chosenOptionLabel}`,
+      ].join('\n');
+
+      if (run.state === 'BLOCKED_ON_HUMAN') {
+        assertValidTaskRunTransition(run.state, 'RETRY_QUEUED');
+        this.db
+          .prepare(
+            `UPDATE task_runs
+             SET state = 'RETRY_QUEUED',
+                 last_decision_feedback = ?,
+                 blocked_reason = NULL,
+                 last_deny_cause = NULL,
+                 updated_at = ?
+             WHERE run_id = ?`,
+          )
+          .run(feedback, now, run.run_id);
+      }
+
+      const stream = `run:${run.run_id}`;
+      const eventInfo = this.appendEventInternal({
+        stream,
+        runId: run.run_id,
+        eventType: 'decision.answered',
+        fencingToken: run.fencing_token,
+        payload: {
+          from_state: run.state,
+          to_state: run.state === 'BLOCKED_ON_HUMAN' ? 'RETRY_QUEUED' : run.state,
+          decision_id: existing.decision_id,
+          chosen_option_id: input.chosenOptionId,
+          answered_by: input.answeredBy,
+          human_message_id: input.humanMessageId,
+          scope: 'work_item',
+          reusable: false,
+        },
+        createdAt: now,
+      });
+
+      const outboxEnvelope: OutboxEventEnvelope = {
+        schema_version: 1,
+        event_id: eventInfo.eventId,
+        source_id: input.sourceId ?? 'orchestrator',
+        stream,
+        seq: eventInfo.streamSeq,
+        epoch: null,
+        occurred_at: now,
+        fencing_token: run.fencing_token,
+        provenance: {
+          origin: 'human',
+          integrity: 'verified',
+          taint: 'clean',
+          review: 'approved',
+          channel: 'telegram',
+          human_message_id: input.humanMessageId,
+          raw_text: input.rawText ?? `${input.chosenOptionId}: ${input.chosenOptionLabel}`,
+        },
+        event_type: 'decision.answered',
+        payload: {
+          decision_id: existing.decision_id,
+          chosen_option_id: input.chosenOptionId,
+          answered_by: input.answeredBy,
+          human_message_id: input.humanMessageId,
+          scope: 'work_item',
+          reusable: false,
+          raw_text: input.rawText,
+        },
+      };
+      this.appendOutboxInternal(outboxEnvelope, now);
+
+      return {
+        applied: true,
+        decision: this.getDecision(existing.decision_id)!,
+        run: this.getTaskRun(run.run_id)!,
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomic CAS when human explicitly defers ("Adiar") or denies a decision:
+   * persists `last_deny_cause` and keeps the TaskRun paused in `BLOCKED_ON_HUMAN`
+   * (never auto-approves).
+   */
+  deferOrDenyDecisionByHumanCas(input: {
+    readonly decisionId: string;
+    readonly cause: 'human_deferred' | 'human_denied';
+    readonly answeredBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): HumanDecisionCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): HumanDecisionCasResult => {
+      const existing = this.getDecision(input.decisionId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found', decision: null };
+      }
+
+      const updateRes = this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'DENIED',
+               answered_by = ?,
+               human_message_id = ?,
+               last_deny_cause = ?,
+               resolved_at = ?
+           WHERE decision_id = ?
+             AND status = 'OPEN'
+             AND expires_at > ?`,
+        )
+        .run(input.answeredBy, input.humanMessageId, input.cause, now, input.decisionId, now);
+
+      if (updateRes.changes === 0) {
+        const refreshed = this.getDecision(input.decisionId);
+        const reason =
+          refreshed === null
+            ? 'not_found'
+            : refreshed.status === 'OPEN' && refreshed.expires_at <= now
+              ? 'expired'
+              : 'already_resolved';
+        return { applied: false, reason, decision: refreshed };
+      }
+
+      const run = this.getTaskRun(existing.run_id);
+      if (run === null) {
+        throw new EntityNotFoundError('TaskRun', existing.run_id);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET last_deny_cause = ?,
+               blocked_reason = ?,
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(input.cause, `Decision denied/deferred (${input.cause})`, now, run.run_id);
+
+      this.appendEventInternal({
+        stream: `run:${run.run_id}`,
+        runId: run.run_id,
+        eventType: 'decision.denied',
+        fencingToken: run.fencing_token,
+        payload: {
+          decision_id: existing.decision_id,
+          cause: input.cause,
+          answered_by: input.answeredBy,
+          human_message_id: input.humanMessageId,
+        },
+        createdAt: now,
+      });
+
+      return {
+        applied: true,
+        decision: this.getDecision(existing.decision_id)!,
+        run: this.getTaskRun(run.run_id)!,
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Explicit timeout = DENY sweep (SEC-002 / ORCHESTRATOR_SPEC §6):
+   * Atomically expires all `OPEN` decisions where `expires_at <= nowIso`, persisting
+   * `last_deny_cause = 'timeout_expired_deny'` on both `decisions` and `task_runs` while
+   * keeping each task paused in `BLOCKED_ON_HUMAN` (silence NEVER approves).
+   */
+  expireOpenDecisions(nowIso: string = new Date().toISOString()): readonly DecisionRecord[] {
+    const tx = this.db.transaction((): readonly DecisionRecord[] => {
+      const candidates = this.db
+        .prepare(
+          `SELECT * FROM decisions
+           WHERE status = 'OPEN' AND expires_at <= ?
+           ORDER BY expires_at ASC, rowid ASC`,
+        )
+        .all(nowIso) as DecisionRecord[];
+
+      const expired: DecisionRecord[] = [];
+      for (const dec of candidates) {
+        const res = this.db
+          .prepare(
+            `UPDATE decisions
+             SET status = 'EXPIRED',
+                 last_deny_cause = 'timeout_expired_deny',
+                 resolved_at = ?
+             WHERE decision_id = ?
+               AND status = 'OPEN'
+               AND expires_at <= ?`,
+          )
+          .run(nowIso, dec.decision_id, nowIso);
+        if (res.changes === 0) {
+          continue;
+        }
+
+        const run = this.getTaskRun(dec.run_id);
+        this.db
+          .prepare(
+            `UPDATE task_runs
+             SET last_deny_cause = 'timeout_expired_deny',
+                 blocked_reason = 'Decision expired (silence = DENY)',
+                 updated_at = ?
+             WHERE run_id = ?`,
+          )
+          .run(nowIso, dec.run_id);
+
+        this.appendEventInternal({
+          stream: `run:${dec.run_id}`,
+          runId: dec.run_id,
+          eventType: 'decision.expired_denied',
+          fencingToken: run?.fencing_token ?? null,
+          payload: {
+            decision_id: dec.decision_id,
+            challenge_id: dec.challenge_id,
+            last_deny_cause: 'timeout_expired_deny',
+          },
+          createdAt: nowIso,
+        });
+
+        expired.push(this.getDecision(dec.decision_id)!);
+      }
+
+      return expired;
+    });
+    return tx();
+  }
+
+  /**
+   * Atomic CAS for the optional Telegram "Vale sempre?" button:
+   * emits at most ONE `rule.proposed` (`target_state: 'proposed'`, never `'active'`) event
+   * into `outbox` and `events` in the same SQLite transaction.
+   */
+  proposeRuleFromDecisionCas(input: {
+    readonly decisionId: string;
+    readonly title: string;
+    readonly bodyMd: string;
+    readonly relatedPaths?: readonly string[];
+    readonly humanMessageId?: string;
+    readonly sourceId?: string;
+    readonly nowIso?: string;
+  }): RuleProposalCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): RuleProposalCasResult => {
+      const existing = this.getDecision(input.decisionId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found' };
+      }
+      if (existing.status !== 'APPROVED') {
+        return { applied: false, reason: 'not_approved' };
+      }
+
+      const updateRes = this.db
+        .prepare(
+          `UPDATE decisions
+           SET rule_proposed = 1
+           WHERE decision_id = ? AND status = 'APPROVED' AND rule_proposed = 0`,
+        )
+        .run(input.decisionId);
+      if (updateRes.changes === 0) {
+        return { applied: false, reason: 'already_proposed' };
+      }
+
+      const run = this.getTaskRun(existing.run_id);
+      const proposalId = generateUlid();
+      const stream = `run:${existing.run_id}`;
+      const humanMsgId = input.humanMessageId ?? existing.human_message_id ?? undefined;
+
+      const eventInfo = this.appendEventInternal({
+        stream,
+        runId: existing.run_id,
+        eventType: 'rule.proposed',
+        fencingToken: run?.fencing_token ?? null,
+        payload: {
+          proposal_id: proposalId,
+          source_decision_id: existing.decision_id,
+          title: input.title,
+          target_state: 'proposed',
+        },
+        createdAt: now,
+      });
+
+      const outboxEnvelope: OutboxEventEnvelope = {
+        schema_version: 1,
+        event_id: eventInfo.eventId,
+        source_id: input.sourceId ?? 'orchestrator',
+        stream,
+        seq: eventInfo.streamSeq,
+        epoch: null,
+        occurred_at: now,
+        fencing_token: run?.fencing_token ?? undefined,
+        provenance: {
+          origin: 'human',
+          integrity: 'verified',
+          taint: 'clean',
+          review: 'unreviewed',
+          channel: 'telegram',
+          human_message_id: humanMsgId ?? `decision:${existing.decision_id}`,
+          raw_text: input.bodyMd,
+        },
+        event_type: 'rule.proposed',
+        payload: {
+          proposal_id: proposalId,
+          source_decision_id: existing.decision_id,
+          title: input.title,
+          body_md: input.bodyMd,
+          scope: 'project',
+          authority: 'convention',
+          related_paths: [...(input.relatedPaths ?? [])],
+          target_state: 'proposed',
+          human_message_id: humanMsgId,
+        },
+      };
+      this.appendOutboxInternal(outboxEnvelope, now);
+
+      return {
+        applied: true,
+        proposalId,
+        decision: this.getDecision(existing.decision_id)!,
+      };
+    });
+    return tx();
+  }
+
+  getTelegramPollOffset(): number {
+    const row = this.db
+      .prepare(`SELECT int_value FROM telegram_bot_state WHERE state_key = 'poll_offset'`)
+      .get() as { readonly int_value: number | null } | undefined;
+    return row?.int_value ?? 0;
+  }
+
+  /**
+   * Persists a received Telegram update BEFORE advancing `poll_offset` atomically in SQLite
+   * (ORCHESTRATOR_SPEC §6). Returns `alreadyProcessed: true` if `update_id` was already seen.
+   */
+  recordTelegramUpdateAndAdvanceOffset(input: {
+    readonly updateId: number;
+    readonly fromId: number | null;
+    readonly chatId: number | null;
+    readonly chatType: string | null;
+    readonly kind: 'callback_query' | 'message' | 'ignored';
+    readonly authorized: boolean;
+    readonly payloadRedacted: string;
+    readonly nowIso?: string;
+  }): { readonly alreadyProcessed: boolean; readonly nextOffset: number } {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      const insertRes = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO telegram_updates (
+            update_id, from_id, chat_id, chat_type, kind, authorized, payload_redacted, processed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.updateId,
+          input.fromId,
+          input.chatId,
+          input.chatType,
+          input.kind,
+          input.authorized ? 1 : 0,
+          input.payloadRedacted,
+          now,
+        );
+
+      const currentOffset = this.getTelegramPollOffset();
+      const nextOffset = Math.max(currentOffset, input.updateId + 1);
+
+      this.db
+        .prepare(
+          `INSERT INTO telegram_bot_state (state_key, int_value, text_value, updated_at)
+           VALUES ('poll_offset', ?, NULL, ?)
+           ON CONFLICT(state_key) DO UPDATE SET
+             int_value = MAX(COALESCE(telegram_bot_state.int_value, 0), excluded.int_value),
+             updated_at = excluded.updated_at`,
+        )
+        .run(nextOffset, now);
+
+      return {
+        alreadyProcessed: insertRes.changes === 0,
+        nextOffset,
+      };
+    });
+    return tx();
+  }
+
+  listTelegramUpdates(): TelegramUpdateRecord[] {
+    return this.db
+      .prepare('SELECT * FROM telegram_updates ORDER BY update_id ASC')
+      .all() as TelegramUpdateRecord[];
+  }
+
+  recordTelegramCardSent(input: {
+    readonly decisionId: string;
+    readonly chatId: string;
+    readonly messageId: number;
+    readonly isSecurityBypass: boolean;
+    readonly sentAt?: string;
+  }): DecisionRecord {
+    const sentAt = input.sentAt ?? new Date().toISOString();
+    const utcDay = sentAt.slice(0, 10);
+    const tx = this.db.transaction((): DecisionRecord => {
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET telegram_chat_id = ?,
+               telegram_message_id = ?,
+               card_sent_at = ?,
+               card_send_count = card_send_count + 1
+           WHERE decision_id = ?`,
+        )
+        .run(input.chatId, input.messageId, sentAt, input.decisionId);
+
+      this.db
+        .prepare(
+          `INSERT INTO telegram_daily_cards (
+            card_log_id, utc_day, decision_id, is_security_bypass, telegram_message_id, sent_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          generateEntityId('dec'),
+          utcDay,
+          input.decisionId,
+          input.isSecurityBypass ? 1 : 0,
+          input.messageId,
+          sentAt,
+        );
+
+      const updated = this.getDecision(input.decisionId);
+      if (updated === null) {
+        throw new EntityNotFoundError('Decision', input.decisionId);
+      }
+      return updated;
+    });
+    return tx();
+  }
+
+  countTelegramCardsSentOnDay(utcDay: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM telegram_daily_cards WHERE utc_day = ?')
+      .get(utcDay) as { readonly cnt: number };
+    return row.cnt;
   }
 }

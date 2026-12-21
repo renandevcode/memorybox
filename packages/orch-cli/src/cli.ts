@@ -14,9 +14,15 @@ import {
   OrchestratorRunner,
   recoverOrchestratorState,
   terminateProcessGroup,
+  type CheckerExecutor,
   type MakerExecutor,
 } from '@memorybox/orch-runtime';
-import { ClaudeMakerAdapter, FakeAdapter } from '@memorybox/orch-adapters';
+import {
+  ClaudeMakerAdapter,
+  CodexCheckerAdapter,
+  FakeAdapter,
+  FakeCheckerAdapter,
+} from '@memorybox/orch-adapters';
 import { loadPlanInputFile } from './plan-loader.js';
 
 export interface OrchCliIO {
@@ -27,6 +33,7 @@ export interface OrchCliIO {
 export interface RunOrchCliOptions {
   readonly io?: OrchCliIO;
   readonly makerOverride?: MakerExecutor;
+  readonly checkerOverride?: CheckerExecutor;
 }
 
 interface ParsedFlags {
@@ -34,7 +41,7 @@ interface ParsedFlags {
   readonly flags: Map<string, string | boolean>;
 }
 
-const VALUE_FLAGS = new Set(['--db', '--home', '--plan', '--adapter', '--model']);
+const VALUE_FLAGS = new Set(['--db', '--home', '--plan', '--adapter', '--checker', '--model']);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
   const positionals: string[] = [];
@@ -119,6 +126,46 @@ function buildMakerFromFlags(
   throw new Error(`Unknown adapter "${adapterName}". Expected "claude" or "fake".`);
 }
 
+function buildCheckerFromFlags(
+  flags: Map<string, string | boolean>,
+  override?: CheckerExecutor,
+): { readonly checker?: CheckerExecutor; readonly allowDirectIntegration: boolean } {
+  if (override !== undefined) {
+    return { checker: override, allowDirectIntegration: false };
+  }
+  const adapterName = getStringFlag(flags, '--adapter') ?? 'claude';
+  const defaultChecker = adapterName === 'fake' ? 'fake' : 'codex';
+  const checkerName = getStringFlag(flags, '--checker') ?? defaultChecker;
+
+  if (checkerName === 'none') {
+    return { checker: undefined, allowDirectIntegration: true };
+  }
+  if (checkerName === 'codex') {
+    return {
+      checker: new CodexCheckerAdapter(),
+      allowDirectIntegration: false,
+    };
+  }
+  if (checkerName === 'fake') {
+    return {
+      checker: new FakeCheckerAdapter({
+        provider: 'codex',
+        handler: () => ({
+          result: {
+            verdict: 'APPROVED',
+            scope_compliant: true,
+            summary: 'FakeCheckerAdapter approved CLI run',
+            evidence: [],
+            concerns: [],
+          },
+        }),
+      }),
+      allowDirectIntegration: false,
+    };
+  }
+  throw new Error(`Unknown checker "${checkerName}". Expected "codex", "fake", or "none".`);
+}
+
 function printHelp(io: OrchCliIO): void {
   io.stdout(
     [
@@ -127,9 +174,9 @@ function printHelp(io: OrchCliIO): void {
       'Commands:',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
-      '  orch run [--plan <plan_id>] [--adapter claude|fake] [--db <path>] [--home <dir>] [--json]',
+      '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
-      '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--db <path>] [--home <dir>] [--json]',
+      '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch cancel <run_id|plan_id> [--db <path>] [--home <dir>] [--json]',
       '',
     ].join('\n'),
@@ -290,10 +337,16 @@ export async function runOrchCli(
       try {
         const repo = new OrchestratorRepository(handle.db);
         const maker = buildMakerFromFlags(parsed.flags, options.makerOverride);
+        const { checker, allowDirectIntegration } = buildCheckerFromFlags(
+          parsed.flags,
+          options.checkerOverride,
+        );
         const runner = new OrchestratorRunner({
           repo,
           orchestratorHome,
           maker,
+          checker,
+          allowDirectIntegration,
         });
         const summary = await runner.runAll({ planId });
         if (asJson) {

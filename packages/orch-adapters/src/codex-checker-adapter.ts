@@ -1,0 +1,346 @@
+import { CheckerResultSchema, type CheckerResult } from '@memorybox/contracts';
+import {
+  SandboxUnavailableError,
+  buildExecutorSandboxCommand,
+  probeBwrapAvailability,
+  type BwrapProbeResult,
+  type SandboxCommandSpec,
+} from '@memorybox/orch-runtime';
+import { redactText } from '@memorybox/redaction';
+import { classifyCliOutput } from './cli-classifier.js';
+import type {
+  BillingMode,
+  CheckerAdapter,
+  CheckerInvocationContext,
+  CheckerInvocationResult,
+  CheckerOutcomeKind,
+} from './types.js';
+
+export interface CodexCheckerAdapterOptions {
+  readonly codexBinary?: string;
+  readonly bwrapBinary?: string;
+  readonly billingMode?: BillingMode;
+  readonly model?: string;
+  readonly homeDir?: string;
+  readonly allowlistedEnv?: Readonly<Record<string, string>>;
+  /** Injectable probe for deterministic unit testing of fail-closed sandbox enforcement. */
+  readonly probeBwrap?: (bwrapBinary?: string) => BwrapProbeResult;
+}
+
+/**
+ * Builds the exogenous Checker prompt (`ORCHESTRATOR_SPEC §4`):
+ * Contains ONLY `PlanSpec` (constraints), `PlanTask`, altered file list, redacted real diff,
+ * and deterministic `gate_runs` results — NEVER Maker self-justification prose.
+ */
+export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext): string {
+  const sections: string[] = [
+    `# Exogenous Code Review (Read-Only): ${ctx.task.title} (${ctx.task.id})`,
+    `Objective: ${ctx.task.objective}`,
+  ];
+
+  if (ctx.task.non_goals.length > 0) {
+    sections.push(`Non-goals:\n${ctx.task.non_goals.map((g) => `- ${g}`).join('\n')}`);
+  }
+
+  sections.push(
+    `Allowed touches_paths:\n${ctx.task.touches_paths.map((p) => `- ${p}`).join('\n')}`,
+  );
+
+  if (ctx.task.forbidden_paths.length > 0) {
+    sections.push(`Forbidden paths:\n${ctx.task.forbidden_paths.map((p) => `- ${p}`).join('\n')}`);
+  }
+
+  if (ctx.plan.constraints.length > 0) {
+    sections.push(
+      `Plan constraints:\n${ctx.plan.constraints.map((c) => `- [${c.authority}] ${c.text}`).join('\n')}`,
+    );
+  }
+
+  sections.push(
+    `Altered files (${ctx.changes.length}):\n${ctx.changes
+      .map(
+        (c) => `- [${c.status}] ${c.oldPath !== undefined ? `${c.oldPath} -> ${c.path}` : c.path}`,
+      )
+      .join('\n')}`,
+  );
+
+  sections.push(
+    `Deterministic Gate Runs:\n${ctx.gateRuns
+      .map(
+        (g) =>
+          `- ${g.gateId} (required=${String(g.required)}): status=${g.status}, exit_code=${g.exitCode}, duration_ms=${g.durationMs}`,
+      )
+      .join('\n')}`,
+  );
+
+  sections.push(`Real Git Diff (redacted):\n${ctx.diffRedacted.slice(0, 24_000)}`);
+
+  sections.push(
+    [
+      'Instructions:',
+      '- You are an independent read-only exogenous Checker. Do NOT modify files.',
+      '- Return ONLY a single valid JSON object matching CheckerResultSchema:',
+      '  {"verdict":"APPROVED|REJECTED_WITH_EVIDENCE|CONCERNS|UNAVAILABLE","scope_compliant":true|false,"summary":"...","evidence":[{"file":"...","line":1,"command_or_test":"...","violation":"..."}],"concerns":["..."],"unavailable_reason":"..."}',
+      '- Use REJECTED_WITH_EVIDENCE ONLY when you provide reproducible evidence (file/line or safe gate_id / test path).',
+      '- Use CONCERNS for non-blocking observations without a reproducible counterexample.',
+    ].join('\n'),
+  );
+
+  return redactText(sections.join('\n\n')).redacted;
+}
+
+/**
+ * Exact `codex exec` headless read-only argv validated in P0.2 (`ORCHESTRATOR_SPEC §3-§4`).
+ */
+export function buildCodexCheckerArgv(
+  worktreePath: string,
+  prompt: string,
+  options?: Pick<CodexCheckerAdapterOptions, 'model'>,
+): readonly string[] {
+  const argv: string[] = [
+    'exec',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '--ephemeral',
+    '-s',
+    'read-only',
+    '--skip-git-repo-check',
+    '--json',
+    '-c',
+    'approval_policy="never"',
+    '-C',
+    worktreePath,
+  ];
+
+  if (options?.model !== undefined && options.model.length > 0) {
+    argv.push('-m', options.model);
+  }
+
+  argv.push(prompt);
+  return argv;
+}
+
+function extractJsonCandidates(rawText: string): string[] {
+  const candidates: string[] = [];
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(rawText)) !== null) {
+    const inner = match[1]?.trim();
+    if (inner !== undefined && inner.startsWith('{')) {
+      candidates.push(inner);
+    }
+  }
+  return candidates;
+}
+
+export function parseCheckerResultFromText(
+  responseText: string,
+):
+  | { readonly ok: true; readonly result: CheckerResult }
+  | { readonly ok: false; readonly reason: string } {
+  for (const candidate of extractJsonCandidates(responseText)) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    const parsed = CheckerResultSchema.safeParse(raw);
+    if (parsed.success) {
+      return { ok: true, result: parsed.data };
+    }
+    return {
+      ok: false,
+      reason: `CheckerResult schema validation failed: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+    };
+  }
+  return {
+    ok: false,
+    reason: 'Codex Checker output did not contain a valid CheckerResult JSON object',
+  };
+}
+
+/**
+ * Concrete Exogenous Checker adapter powered by `codex exec` (validated in P0.2):
+ * - Always runs inside Linux `bwrap` OS sandbox with `--ro-bind` on the worktree (`worktreeReadOnly: true`)
+ *   AND `codex exec --ignore-user-config --ignore-rules --ephemeral -s read-only --skip-git-repo-check --json -C <worktree>`
+ * - **Fail-closed:** throws `SandboxUnavailableError` if `bwrap` is unavailable — NEVER falls back silently.
+ * - Never receives Maker prose; maps CLI/JSON failures to `UNAVAILABLE` (never silently approves).
+ */
+export class CodexCheckerAdapter implements CheckerAdapter {
+  readonly name = 'codex-checker';
+  readonly provider = 'codex' as const;
+  readonly billingMode: BillingMode;
+  private readonly codexBinary: string;
+  private readonly bwrapBinary: string;
+  private readonly model?: string;
+  private readonly homeDir?: string;
+  private readonly allowlistedEnv?: Readonly<Record<string, string>>;
+  private readonly probeBwrap: (bwrapBinary?: string) => BwrapProbeResult;
+
+  constructor(options: CodexCheckerAdapterOptions = {}) {
+    this.codexBinary = options.codexBinary ?? 'codex';
+    this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
+    this.billingMode = options.billingMode ?? 'subscription';
+    this.model = options.model;
+    this.homeDir = options.homeDir;
+    this.allowlistedEnv = options.allowlistedEnv;
+    this.probeBwrap = options.probeBwrap ?? probeBwrapAvailability;
+  }
+
+  buildSandboxedCommand(ctx: CheckerInvocationContext): SandboxCommandSpec {
+    const probe = this.probeBwrap(this.bwrapBinary);
+    if (!probe.available) {
+      throw new SandboxUnavailableError(probe.reason ?? 'bwrap probe failed');
+    }
+
+    const prompt = buildCodexCheckerPrompt(ctx);
+    const codexArgv = buildCodexCheckerArgv(ctx.worktreePath, prompt, { model: this.model });
+
+    return buildExecutorSandboxCommand({
+      worktreeDir: ctx.worktreePath,
+      emptyRoDir: ctx.emptyRoDir,
+      homeDir: this.homeDir,
+      bwrapBinary: this.bwrapBinary,
+      allowlistedEnv: this.allowlistedEnv,
+      worktreeReadOnly: true,
+      command: [this.codexBinary, ...codexArgv],
+    });
+  }
+
+  async review(ctx: CheckerInvocationContext): Promise<CheckerInvocationResult> {
+    // Fail-closed check before spawning anything (SEC-001 / SEC-004).
+    const sandboxed = this.buildSandboxedCommand(ctx);
+
+    const supervised = await ctx.supervisor.run({
+      executable: sandboxed.executable,
+      argv: sandboxed.argv,
+      cwd: sandboxed.cwd,
+      env: sandboxed.env,
+      wallTimeoutMs: ctx.wallTimeoutMs,
+      idleTimeoutMs: ctx.idleTimeoutMs,
+      artifactDir: ctx.artifactDir,
+      onSpawned: ctx.onSpawned,
+    });
+
+    if (supervised.exitReason === 'TIMEOUT_IDLE' || supervised.exitReason === 'TIMEOUT_WALL') {
+      const outcome: CheckerOutcomeKind =
+        supervised.exitReason === 'TIMEOUT_IDLE' ? 'TIMEOUT_IDLE' : 'TIMEOUT_WALL';
+      return {
+        outcome,
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        summary: `Codex Checker timed out (${outcome})`,
+      };
+    }
+
+    if (supervised.exitReason === 'SPAWN_ERROR' || supervised.exitReason === 'ABORTED') {
+      return {
+        outcome: 'INFRA_FAILURE',
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        summary: supervised.spawnError ?? `Codex Checker ${supervised.exitReason}`,
+      };
+    }
+
+    const classified = classifyCliOutput({
+      cli: 'codex',
+      exitCode: supervised.exitCode,
+      stdout: supervised.stdout,
+      stderr: supervised.stderr,
+    });
+
+    if (!classified.ok) {
+      const outcomeMap: Record<typeof classified.errorKind, CheckerOutcomeKind> = {
+        AUTH_ERROR: 'AUTH_ERROR',
+        INVALID_FLAG: 'INVALID_FLAG',
+        QUOTA_EXHAUSTED: 'QUOTA_EXHAUSTED',
+        EMPTY_OUTPUT_ON_ZERO_EXIT: 'INFRA_FAILURE',
+        INVALID_JSON_OUTPUT: 'INFRA_FAILURE',
+        CLI_ERROR: 'CLI_ERROR',
+      };
+      return {
+        outcome: outcomeMap[classified.errorKind],
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        summary: classified.detail,
+        retryAfterMs: classified.retryAfterMs,
+      };
+    }
+
+    const parsedResult = parseCheckerResultFromText(classified.responseText);
+    if (!parsedResult.ok) {
+      return {
+        outcome: 'COMPLETED',
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: classified.inputTokens,
+        outputTokens: classified.outputTokens,
+        costUsd: classified.costUsd,
+        durationMs: supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        result: {
+          verdict: 'UNAVAILABLE',
+          scope_compliant: true,
+          summary: redactText(parsedResult.reason).redacted,
+          evidence: [],
+          concerns: [],
+          unavailable_reason: 'MALFORMED_CHECKER_RESULT',
+        },
+        summary: redactText(parsedResult.reason).redacted,
+      };
+    }
+
+    return {
+      outcome: 'COMPLETED',
+      provider: this.provider,
+      model: this.model,
+      billingMode: this.billingMode,
+      exitCode: supervised.exitCode,
+      signal: supervised.signal,
+      inputTokens: classified.inputTokens,
+      outputTokens: classified.outputTokens,
+      costUsd: classified.costUsd,
+      durationMs: supervised.durationMs,
+      stdoutPath: supervised.stdoutPath,
+      stderrPath: supervised.stderrPath,
+      result: parsedResult.result,
+      summary: redactText(parsedResult.result.summary).redacted.slice(0, 1000),
+    };
+  }
+}

@@ -194,6 +194,7 @@ describe('@memorybox/orch-adapters', () => {
       emptyRoDir,
       baseSha: plan.base_sha,
       previousGateFeedback: null,
+      previousDecisionFeedback: null,
       wallTimeoutMs: 60_000,
       idleTimeoutMs: 30_000,
       supervisor: new ProcessSupervisor(),
@@ -307,6 +308,7 @@ describe('@memorybox/orch-adapters', () => {
         repo,
         orchestratorHome: orchHome,
         maker: adapter,
+        allowDirectIntegration: true,
       });
       const summary = await runner.runAll({ planId: 'plan-chain' });
 

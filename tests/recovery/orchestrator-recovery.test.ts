@@ -374,6 +374,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       const runner = new OrchestratorRunner({
         repo,
         orchestratorHome: homeA,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => ({
             edits: [{ path: 'src/app.ts', content: 'export const version = "v2-resumed";\n' }],
@@ -441,6 +442,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       const runner = new OrchestratorRunner({
         repo,
         orchestratorHome: homeB,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => {
             throw new Error('Maker should NOT be invoked again after reconciled APPROVED');
@@ -517,6 +519,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       await new OrchestratorRunner({
         repo,
         orchestratorHome: orchHome,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => ({
             edits: [{ path: 'forbidden/secret.ts', content: 'export const secret = 999;\n' }],
@@ -536,6 +539,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       await new OrchestratorRunner({
         repo,
         orchestratorHome: orchHome,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => ({
             edits: [{ path: 'eslint.config.mjs', content: 'export default [{ rules: {} }];\n' }],
@@ -552,6 +556,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       await new OrchestratorRunner({
         repo,
         orchestratorHome: orchHome,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => ({
             edits: [
@@ -574,6 +579,7 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       await new OrchestratorRunner({
         repo,
         orchestratorHome: orchHome,
+        allowDirectIntegration: true,
         maker: new FakeAdapter({
           handler: () => ({
             edits: [

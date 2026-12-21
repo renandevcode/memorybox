@@ -7,6 +7,7 @@ import {
 } from '@memorybox/orch-runtime';
 import { redactText } from '@memorybox/redaction';
 import { classifyCliOutput } from './cli-classifier.js';
+import { extractWorkerQuestionFromText } from './worker-question-parser.js';
 import type {
   BillingMode,
   MakerAdapter,
@@ -55,8 +56,14 @@ export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
   }
 
   sections.push(
-    'Rules:\n- Edit files ONLY inside the current worktree and allowed touches_paths.\n- Do NOT run git commit or git push.\n- Adding new tests is permitted; do NOT edit or delete existing protected tests or linter/build configs.',
+    'Rules:\n- Edit files ONLY inside the current worktree and allowed touches_paths.\n- Do NOT run git commit or git push.\n- Adding new tests is permitted; do NOT edit or delete existing protected tests or linter/build configs.\n- If you are blocked on an ambiguity, permission, or product decision, DO NOT guess: output ONLY a JSON block with {"status":"NEEDS_DECISION","question":{"question_id":"...","execution_id":"...","category":"implementation|architecture|product|permission|risk","question":"...","options":[{"id":"...","label":"..."}],"affected_paths":[...],"evidence_refs":[...]}}.',
   );
+
+  if (ctx.previousDecisionFeedback !== null && ctx.previousDecisionFeedback.trim().length > 0) {
+    sections.push(
+      `Resolved decision from Control Plane (follow strictly):\n${redactText(ctx.previousDecisionFeedback).redacted}`,
+    );
+  }
 
   if (ctx.previousGateFeedback !== null && ctx.previousGateFeedback.trim().length > 0) {
     sections.push(
@@ -249,6 +256,26 @@ export class ClaudeMakerAdapter implements MakerAdapter {
         stderrPath: supervised.stderrPath,
         summary: classified.detail,
         retryAfterMs: classified.retryAfterMs,
+      };
+    }
+
+    const workerQuestion = extractWorkerQuestionFromText(classified.responseText, ctx.attemptId);
+    if (workerQuestion !== null) {
+      return {
+        outcome: 'NEEDS_DECISION',
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: classified.inputTokens,
+        outputTokens: classified.outputTokens,
+        costUsd: classified.costUsd,
+        durationMs: classified.durationMs ?? supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        summary: redactText(`NEEDS_DECISION: ${workerQuestion.question}`).redacted.slice(0, 1000),
+        workerQuestion,
       };
     }
 

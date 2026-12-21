@@ -1,5 +1,9 @@
 export type {
   BillingMode,
+  CheckerAdapter,
+  CheckerInvocationContext,
+  CheckerInvocationResult,
+  CheckerOutcomeKind,
   CliErrorKind,
   CliProviderName,
   MakerAdapter,
@@ -13,6 +17,8 @@ export {
   type ClassifiedCliOutput,
   type CliOutputInput,
 } from './cli-classifier.js';
+
+export { extractWorkerQuestionFromText } from './worker-question-parser.js';
 
 export {
   FakeAdapter,
@@ -28,3 +34,18 @@ export {
   buildClaudeMakerPrompt,
   type ClaudeMakerAdapterOptions,
 } from './claude-maker-adapter.js';
+
+export {
+  CodexCheckerAdapter,
+  buildCodexCheckerArgv,
+  buildCodexCheckerPrompt,
+  parseCheckerResultFromText,
+  type CodexCheckerAdapterOptions,
+} from './codex-checker-adapter.js';
+
+export {
+  FakeCheckerAdapter,
+  type FakeCheckerAdapterOptions,
+  type FakeCheckerHandler,
+  type FakeCheckerPlan,
+} from './fake-checker-adapter.js';

@@ -1,0 +1,561 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { OutboxEventEnvelope, PlanSpec, WorkerQuestion } from '@memorybox/contracts';
+import { FakeAdapter, FakeCheckerAdapter } from '@memorybox/orch-adapters';
+import { lintPlanSpec } from '@memorybox/orch-core';
+import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
+import { OrchestratorRunner, runGit } from '@memorybox/orch-runtime';
+import {
+  MAX_TELEGRAM_CALLBACK_BYTES,
+  TelegramHitlBot,
+  encodeDecisionCallbackData,
+  encodeDeferCallbackData,
+  encodeRuleProposalCallbackData,
+  renderDecisionCard,
+  type AnswerCallbackQueryParams,
+  type EditMessageReplyMarkupParams,
+  type EditMessageTextParams,
+  type GetUpdatesParams,
+  type SendMessageParams,
+  type TelegramBotApiClient,
+  type TelegramMessage,
+  type TelegramUpdate,
+} from '../src/index.js';
+
+class FakeTelegramBotApiClient implements TelegramBotApiClient {
+  private nextMessageId = 100;
+  private queuedUpdates: TelegramUpdate[] = [];
+  readonly getUpdatesCalls: GetUpdatesParams[] = [];
+  readonly sentMessages: Array<SendMessageParams & { readonly message_id: number }> = [];
+  readonly editedMessages: EditMessageTextParams[] = [];
+  readonly editedMarkups: EditMessageReplyMarkupParams[] = [];
+  readonly answeredCallbacks: AnswerCallbackQueryParams[] = [];
+
+  enqueueUpdates(...updates: TelegramUpdate[]): void {
+    this.queuedUpdates.push(...updates);
+  }
+
+  async getUpdates(params: GetUpdatesParams): Promise<readonly TelegramUpdate[]> {
+    this.getUpdatesCalls.push(params);
+    const minId = params.offset ?? 0;
+    const ready = this.queuedUpdates.filter((u) => u.update_id >= minId);
+    this.queuedUpdates = this.queuedUpdates.filter((u) => u.update_id < minId);
+    return ready;
+  }
+
+  async sendMessage(params: SendMessageParams): Promise<TelegramMessage> {
+    const messageId = this.nextMessageId;
+    this.nextMessageId += 1;
+    this.sentMessages.push({ ...params, message_id: messageId });
+    return {
+      message_id: messageId,
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: params.chat_id, type: 'private' },
+      text: params.text,
+    };
+  }
+
+  async editMessageText(params: EditMessageTextParams): Promise<void> {
+    this.editedMessages.push(params);
+  }
+
+  async editMessageReplyMarkup(params: EditMessageReplyMarkupParams): Promise<void> {
+    this.editedMarkups.push(params);
+  }
+
+  async answerCallbackQuery(params: AnswerCallbackQueryParams): Promise<void> {
+    this.answeredCallbacks.push(params);
+  }
+}
+
+async function initTempRepo(root: string): Promise<{
+  readonly repoPath: string;
+  readonly baseSha: string;
+}> {
+  const repoPath = path.join(root, 'repo');
+  await fs.mkdir(path.join(repoPath, 'src'), { recursive: true });
+  await fs.writeFile(path.join(repoPath, 'src', 'app.ts'), 'export const mode = "init";\n', 'utf8');
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, ['config', 'user.email', 'test@memorybox.local']);
+  await runGit(repoPath, ['config', 'user.name', 'Test']);
+  await runGit(repoPath, ['add', '-A']);
+  await runGit(repoPath, ['commit', '-m', 'seed']);
+  const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+  return { repoPath, baseSha };
+}
+
+function makeSimplePlan(repoPath: string, baseSha: string, planId = 'plan-tg-1'): PlanSpec {
+  return {
+    schema_version: 1,
+    plan_id: planId,
+    version: 1,
+    repo_path: repoPath,
+    base_ref: 'main',
+    base_sha: baseSha,
+    constraints: [],
+    authorized_effects: [],
+    tasks: [
+      {
+        id: 't1',
+        title: 'Choose billing flow',
+        objective: 'Update app mode according to human decision',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/**'],
+        forbidden_paths: [],
+        acceptance: [
+          {
+            cmd: 'grep',
+            args: { path: 'src/app.ts', pattern: 'mode = "upfront"' },
+            required: true,
+          },
+        ],
+        authorized_effects: [],
+        max_repair_attempts: 3,
+        max_wall_minutes: 5,
+        max_idle_minutes: 2,
+        max_model_calls: 8,
+      },
+      {
+        id: 't2',
+        title: 'Independent companion task',
+        objective: 'Create src/companion.ts while t1 waits for human',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/**'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'file_exists', args: { path: 'src/companion.ts' }, required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 3,
+        max_wall_minutes: 5,
+        max_idle_minutes: 2,
+        max_model_calls: 8,
+      },
+    ],
+  };
+}
+
+function openBlockedDecision(
+  repo: OrchestratorRepository,
+  runId: string,
+  options?: {
+    readonly expiresAt?: string;
+    readonly isSecurityCritical?: boolean;
+    readonly question?: WorkerQuestion;
+  },
+) {
+  const { lease } = repo.acquireLease({ runId, holderId: 'test' });
+  repo.transitionTaskRun({
+    runId,
+    toState: 'PREPARING',
+    expectedFencingToken: lease.fencing_token,
+    eventType: 'test.prep',
+  });
+  repo.transitionTaskRun({
+    runId,
+    toState: 'EXECUTING',
+    expectedFencingToken: lease.fencing_token,
+    eventType: 'test.exec',
+  });
+  repo.transitionTaskRun({
+    runId,
+    toState: 'BLOCKED_ON_DECISION',
+    expectedFencingToken: lease.fencing_token,
+    eventType: 'test.dec',
+  });
+  return repo.createDecisionChallenge({
+    runId,
+    executionId: null,
+    expectedFencingToken: lease.fencing_token,
+    question: options?.question ?? {
+      question_id: 'q-tg-1',
+      execution_id: 'exec-1',
+      category: 'product',
+      question: 'Cobrar assinatura antecipada ou mensal?',
+      options: [
+        { id: 'upfront', label: 'Antecipada', description: 'Cobra no ato' },
+        { id: 'monthly', label: 'Mensal', description: 'Cobra todo mês' },
+      ],
+      affected_paths: ['src/app.ts'],
+      evidence_refs: [],
+    },
+    riskLevel: 3,
+    isSecurityCritical: options?.isSecurityCritical ?? false,
+    expiresAt: options?.expiresAt ?? '2099-01-01T00:00:00.000Z',
+    blockedReason: 'Waiting on human approval',
+  });
+}
+
+describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-007, SEC-008)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes secrets, strips code/diffs/stack traces, caps context to 3 lines, and enforces callback_data <= 64 bytes', () => {
+    const fakeSecret = `ghp_${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'}`;
+    const decisionId = 'dec_01J00000000000000000000001';
+    const card = renderDecisionCard({
+      decisionId,
+      planId: 'plan-1',
+      taskId: 't1',
+      taskTitle: 'Auth update',
+      riskLevel: 3,
+      isSecurityCritical: true,
+      question: {
+        question_id: 'q-sec',
+        execution_id: 'exec-1',
+        category: 'risk',
+        question: `Usar token ${fakeSecret} no fluxo?\n\`\`\`ts\nconst secret = "${fakeSecret}";\n\`\`\``,
+        options: [
+          {
+            id: 'a_very_long_option_identifier_that_exceeds_telegram_sixty_four_byte_limit',
+            label: 'Usar OAuth',
+          },
+          { id: 'cancel', label: 'Cancelar' },
+        ],
+        affected_paths: ['src/auth.ts'],
+        evidence_refs: [],
+      },
+      contextLines: [
+        'Linha 1 válida de contexto',
+        '```js\nconsole.log("raw code");\n```',
+        'diff --git a/src/a.ts b/src/a.ts',
+        '    at runTask (/home/user/repo/src/runner.ts:42:10)',
+        `Linha 2 com segredo ${fakeSecret}`,
+        'Linha 3 válida',
+        'Linha 4 deve ser cortada pelo limite de 3 linhas',
+      ],
+    });
+
+    expect(card.text).not.toContain(fakeSecret);
+    expect(card.text).not.toContain('console.log');
+    expect(card.text).not.toContain('diff --git');
+    expect(card.text).not.toContain('at runTask');
+    expect(card.text).not.toContain('Linha 4 deve ser cortada');
+    expect(card.text).toContain('(Recomendada)');
+
+    // Every callback_data MUST be <= 64 bytes
+    const buttons = card.replyMarkup.inline_keyboard.flat();
+    expect(buttons.length).toBe(3); // 2 options + Adiar
+    for (const btn of buttons) {
+      expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(
+        MAX_TELEGRAM_CALLBACK_BYTES,
+      );
+    }
+    expect(encodeDecisionCallbackData(decisionId, 'short', 0)).toBe(`d:${decisionId}:short`);
+    expect(encodeDeferCallbackData(decisionId)).toBe(`d:${decisionId}:__defer`);
+    expect(encodeRuleProposalCallbackData(decisionId)).toBe(`r:${decisionId}`);
+  });
+
+  it('enforces strict allowlist (from.id + private chat.id), atomic CAS on duplicate callbacks, removes buttons, and emits rule.proposed on "Vale sempre?"', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-cas-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec(makeSimplePlan(dir, 'a'.repeat(40)));
+      const run1 = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+      const { decision } = openBlockedDecision(repo, run1.run_id);
+
+      const api = new FakeTelegramBotApiClient();
+      let clockMs = Date.parse('2026-12-21T15:00:00.000Z');
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 777,
+        allowedPrivateChatId: 777,
+        now: () => clockMs,
+      });
+
+      // Deliver card
+      const sentReport = await bot.sendPendingDecisionCards();
+      expect(sentReport.sentDecisionIds).toEqual([decision.decision_id]);
+      expect(api.sentMessages).toHaveLength(1);
+      const sentMsgId = api.sentMessages[0]!.message_id;
+
+      // 1. Unauthorized outsider & group chat callbacks MUST be ignored (offset still persisted!)
+      api.enqueueUpdates(
+        {
+          update_id: 10,
+          callback_query: {
+            id: 'cq-outsider',
+            from: { id: 999 },
+            message: { message_id: sentMsgId, date: 1, chat: { id: 777, type: 'private' } },
+            data: `d:${decision.decision_id}:upfront`,
+          },
+        },
+        {
+          update_id: 11,
+          callback_query: {
+            id: 'cq-group',
+            from: { id: 777 },
+            message: { message_id: sentMsgId, date: 1, chat: { id: -100123, type: 'group' } },
+            data: `d:${decision.decision_id}:upfront`,
+          },
+        },
+      );
+      const unauthPoll = await bot.pollOnce();
+      expect(unauthPoll.ignoredUnauthorized).toBe(2);
+      expect(unauthPoll.processedAuthorized).toBe(0);
+      expect(repo.getTelegramPollOffset()).toBe(12);
+      expect(repo.getDecision(decision.decision_id)?.status).toBe('OPEN');
+      expect(repo.getTaskRun(run1.run_id)?.state).toBe('BLOCKED_ON_HUMAN');
+
+      // 2. Authorized duplicate callbacks in same poll -> EXACTLY ONE transition & ONE outbox decision.answered!
+      clockMs += 1000;
+      api.enqueueUpdates(
+        {
+          update_id: 12,
+          callback_query: {
+            id: 'cq-ok-1',
+            from: { id: 777 },
+            message: { message_id: sentMsgId, date: 2, chat: { id: 777, type: 'private' } },
+            data: `d:${decision.decision_id}:upfront`,
+          },
+        },
+        {
+          update_id: 13,
+          callback_query: {
+            id: 'cq-ok-dup',
+            from: { id: 777 },
+            message: { message_id: sentMsgId, date: 2, chat: { id: 777, type: 'private' } },
+            data: `d:${decision.decision_id}:monthly`,
+          },
+        },
+      );
+      const okPoll = await bot.pollOnce();
+      expect(okPoll.processedAuthorized).toBe(2);
+      expect(repo.getTelegramPollOffset()).toBe(14);
+      expect(repo.getDecision(decision.decision_id)?.status).toBe('APPROVED');
+      expect(repo.getDecision(decision.decision_id)?.chosen_option_id).toBe('upfront');
+      expect(repo.getTaskRun(run1.run_id)?.state).toBe('RETRY_QUEUED');
+
+      const answeredOutbox = repo
+        .listOutbox('PENDING')
+        .filter((o) => o.event_type === 'decision.answered');
+      expect(answeredOutbox).toHaveLength(1);
+      const answeredEnv = JSON.parse(answeredOutbox[0]!.envelope_json) as OutboxEventEnvelope;
+      expect(answeredEnv.provenance.origin).toBe('human');
+      if (answeredEnv.event_type === 'decision.answered') {
+        expect(answeredEnv.payload.scope).toBe('work_item');
+        expect(answeredEnv.payload.reusable).toBe(false);
+      }
+
+      // Original message edited to remove option buttons and show "Vale sempre?"
+      expect(api.editedMessages).toHaveLength(1);
+      const postEditButtons = api.editedMessages[0]!.reply_markup?.inline_keyboard.flat() ?? [];
+      expect(postEditButtons).toHaveLength(1);
+      expect(postEditButtons[0]!.callback_data).toBe(`r:${decision.decision_id}`);
+
+      // 3. Clicking "Vale sempre?" twice emits EXACTLY ONE rule.proposed (target_state: 'proposed')
+      api.enqueueUpdates(
+        {
+          update_id: 14,
+          callback_query: {
+            id: 'cq-rule-1',
+            from: { id: 777 },
+            message: { message_id: sentMsgId, date: 3, chat: { id: 777, type: 'private' } },
+            data: `r:${decision.decision_id}`,
+          },
+        },
+        {
+          update_id: 15,
+          callback_query: {
+            id: 'cq-rule-dup',
+            from: { id: 777 },
+            message: { message_id: sentMsgId, date: 3, chat: { id: 777, type: 'private' } },
+            data: `r:${decision.decision_id}`,
+          },
+        },
+      );
+      await bot.pollOnce();
+
+      const ruleOutbox = repo.listOutbox('PENDING').filter((o) => o.event_type === 'rule.proposed');
+      expect(ruleOutbox).toHaveLength(1);
+      const ruleEnv = JSON.parse(ruleOutbox[0]!.envelope_json) as OutboxEventEnvelope;
+      if (ruleEnv.event_type === 'rule.proposed') {
+        expect(ruleEnv.payload.target_state).toBe('proposed');
+        expect(ruleEnv.payload.source_decision_id).toBe(decision.decision_id);
+      }
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('enforces timeout = explicit DENY (last_deny_cause), daily 3-card cap with security bypass, and boot resend past 24h', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-cap-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const api = new FakeTelegramBotApiClient();
+      let clockMs = Date.parse('2026-12-21T10:00:00.000Z');
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 777,
+        allowedPrivateChatId: 777,
+        dailyCardLimit: 3,
+        resendWindowMs: 24 * 60 * 60 * 1000,
+        now: () => clockMs,
+      });
+
+      // Create 5 separate blocked decisions (4 normal + 1 security-critical) with 72h TTL
+      const ttl72h = new Date(clockMs + 72 * 60 * 60 * 1000).toISOString();
+      const createdDecisions: string[] = [];
+      let securityDecisionId = '';
+
+      for (let i = 1; i <= 5; i += 1) {
+        const plan = makeSimplePlan(dir, 'b'.repeat(40), `plan-cap-${i}`);
+        const lint = lintPlanSpec(plan);
+        const run = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+        const isSec = i === 5;
+        const { decision } = openBlockedDecision(repo, run.run_id, {
+          expiresAt: ttl72h,
+          isSecurityCritical: isSec,
+        });
+        createdDecisions.push(decision.decision_id);
+        if (isSec) securityDecisionId = decision.decision_id;
+      }
+
+      // Daily cap = 3: first 3 normal cards sent, 4th deferred to Digest, 5th (security) BYPASSES cap!
+      const report1 = await bot.sendPendingDecisionCards();
+      expect(report1.sentDecisionIds).toHaveLength(4); // 3 normal + 1 security bypass
+      expect(report1.sentDecisionIds).toContain(securityDecisionId);
+      expect(report1.deferredByCapDecisionIds).toHaveLength(1);
+      expect(report1.deferredByCapDecisionIds[0]).toBe(createdDecisions[3]);
+
+      // Advance clock by 25 hours (past Telegram 24h retention window, still inside 72h TTL!)
+      // Next UTC day -> fresh daily cap -> boot resend re-delivers stale OPEN cards!
+      clockMs += 25 * 60 * 60 * 1000;
+      const bootReport = await bot.onBootResendStaleCards();
+      expect(bootReport.resentDecisionIds.length).toBeGreaterThanOrEqual(3);
+      expect(bootReport.expiredDecisionIds).toHaveLength(0);
+
+      // Advance clock past 72h TTL -> silence = explicit DENY with last_deny_cause!
+      clockMs += 50 * 60 * 60 * 1000;
+      const expired = await bot.sweepExpiredDecisions();
+      expect(expired).toHaveLength(5);
+      for (const dec of expired) {
+        expect(dec.status).toBe('EXPIRED');
+        expect(dec.last_deny_cause).toBe('timeout_expired_deny');
+        const run = repo.getTaskRun(dec.run_id)!;
+        expect(run.state).toBe('BLOCKED_ON_HUMAN'); // NEVER auto-approved!
+        expect(run.last_deny_cause).toBe('timeout_expired_deny');
+      }
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('integrates end-to-end with OrchestratorRunner: scheduler skips BLOCKED_ON_HUMAN to t2 while t1 awaits Telegram click, then resumes t1 to APPROVED', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-e2e-'));
+    tempDirs.push(root);
+    const { repoPath, baseSha } = await initTempRepo(root);
+    const orchHome = path.join(root, 'orch-home');
+    const handle = openOrchestratorDb({ dbPath: path.join(orchHome, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const plan = makeSimplePlan(repoPath, baseSha, 'plan-tg-e2e');
+      const lint = lintPlanSpec(plan);
+      repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 777,
+        allowedPrivateChatId: 777,
+      });
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: orchHome,
+        maker: new FakeAdapter({
+          provider: 'claude-code',
+          handler: (ctx) => {
+            if (ctx.task.id === 't1') {
+              if (ctx.previousDecisionFeedback === null) {
+                return {
+                  workerQuestion: {
+                    question_id: 'q-e2e',
+                    execution_id: 'ignored',
+                    category: 'product',
+                    question: 'Qual modo de cobrança?',
+                    options: [
+                      { id: 'upfront', label: 'Antecipada' },
+                      { id: 'monthly', label: 'Mensal' },
+                    ],
+                    affected_paths: ['src/app.ts'],
+                    evidence_refs: [],
+                  },
+                };
+              }
+              return {
+                edits: [{ path: 'src/app.ts', content: 'export const mode = "upfront";\n' }],
+              };
+            }
+            return {
+              edits: [{ path: 'src/companion.ts', content: 'export const ready = true;\n' }],
+            };
+          },
+        }),
+        checker: new FakeCheckerAdapter({
+          provider: 'codex',
+          handler: () => ({
+            result: {
+              verdict: 'APPROVED',
+              scope_compliant: true,
+              summary: 'Verified end-to-end',
+              evidence: [],
+              concerns: [],
+            },
+          }),
+        }),
+      });
+
+      // Round 1: t1 blocks on Level 3 human decision, scheduler skips to t2 which finishes APPROVED!
+      const round1 = await runner.runAll({ planId: 'plan-tg-e2e' });
+      const r1ByTask = new Map(round1.finalRuns.map((r) => [r.task_id, r]));
+      expect(r1ByTask.get('t1')?.state).toBe('BLOCKED_ON_HUMAN');
+      expect(r1ByTask.get('t2')?.state).toBe('APPROVED');
+
+      // Telegram bot sends card and human clicks "Antecipada"
+      await bot.sendPendingDecisionCards();
+      expect(api.sentMessages).toHaveLength(1);
+      const openDec = repo.listDecisions({ status: 'OPEN' })[0]!;
+      api.enqueueUpdates({
+        update_id: 1,
+        callback_query: {
+          id: 'cq-e2e',
+          from: { id: 777 },
+          message: {
+            message_id: api.sentMessages[0]!.message_id,
+            date: 1,
+            chat: { id: 777, type: 'private' },
+          },
+          data: `d:${openDec.decision_id}:upfront`,
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getTaskRun(r1ByTask.get('t1')!.run_id)?.state).toBe('RETRY_QUEUED');
+
+      // Round 2: Runner resumes t1 with human decision injected -> Gate -> Checker -> APPROVED!
+      const round2 = await runner.runAll({ planId: 'plan-tg-e2e' });
+      const r2ByTask = new Map(round2.finalRuns.map((r) => [r.task_id, r]));
+      expect(r2ByTask.get('t1')?.state).toBe('APPROVED');
+      expect(r2ByTask.get('t1')?.repair_attempts_used).toBe(0);
+    } finally {
+      handle.close();
+    }
+  });
+});

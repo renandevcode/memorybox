@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 import type { PlanSpec } from '@memorybox/contracts';
-import { FakeAdapter } from '@memorybox/orch-adapters';
+import { FakeAdapter, FakeCheckerAdapter } from '@memorybox/orch-adapters';
 import { runGit } from '@memorybox/orch-runtime';
 import { runOrchCli } from '../src/index.js';
 
@@ -132,10 +132,22 @@ describe('@memorybox/orch-cli', () => {
     const cancelJson = JSON.parse(cancelBuf.getOut()) as { readonly cancelled: string[] };
     expect(cancelJson.cancelled).toEqual([runT2.run_id]);
 
-    // 4. orch run executes t1 with FakeAdapter override
+    // 4. orch run executes t1 with FakeAdapter + FakeCheckerAdapter (default P1B REVIEWING flow)
     const maker = new FakeAdapter({
       handler: () => ({
         edits: [{ path: 'src/index.ts', content: 'export const ok = true;\n' }],
+      }),
+    });
+    const checker = new FakeCheckerAdapter({
+      provider: 'codex',
+      handler: () => ({
+        result: {
+          verdict: 'APPROVED',
+          scope_compliant: true,
+          summary: 'CLI checker approved',
+          evidence: [],
+          concerns: [],
+        },
       }),
     });
     const runBuf = createBufferIo();
@@ -143,6 +155,7 @@ describe('@memorybox/orch-cli', () => {
       await runOrchCli(['run', '--plan', 'plan-cli-1', '--db', dbPath, '--json'], {
         io: runBuf.io,
         makerOverride: maker,
+        checkerOverride: checker,
       }),
     ).toBe(0);
 
@@ -165,6 +178,7 @@ describe('@memorybox/orch-cli', () => {
       await runOrchCli(['resume', '--plan', 'plan-cli-1', '--db', dbPath, '--json'], {
         io: resumeBuf.io,
         makerOverride: maker,
+        checkerOverride: checker,
       }),
     ).toBe(0);
   });
