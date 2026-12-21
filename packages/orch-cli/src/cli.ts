@@ -194,6 +194,7 @@ function printHelp(io: OrchCliIO): void {
       'Usage: orch <command> [options]',
       '',
       'Commands:',
+      '  orch pilot (--estimate | --offline | --live) --output-dir <path>',
       '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
@@ -225,6 +226,10 @@ export async function runOrchCli(
   }
 
   const command = argv[0]!;
+  if (command === 'pilot') {
+    const { runPilotCli } = await import('./pilot/cli.js');
+    return runPilotCli(argv.slice(1), io);
+  }
   if (command === 'mcp') {
     if (process.env.MEMORYBOX_ROLE === 'executor') return 1;
     const { runOrchMcp } = await import('@memorybox/orch-mcp');

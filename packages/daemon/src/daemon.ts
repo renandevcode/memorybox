@@ -58,6 +58,7 @@ export interface MemoryBoxDaemonOptions {
   readonly dbPath: string;
   readonly codeDbPath?: string | null;
   readonly repoPaths?: Readonly<Record<string, string>>;
+  readonly continuityOnly?: boolean;
   readonly socketPath: string;
   readonly cacheDir?: string;
   readonly telemetryConfigPath?: string;
@@ -190,6 +191,7 @@ export class MemoryBoxDaemon {
       storage: storageResult.value,
       codeIndex: this.codeIndex,
       repoPaths: this.options.repoPaths,
+      continuityOnly: this.options.continuityOnly,
       socketPath: this.socketPath,
       startedAtMs: this.startedAtMs,
       tokenStore: this.tokenStore,

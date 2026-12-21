@@ -74,6 +74,7 @@ async function main(): Promise<void> {
   }
 
   const daemon = new MemoryBoxDaemon({
+    continuityOnly: process.env['MEMORYBOX_PILOT_CONTINUITY_ONLY'] === '1',
     vaultDir: process.env['MEMORYBOX_VAULT_DIR'] ?? defaults.vaultDir,
     dbPath: process.env['MEMORYBOX_DB_PATH'] ?? defaults.dbPath,
     cacheDir: process.env['MEMORYBOX_CACHE_DIR'] ?? defaults.cacheDir,

@@ -186,6 +186,7 @@ export interface ContextCompileEngineOptions {
   readonly leaseGuard?: LeaseGuard;
   readonly moduleMapResolver?: ModuleMapResolver;
   readonly repoPaths?: Readonly<Record<string, string>>;
+  readonly continuityOnly?: boolean;
   readonly now?: () => Date;
   readonly clockMs?: () => number;
 }
@@ -206,6 +207,7 @@ export class ContextCompileEngine {
   private readonly leaseGuard?: LeaseGuard;
   private readonly moduleMapResolver: ModuleMapResolver;
   private readonly repoPaths: Readonly<Record<string, string>>;
+  private readonly continuityOnly: boolean;
   private readonly now: () => Date;
   private readonly clockMs: () => number;
 
@@ -215,6 +217,7 @@ export class ContextCompileEngine {
     this.leaseGuard = options.leaseGuard;
     this.moduleMapResolver = options.moduleMapResolver ?? new ModuleMapResolver();
     this.repoPaths = options.repoPaths ?? {};
+    this.continuityOnly = options.continuityOnly ?? false;
     this.now = options.now ?? (() => new Date());
     this.clockMs = options.clockMs ?? (() => performance.now());
   }
@@ -459,7 +462,7 @@ export class ContextCompileEngine {
       warnings.push(
         `Context compilation exceeded deadline (${String(Math.round(elapsedMs()))}ms >= ${String(deadlineMs)}ms); degraded to core checkpoint + mandatory policies`,
       );
-    } else if (!isChecker) {
+    } else if (!isChecker && !this.continuityOnly) {
       // Code index BFS depth-1 (best-effort, < 15ms)
       const remainingMs = deadlineMs - elapsedMs();
       if (remainingMs < 5) {
@@ -584,7 +587,7 @@ export class ContextCompileEngine {
       if (currentTokens(checkerNotice) <= tokenBudget) {
         sections.push(checkerNotice);
       }
-    } else if (!deadlineExceeded) {
+    } else if (!deadlineExceeded && !this.continuityOnly) {
       // Priority 3: Real Code Snippets from code.db (depth 0 + depth 1) + Expansion Pointers
       if (
         bfsResult !== null &&
@@ -763,6 +766,7 @@ export interface ContextCompileHandlerContext {
   readonly leaseGuard?: LeaseGuard;
   readonly moduleMapResolver?: ModuleMapResolver;
   readonly repoPaths?: Readonly<Record<string, string>>;
+  readonly continuityOnly?: boolean;
   readonly now: () => Date;
   readonly clockMs?: () => number;
 }
@@ -801,6 +805,7 @@ export function handleContextCompile(
     leaseGuard: ctx.leaseGuard,
     moduleMapResolver: ctx.moduleMapResolver,
     repoPaths: ctx.repoPaths,
+    continuityOnly: ctx.continuityOnly,
     now: ctx.now,
     clockMs: ctx.clockMs,
   });

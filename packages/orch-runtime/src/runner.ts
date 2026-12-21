@@ -1446,6 +1446,24 @@ export class OrchestratorRunner {
         });
       }
 
+      const callsUsed = this.repo.getTaskRun(runId)!.model_calls_used;
+      if (callsUsed >= budgets.max_model_calls) {
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.model_budget_exhausted',
+          updates: { blocked_reason: 'No model calls remain for the exogenous Checker' },
+        });
+      }
+
       // Optional P3A isolated Checker context compilation before REVIEWING (SEC-006 / fail-closed)
       let compiledCheckerContext: PrepareContextResponse | null = null;
       const plannedCheckerExecutionId = `exec_${generateUlid()}`;

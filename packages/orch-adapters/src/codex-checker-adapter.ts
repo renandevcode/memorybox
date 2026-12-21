@@ -21,6 +21,8 @@ export interface CodexCheckerAdapterOptions {
   readonly bwrapBinary?: string;
   readonly billingMode?: BillingMode;
   readonly model?: string;
+  readonly maskDirs?: readonly string[];
+  readonly hideDirs?: readonly string[];
   readonly homeDir?: string;
   readonly allowlistedEnv?: Readonly<Record<string, string>>;
   /** Injectable probe for deterministic unit testing of fail-closed sandbox enforcement. */
@@ -184,6 +186,8 @@ export class CodexCheckerAdapter implements CheckerAdapter {
   private readonly codexBinary: string;
   private readonly bwrapBinary: string;
   private readonly model?: string;
+  private readonly maskDirs?: readonly string[];
+  private readonly hideDirs?: readonly string[];
   private readonly homeDir?: string;
   private readonly allowlistedEnv?: Readonly<Record<string, string>>;
   private readonly probeBwrap: (bwrapBinary?: string) => BwrapProbeResult;
@@ -193,6 +197,8 @@ export class CodexCheckerAdapter implements CheckerAdapter {
     this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
     this.billingMode = options.billingMode ?? 'subscription';
     this.model = options.model;
+    this.maskDirs = options.maskDirs;
+    this.hideDirs = options.hideDirs;
     this.homeDir = options.homeDir;
     this.allowlistedEnv = options.allowlistedEnv;
     this.probeBwrap = options.probeBwrap ?? probeBwrapAvailability;
@@ -213,6 +219,8 @@ export class CodexCheckerAdapter implements CheckerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
+      maskDirs: this.maskDirs,
+      hideDirs: this.hideDirs,
       worktreeReadOnly: true,
       command: [this.codexBinary, ...codexArgv],
     });

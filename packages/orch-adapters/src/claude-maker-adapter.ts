@@ -7,6 +7,7 @@ import {
 } from '@memorybox/orch-runtime';
 import { redactText } from '@memorybox/redaction';
 import { classifyCliOutput } from './cli-classifier.js';
+import { readClaudeExploration } from './exploration.js';
 import { extractWorkerQuestionFromText } from './worker-question-parser.js';
 import type {
   BillingMode,
@@ -21,6 +22,9 @@ export interface ClaudeMakerAdapterOptions {
   readonly bwrapBinary?: string;
   readonly billingMode?: BillingMode;
   readonly model?: string;
+  readonly maskDirs?: readonly string[];
+  readonly hideDirs?: readonly string[];
+  readonly onExploration?: (sample: ReturnType<typeof readClaudeExploration>['sample']) => void;
   readonly permissionMode?: 'acceptEdits' | 'default' | 'plan';
   readonly allowedTools?: readonly string[];
   readonly homeDir?: string;
@@ -121,6 +125,9 @@ export class ClaudeMakerAdapter implements MakerAdapter {
   private readonly claudeBinary: string;
   private readonly bwrapBinary: string;
   private readonly model?: string;
+  private readonly maskDirs?: readonly string[];
+  private readonly hideDirs?: readonly string[];
+  private readonly onExploration?: ClaudeMakerAdapterOptions['onExploration'];
   private readonly permissionMode: 'acceptEdits' | 'default' | 'plan';
   private readonly allowedTools?: readonly string[];
   private readonly homeDir?: string;
@@ -132,6 +139,9 @@ export class ClaudeMakerAdapter implements MakerAdapter {
     this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
     this.billingMode = options.billingMode ?? 'subscription';
     this.model = options.model;
+    this.maskDirs = options.maskDirs;
+    this.hideDirs = options.hideDirs;
+    this.onExploration = options.onExploration;
     this.permissionMode = options.permissionMode ?? 'acceptEdits';
     this.allowedTools = options.allowedTools;
     this.homeDir = options.homeDir;
@@ -158,7 +168,21 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
-      command: [this.claudeBinary, ...claudeArgv],
+      maskDirs: this.maskDirs,
+      hideDirs: this.hideDirs,
+      command: [
+        this.claudeBinary,
+        ...claudeArgv.map((arg, index) =>
+          this.onExploration && claudeArgv[index - 1] === '--output-format' ? 'stream-json' : arg,
+        ),
+        ...(this.onExploration
+          ? [
+              '--verbose',
+              '--tools',
+              (this.allowedTools ?? ['Read', 'Glob', 'Grep', 'Edit', 'Write']).join(','),
+            ]
+          : []),
+      ],
     });
   }
 
@@ -231,10 +255,12 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       };
     }
 
+    const trace = this.onExploration ? readClaudeExploration(supervised.stdout) : undefined;
+    if (trace) this.onExploration?.(trace.sample);
     const classified = classifyCliOutput({
       cli: 'claude',
       exitCode: supervised.exitCode,
-      stdout: supervised.stdout,
+      stdout: trace?.result ?? supervised.stdout,
       stderr: supervised.stderr,
     });
 

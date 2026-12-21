@@ -175,6 +175,7 @@ export interface ToolRouterOptions {
   readonly storage: LocalStorage;
   readonly codeIndex?: CodeIndexDatabase | null;
   readonly repoPaths?: Readonly<Record<string, string>>;
+  readonly continuityOnly?: boolean;
   readonly socketPath: string;
   readonly startedAtMs: number;
   readonly tokenStore?: TokenStore;
@@ -198,6 +199,7 @@ export class ToolRouter {
   private readonly codeIndex: CodeIndexDatabase | null;
   private readonly moduleMapResolver = new ModuleMapResolver();
   private readonly repoPaths: Readonly<Record<string, string>>;
+  private readonly continuityOnly: boolean;
   private readonly socketPath: string;
   private readonly startedAtMs: number;
   private readonly tokenStore?: TokenStore;
@@ -221,6 +223,7 @@ export class ToolRouter {
     this.storage = options.storage;
     this.codeIndex = options.codeIndex ?? null;
     this.repoPaths = options.repoPaths ?? {};
+    this.continuityOnly = options.continuityOnly ?? false;
     this.socketPath = options.socketPath;
     this.startedAtMs = options.startedAtMs;
     this.tokenStore = options.tokenStore;
@@ -394,6 +397,7 @@ export class ToolRouter {
             leaseGuard: this.leaseGuard,
             moduleMapResolver: this.moduleMapResolver,
             repoPaths: this.repoPaths,
+            continuityOnly: this.continuityOnly,
             now: this.now,
             clockMs: this.clockMs,
           },

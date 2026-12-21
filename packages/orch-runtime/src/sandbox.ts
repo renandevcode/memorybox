@@ -84,6 +84,10 @@ export interface ExecutorSandboxConfig {
   readonly bwrapBinary?: string;
   readonly allowlistedEnv?: Readonly<Record<string, string>>;
   readonly pathEnv?: string;
+  readonly maskDirs?: readonly string[];
+  readonly hideDirs?: readonly string[];
+  readonly networkDisabled?: boolean;
+  readonly readonlyFiles?: readonly { readonly source: string; readonly target: string }[];
   /**
    * When `true` (used by read-only exogenous Checkers), mounts `worktreeDir` with `--ro-bind`
    * instead of `--bind` so the OS sandbox enforces read-only access in addition to CLI flags.
@@ -143,6 +147,12 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     '/tmp',
   ];
 
+  if (config.networkDisabled) args.push('--unshare-net');
+  for (const directory of config.hideDirs ?? []) args.push('--tmpfs', directory);
+  for (const directory of config.maskDirs ?? []) {
+    args.push('--ro-bind', config.emptyRoDir, directory);
+  }
+
   // Mount effective HOME read-only if distinct from `/` coverage, then mask sensitive dirs.
   const homesToMask = new Set<string>([effectiveHome, realHome]);
   for (const home of homesToMask) {
@@ -164,6 +174,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     '--chdir',
     config.worktreeDir,
   );
+
+  for (const file of config.readonlyFiles ?? []) {
+    args.push('--ro-bind', file.source, file.target);
+  }
 
   // Strict environment allowlist (SEC-004).
   const envPairs: Array<[string, string]> = [
