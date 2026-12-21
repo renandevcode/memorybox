@@ -19,6 +19,7 @@
     "@memorybox/contracts": "workspace:*",
     "@memorybox/core": "workspace:*",
     "better-sqlite3": "^13.2.0",
+    "typescript": "^5.7.2",
     "yaml": "^2.7.0"
   },
   "devDependencies": {

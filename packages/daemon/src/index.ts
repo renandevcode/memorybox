@@ -28,11 +28,15 @@ export {
   resolveEffectiveSearchScopes,
 } from './auth/session.js';
 export {
+  ContextCompileEngine,
+  handleContextCompile,
   handleEventsAppend,
   handleNotesCapture,
   handleWorkCheckpoint,
   handleWorkLink,
   mirrorHandoffToWorkCheckpoint,
+  type ContextCompileEngineOptions,
+  type ContextCompileHandlerContext,
   type V2ServiceContext,
 } from './v2/index.js';
 export {

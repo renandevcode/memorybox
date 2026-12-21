@@ -2,6 +2,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { err, ok, type DaemonRequest, type DaemonResponse, type Result } from '@memorybox/core';
 import {
+  CodeIndexDatabase,
   CorporateCache,
   LeaseGuard,
   LocalStorage,
@@ -22,6 +23,7 @@ export interface DaemonPaths {
   readonly baseDir: string;
   readonly vaultDir: string;
   readonly dbPath: string;
+  readonly codeDbPath: string;
   readonly runDir: string;
   readonly socketPath: string;
   readonly tokenStorePath: string;
@@ -39,6 +41,7 @@ export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
     baseDir: resolvedBase,
     vaultDir: path.join(resolvedBase, 'personal'),
     dbPath: path.join(resolvedBase, 'index.sqlite'),
+    codeDbPath: path.join(resolvedBase, 'code.db'),
     runDir,
     socketPath: path.join(runDir, 'daemon.sock'),
     tokenStorePath: path.join(runDir, 'tokens.json'),
@@ -53,6 +56,8 @@ export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
 export interface MemoryBoxDaemonOptions {
   readonly vaultDir: string;
   readonly dbPath: string;
+  readonly codeDbPath?: string | null;
+  readonly repoPaths?: Readonly<Record<string, string>>;
   readonly socketPath: string;
   readonly cacheDir?: string;
   readonly telemetryConfigPath?: string;
@@ -66,6 +71,7 @@ export interface MemoryBoxDaemonOptions {
   readonly syncFetch?: SyncFetchFn;
   readonly allowFileKeyStore?: boolean;
   readonly now?: () => Date;
+  readonly clockMs?: () => number;
   readonly maxFrameBytes?: number;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
@@ -79,7 +85,9 @@ export class MemoryBoxDaemon {
   private readonly options: MemoryBoxDaemonOptions;
   private readonly fileKeyStoreOptIn: boolean;
   private readonly telemetryConfigPath: string;
+  private readonly codeDbPath: string | null;
   private storage: LocalStorage | null = null;
+  private codeIndex: CodeIndexDatabase | null = null;
   private udsServer: UdsServer | null = null;
   private toolRouter: ToolRouter | null = null;
   private telemetryService: LocalTelemetryService | null = null;
@@ -98,6 +106,8 @@ export class MemoryBoxDaemon {
     }
 
     const baseDir = path.dirname(path.resolve(options.dbPath));
+    this.codeDbPath =
+      options.codeDbPath === null ? null : (options.codeDbPath ?? path.join(baseDir, 'code.db'));
     const cacheDir = options.cacheDir ?? path.join(baseDir, 'cache');
     this.telemetryConfigPath =
       options.telemetryConfigPath ?? path.join(baseDir, TELEMETRY_CONFIG_FILENAME);
@@ -119,6 +129,10 @@ export class MemoryBoxDaemon {
 
   public getStorage(): LocalStorage | null {
     return this.storage;
+  }
+
+  public getCodeIndex(): CodeIndexDatabase | null {
+    return this.codeIndex;
   }
 
   public getTelemetryService(): LocalTelemetryService | null {
@@ -144,6 +158,12 @@ export class MemoryBoxDaemon {
 
     this.startedAtMs = Date.now();
     this.storage = storageResult.value;
+    if (this.codeDbPath !== null) {
+      const codeDbRes = CodeIndexDatabase.open(this.codeDbPath);
+      this.codeIndex = codeDbRes.ok ? codeDbRes.value : null;
+    } else {
+      this.codeIndex = null;
+    }
     const nowFn = this.options.now ?? (() => new Date());
     const leaseGuard = new LeaseGuard({
       repository: storageResult.value,
@@ -168,6 +188,8 @@ export class MemoryBoxDaemon {
 
     this.toolRouter = new ToolRouter({
       storage: storageResult.value,
+      codeIndex: this.codeIndex,
+      repoPaths: this.options.repoPaths,
       socketPath: this.socketPath,
       startedAtMs: this.startedAtMs,
       tokenStore: this.tokenStore,
@@ -183,6 +205,7 @@ export class MemoryBoxDaemon {
       defaultDeviceId: this.options.defaultDeviceId ?? null,
       fileKeyStoreOptIn: this.fileKeyStoreOptIn,
       now: nowFn,
+      clockMs: this.options.clockMs,
     });
 
     const server = new UdsServer({
@@ -193,6 +216,8 @@ export class MemoryBoxDaemon {
 
     const started = await server.start();
     if (!started.ok) {
+      this.codeIndex?.close();
+      this.codeIndex = null;
       this.storage.close();
       this.storage = null;
       this.toolRouter = null;
@@ -206,13 +231,19 @@ export class MemoryBoxDaemon {
   public async stop(): Promise<void> {
     const server = this.udsServer;
     const storage = this.storage;
+    const codeIndex = this.codeIndex;
     this.udsServer = null;
     this.storage = null;
+    this.codeIndex = null;
     this.toolRouter = null;
     this.telemetryService = null;
 
     if (server !== null) {
       await server.stop();
+    }
+
+    if (codeIndex !== null) {
+      codeIndex.close();
     }
 
     if (storage !== null) {

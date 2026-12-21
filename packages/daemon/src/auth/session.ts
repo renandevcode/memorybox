@@ -17,6 +17,7 @@ const ORCHESTRATOR_ALLOWED_METHODS: ReadonlySet<DaemonMethod> = new Set<DaemonMe
   'work.link',
   'work.checkpoint',
   'notes.capture',
+  'context.compile',
 ]);
 
 /**

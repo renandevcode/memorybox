@@ -55,6 +55,12 @@ export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
     );
   }
 
+  if (ctx.compiledBriefing !== undefined && ctx.compiledBriefing.trim().length > 0) {
+    sections.push(
+      `Compiled Context Briefing${ctx.snapshotId !== undefined ? ` (${ctx.snapshotId})` : ''}:\n${redactText(ctx.compiledBriefing).redacted}`,
+    );
+  }
+
   sections.push(
     'Rules:\n- Edit files ONLY inside the current worktree and allowed touches_paths.\n- Do NOT run git commit or git push.\n- Adding new tests is permitted; do NOT edit or delete existing protected tests or linter/build configs.\n- If you are blocked on an ambiguity, permission, or product decision, DO NOT guess: output ONLY a JSON block with {"status":"NEEDS_DECISION","question":{"question_id":"...","execution_id":"...","category":"implementation|architecture|product|permission|risk","question":"...","options":[{"id":"...","label":"..."}],"affected_paths":[...],"evidence_refs":[...]}}.',
   );

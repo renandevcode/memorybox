@@ -56,6 +56,12 @@ export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext): string {
     );
   }
 
+  if (ctx.compiledBriefing !== undefined && ctx.compiledBriefing.trim().length > 0) {
+    sections.push(
+      `Compiled Policy Briefing${ctx.snapshotId !== undefined ? ` (${ctx.snapshotId})` : ''}:\n${redactText(ctx.compiledBriefing).redacted}`,
+    );
+  }
+
   sections.push(
     `Altered files (${ctx.changes.length}):\n${ctx.changes
       .map(

@@ -7,6 +7,7 @@ import {
   CliNotifyListInputSchema,
   CliNotifySendInputSchema,
   CliSummaryInputSchema,
+  CodeIndexInputSchema,
   ContextBootstrapInputSchema,
   LintRepoInputSchema,
   MemoryGetInputSchema,
@@ -48,6 +49,7 @@ import {
   type CliNotifySendOutput,
   type CliSummaryOutput,
   type ClientKind,
+  type CodeIndexOutput,
   type ContextBootstrapOutput,
   type DaemonHealthOutput,
   type DaemonMethod,
@@ -80,6 +82,8 @@ import {
 } from '@memorybox/core';
 import {
   LeaseGuard,
+  ModuleMapResolver,
+  type CodeIndexDatabase,
   type CorporateCache,
   type LocalStorage,
   type StorageError,
@@ -110,6 +114,7 @@ import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
 import {
+  handleContextCompile,
   handleEventsAppend,
   handleNotesCapture,
   handleWorkCheckpoint,
@@ -168,6 +173,8 @@ class AsyncMutex {
 
 export interface ToolRouterOptions {
   readonly storage: LocalStorage;
+  readonly codeIndex?: CodeIndexDatabase | null;
+  readonly repoPaths?: Readonly<Record<string, string>>;
   readonly socketPath: string;
   readonly startedAtMs: number;
   readonly tokenStore?: TokenStore;
@@ -183,10 +190,14 @@ export interface ToolRouterOptions {
   readonly defaultDeviceId?: string | null;
   readonly fileKeyStoreOptIn?: boolean;
   readonly now?: () => Date;
+  readonly clockMs?: () => number;
 }
 
 export class ToolRouter {
   private readonly storage: LocalStorage;
+  private readonly codeIndex: CodeIndexDatabase | null;
+  private readonly moduleMapResolver = new ModuleMapResolver();
+  private readonly repoPaths: Readonly<Record<string, string>>;
   private readonly socketPath: string;
   private readonly startedAtMs: number;
   private readonly tokenStore?: TokenStore;
@@ -202,15 +213,19 @@ export class ToolRouter {
   private readonly defaultDeviceId: string | null;
   private readonly fileKeyStoreOptIn: boolean;
   private readonly now: () => Date;
+  private readonly clockMs?: () => number;
   private readonly writeMutex = new AsyncMutex();
   private readonly lastRepoPathByTokenId = new Map<string, string>();
 
   public constructor(options: ToolRouterOptions) {
     this.storage = options.storage;
+    this.codeIndex = options.codeIndex ?? null;
+    this.repoPaths = options.repoPaths ?? {};
     this.socketPath = options.socketPath;
     this.startedAtMs = options.startedAtMs;
     this.tokenStore = options.tokenStore;
     this.now = options.now ?? (() => new Date());
+    this.clockMs = options.clockMs;
     this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
     this.corporateCache = options.corporateCache;
     if (options.hubPublicKeyPem !== undefined && options.hubPublicKeyPem !== null) {
@@ -295,6 +310,10 @@ export class ToolRouter {
         return ok(this.handleHealth());
       case 'reindex':
         return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
+      case 'code_index':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(this.handleCodeIndex(session, params)),
+        );
       case 'cli_handoff':
         return this.handleCliHandoff(session, params);
       case 'cli_note':
@@ -366,6 +385,20 @@ export class ToolRouter {
       case 'notes.capture':
         return this.writeMutex.runExclusive(() =>
           handleNotesCapture(this.getV2Context(), session, params),
+        );
+      case 'context.compile':
+        return handleContextCompile(
+          {
+            storage: this.storage,
+            codeIndex: this.codeIndex,
+            leaseGuard: this.leaseGuard,
+            moduleMapResolver: this.moduleMapResolver,
+            repoPaths: this.repoPaths,
+            now: this.now,
+            clockMs: this.clockMs,
+          },
+          session,
+          params,
         );
     }
   }
@@ -534,6 +567,67 @@ export class ToolRouter {
         message: entry.message,
       })),
       duration_ms: result.value.durationMs,
+    });
+  }
+
+  private handleCodeIndex(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<CodeIndexOutput, DaemonError> {
+    if (session.client_kind !== 'cli') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `code_index is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+        ),
+      );
+    }
+
+    if (this.codeIndex === null) {
+      return err(
+        new DaemonError('STORAGE_ERROR', 'code.db index is not initialized on this Daemon'),
+      );
+    }
+
+    const parsed = CodeIndexInputSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid code_index parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const repoId = parsed.data.repo_id ?? deriveRepoId(parsed.data.repo_path);
+    const projectCheck = assertProjectAllowed(session, repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const nowIso = this.now().toISOString();
+    const indexed = this.codeIndex.indexRepository({
+      repoId,
+      repoPath: parsed.data.repo_path,
+      baseCommit: parsed.data.base_commit ?? null,
+      forceRebuild: parsed.data.force_rebuild,
+      nowIso,
+    });
+    if (!indexed.ok) {
+      return err(mapStorageErrorToDaemonError(indexed.error));
+    }
+
+    return ok({
+      as_of: nowIso,
+      repo_id: indexed.value.repoId,
+      base_commit: indexed.value.baseCommit,
+      index_revision: indexed.value.indexRevision,
+      files_scanned: indexed.value.filesScanned,
+      files_indexed: indexed.value.filesIndexed,
+      files_skipped: indexed.value.filesSkipped,
+      files_removed: indexed.value.filesRemoved,
+      symbol_count: indexed.value.symbolCount,
+      edge_count: indexed.value.edgeCount,
+      duration_ms: indexed.value.durationMs,
     });
   }
 

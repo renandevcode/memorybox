@@ -761,10 +761,37 @@ export const CliSummaryOutputSchema = z.object({
 });
 export type CliSummaryOutput = z.infer<typeof CliSummaryOutputSchema>;
 
+// Daemon code.db indexing (internal UDS method for CLI only, never exposed as MCP tool or orchestrator)
+export const CodeIndexInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1),
+    repo_id: z.string().trim().min(1).optional(),
+    base_commit: CommitShaSchema.nullable().optional(),
+    force_rebuild: z.boolean().optional().default(false),
+  })
+  .strict();
+export type CodeIndexInput = z.infer<typeof CodeIndexInputSchema>;
+
+export const CodeIndexOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  repo_id: z.string().min(1),
+  base_commit: CommitShaSchema.nullable(),
+  index_revision: z.string().min(1),
+  files_scanned: z.number().int().nonnegative(),
+  files_indexed: z.number().int().nonnegative(),
+  files_skipped: z.number().int().nonnegative(),
+  files_removed: z.number().int().nonnegative(),
+  symbol_count: z.number().int().nonnegative(),
+  edge_count: z.number().int().nonnegative(),
+  duration_ms: z.number().nonnegative(),
+});
+export type CodeIndexOutput = z.infer<typeof CodeIndexOutputSchema>;
+
 // UDS NDJSON IPC Envelope
 export const DAEMON_METHODS = [
   'health',
   'reindex',
+  'code_index',
   'cli_handoff',
   'cli_note',
   'cli_notify_send',
@@ -794,6 +821,7 @@ export const DAEMON_METHODS = [
   'work.link',
   'work.checkpoint',
   'notes.capture',
+  'context.compile',
 ] as const;
 export const DaemonMethodSchema = z.enum(DAEMON_METHODS);
 export type DaemonMethod = z.infer<typeof DaemonMethodSchema>;

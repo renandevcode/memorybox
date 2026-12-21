@@ -142,6 +142,43 @@ export interface IngestionSequences {
   readonly projected_sequence: number;
 }
 
+export interface RecentGateFailureRecord {
+  readonly event_id: string;
+  readonly work_item_id: string | null;
+  readonly gate_id: string;
+  readonly status: string;
+  readonly failure_fingerprint: string | null;
+  readonly summary_redacted: string | null;
+  readonly persisted_at: string;
+}
+
+export interface SaveCompiledSnapshotInput {
+  readonly snapshot_id: string;
+  readonly work_item_id: string;
+  readonly repo_id: string;
+  readonly execution_role: string;
+  readonly briefing_hash: string;
+  readonly briefing_redacted: string;
+  readonly fact_ids: readonly string[];
+  readonly symbols: readonly string[];
+  readonly degradation_reasons: readonly string[];
+  readonly created_at?: string;
+  readonly max_retained?: number;
+}
+
+export interface CompiledSnapshotRecord {
+  readonly snapshot_id: string;
+  readonly work_item_id: string;
+  readonly repo_id: string;
+  readonly execution_role: string;
+  readonly briefing_hash: string;
+  readonly briefing_redacted: string;
+  readonly fact_ids: readonly string[];
+  readonly symbols: readonly string[];
+  readonly degradation_reasons: readonly string[];
+  readonly created_at: string;
+}
+
 function parseJsonColumn(raw: string, column: string): Result<unknown, StorageError> {
   try {
     return ok(JSON.parse(raw) as unknown);
@@ -1023,6 +1060,229 @@ export class V2ContextStore {
           `Failed to ingest outbox event "${input.source_id}:${input.event_id}"`,
           { cause },
         ),
+      );
+    }
+  }
+
+  public getObservedSequencesByStream(): Result<Record<string, number>, StorageError> {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT stream, MAX(seq) AS max_seq
+           FROM ingested_events
+           WHERE projected_seq IS NOT NULL
+           GROUP BY stream`,
+        )
+        .all() as Array<{ readonly stream: string; readonly max_seq: number }>;
+
+      const result: Record<string, number> = {};
+      for (const row of rows) {
+        result[row.stream] = Number(row.max_seq);
+      }
+
+      const globalRow = this.db
+        .prepare('SELECT COALESCE(MAX(projected_seq), 0) AS max_projected FROM ingested_events')
+        .get() as { readonly max_projected: number };
+      if (Number(globalRow.max_projected) > 0) {
+        result['global'] = Number(globalRow.max_projected);
+      }
+
+      return ok(result);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to query observed sequences by stream', { cause }),
+      );
+    }
+  }
+
+  public listRecentGateFailures(options?: {
+    readonly workItemId?: string;
+    readonly limit?: number;
+  }): Result<RecentGateFailureRecord[], StorageError> {
+    const limit = Math.max(1, Math.min(options?.limit ?? 10, 50));
+    try {
+      const rows = (
+        options?.workItemId !== undefined
+          ? this.db
+              .prepare(
+                `SELECT event_id, work_item_id, payload_json, persisted_at
+                 FROM ingested_events
+                 WHERE event_type = 'gate.finished'
+                   AND (work_item_id = ? OR work_item_id IS NULL)
+                 ORDER BY persisted_seq DESC
+                 LIMIT ?`,
+              )
+              .all(options.workItemId, limit * 3)
+          : this.db
+              .prepare(
+                `SELECT event_id, work_item_id, payload_json, persisted_at
+                 FROM ingested_events
+                 WHERE event_type = 'gate.finished'
+                 ORDER BY persisted_seq DESC
+                 LIMIT ?`,
+              )
+              .all(limit * 3)
+      ) as Array<{
+        readonly event_id: string;
+        readonly work_item_id: string | null;
+        readonly payload_json: string;
+        readonly persisted_at: string;
+      }>;
+
+      const failures: RecentGateFailureRecord[] = [];
+      for (const row of rows) {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(row.payload_json) as unknown;
+        } catch {
+          continue;
+        }
+        if (typeof payload !== 'object' || payload === null) {
+          continue;
+        }
+        const rec = payload as Record<string, unknown>;
+        const status = typeof rec['status'] === 'string' ? rec['status'] : '';
+        if (status !== 'failed' && status !== 'errored') {
+          continue;
+        }
+        const gateId = typeof rec['gate_id'] === 'string' ? rec['gate_id'] : 'unknown';
+        const fp =
+          typeof rec['failure_fingerprint'] === 'string' ? rec['failure_fingerprint'] : null;
+        const summary =
+          typeof rec['summary_redacted'] === 'string' ? rec['summary_redacted'] : null;
+
+        failures.push({
+          event_id: row.event_id,
+          work_item_id: row.work_item_id,
+          gate_id: gateId,
+          status,
+          failure_fingerprint: fp,
+          summary_redacted: summary,
+          persisted_at: row.persisted_at,
+        });
+        if (failures.length >= limit) {
+          break;
+        }
+      }
+
+      return ok(failures);
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          'Failed to list recent gate failures from ingested_events',
+          {
+            cause,
+          },
+        ),
+      );
+    }
+  }
+
+  public saveCompiledSnapshot(
+    input: SaveCompiledSnapshotInput,
+  ): Result<CompiledSnapshotRecord, StorageError> {
+    const createdAt = input.created_at ?? new Date().toISOString();
+    const maxRetained = Math.max(10, Math.min(input.max_retained ?? 500, 5000));
+    try {
+      const tx = this.db.transaction(() => {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO compiled_snapshots (
+              snapshot_id, work_item_id, repo_id, execution_role,
+              briefing_hash, briefing_redacted, fact_ids_json,
+              symbols_json, degradation_reasons_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.snapshot_id,
+            input.work_item_id,
+            input.repo_id,
+            input.execution_role,
+            input.briefing_hash,
+            input.briefing_redacted,
+            JSON.stringify(input.fact_ids),
+            JSON.stringify(input.symbols),
+            JSON.stringify(input.degradation_reasons),
+            createdAt,
+          );
+
+        this.db
+          .prepare(
+            `DELETE FROM compiled_snapshots
+             WHERE snapshot_id NOT IN (
+               SELECT snapshot_id FROM compiled_snapshots
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?
+             )`,
+          )
+          .run(maxRetained);
+      });
+
+      tx();
+      return ok({
+        snapshot_id: input.snapshot_id,
+        work_item_id: input.work_item_id,
+        repo_id: input.repo_id,
+        execution_role: input.execution_role,
+        briefing_hash: input.briefing_hash,
+        briefing_redacted: input.briefing_redacted,
+        fact_ids: [...input.fact_ids],
+        symbols: [...input.symbols],
+        degradation_reasons: [...input.degradation_reasons],
+        created_at: createdAt,
+      });
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          `Failed to persist compiled snapshot "${input.snapshot_id}"`,
+          { cause },
+        ),
+      );
+    }
+  }
+
+  public getCompiledSnapshotById(
+    snapshotId: string,
+  ): Result<CompiledSnapshotRecord | null, StorageError> {
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM compiled_snapshots WHERE snapshot_id = ? LIMIT 1')
+        .get(snapshotId) as
+        | {
+            readonly snapshot_id: string;
+            readonly work_item_id: string;
+            readonly repo_id: string;
+            readonly execution_role: string;
+            readonly briefing_hash: string;
+            readonly briefing_redacted: string;
+            readonly fact_ids_json: string;
+            readonly symbols_json: string;
+            readonly degradation_reasons_json: string;
+            readonly created_at: string;
+          }
+        | undefined;
+      if (row === undefined) {
+        return ok(null);
+      }
+      return ok({
+        snapshot_id: row.snapshot_id,
+        work_item_id: row.work_item_id,
+        repo_id: row.repo_id,
+        execution_role: row.execution_role,
+        briefing_hash: row.briefing_hash,
+        briefing_redacted: row.briefing_redacted,
+        fact_ids: JSON.parse(row.fact_ids_json) as string[],
+        symbols: JSON.parse(row.symbols_json) as string[],
+        degradation_reasons: JSON.parse(row.degradation_reasons_json) as string[],
+        created_at: row.created_at,
+      });
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', `Failed to read compiled snapshot "${snapshotId}"`, {
+          cause,
+        }),
       );
     }
   }

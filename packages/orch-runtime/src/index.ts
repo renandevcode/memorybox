@@ -96,6 +96,22 @@ export {
 } from './outbox-drainer.js';
 
 export {
+  ContextCompilerClient,
+  buildOfflineFallbackContext,
+  type ContextCompileFallbackInput,
+  type ContextCompilerClientOptions,
+  type ContextCompilerPort,
+} from './context-client.js';
+
+export {
+  deriveOrchestratorRepoId,
+  isOfflineTransportError,
+  sendNdjsonOverUds,
+  validateRequiredOrchestratorCapabilities,
+  type UdsJsonResponse,
+} from './uds-transport.js';
+
+export {
   runShadowConsultation,
   type RunShadowConsultationInput,
   type ShadowArchitectInput,

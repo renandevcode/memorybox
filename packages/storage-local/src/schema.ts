@@ -246,4 +246,20 @@ CREATE INDEX IF NOT EXISTS idx_ingested_events_stream_seq
 
 CREATE INDEX IF NOT EXISTS idx_ingested_events_work_item
   ON ingested_events (work_item_id, persisted_seq DESC);
+
+CREATE TABLE IF NOT EXISTS compiled_snapshots (
+  snapshot_id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  repo_id TEXT NOT NULL,
+  execution_role TEXT NOT NULL,
+  briefing_hash TEXT NOT NULL,
+  briefing_redacted TEXT NOT NULL,
+  fact_ids_json TEXT NOT NULL DEFAULT '[]',
+  symbols_json TEXT NOT NULL DEFAULT '[]',
+  degradation_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_compiled_snapshots_created
+  ON compiled_snapshots (created_at DESC);
 `;

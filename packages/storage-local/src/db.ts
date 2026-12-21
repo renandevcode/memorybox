@@ -155,6 +155,16 @@ export interface ActiveItemsForLintFilter {
   readonly limit?: number;
 }
 
+export interface ActiveItemsForCompileFilter {
+  readonly scopes: readonly Scope[];
+  readonly tenantId?: string | null;
+  readonly projectId?: string | null;
+  readonly allowedProjectIds?: readonly string[] | null;
+  readonly includeGlobalPersonal?: boolean;
+  readonly asOf: string;
+  readonly limit?: number;
+}
+
 export interface ApprovedItemsInWindowFilter {
   readonly scopes: readonly Scope[];
   readonly tenantId?: string | null;
@@ -2137,6 +2147,161 @@ export class LocalDatabase {
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', 'Failed to list active items for commit lint', { cause }),
+      );
+    }
+  }
+
+  /**
+   * Lists temporally valid (`valid_from <= asOf AND (valid_to IS NULL OR valid_to > asOf)`)
+   * active MemoryItems strictly filtered by SQL-level scope, tenant, and project ACLs for
+   * `context.compile()` (SEC-009).
+   */
+  public listActiveItemsForCompile(
+    filter: ActiveItemsForCompileFilter,
+  ): Result<MemoryItem[], StorageError> {
+    const limit = Math.max(1, Math.min(filter.limit ?? 500, 2000));
+    if (filter.scopes.length === 0) {
+      return ok([]);
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    params.push(filter.asOf, filter.asOf);
+    const whereClauses: string[] = [
+      "m.lifecycle = 'active'",
+      scopeTenantClause,
+      'm.valid_from <= ?',
+      '(m.valid_to IS NULL OR m.valid_to > ?)',
+    ];
+
+    if (filter.projectId !== undefined && filter.projectId !== null) {
+      params.push(filter.projectId);
+      if (filter.includeGlobalPersonal === true) {
+        whereClauses.push(
+          "(m.project_id = ? OR m.scope = 'org' OR (m.scope = 'personal' AND m.project_id IS NULL))",
+        );
+      } else {
+        whereClauses.push("(m.project_id = ? OR m.scope = 'org')");
+      }
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    params.push(limit);
+
+    const sql = `
+      SELECT m.*
+      FROM memory_items AS m
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY
+        CASE COALESCE(m.authority, '')
+          WHEN 'policy' THEN 1
+          WHEN 'decision' THEN 2
+          WHEN 'convention' THEN 3
+          WHEN 'observation' THEN 4
+          ELSE 5
+        END ASC,
+        CASE m.epistemic_type
+          WHEN 'constraint' THEN 1
+          WHEN 'decision' THEN 2
+          WHEN 'gotcha' THEN 3
+          WHEN 'observation' THEN 4
+          ELSE 5
+        END ASC,
+        m.updated_at DESC,
+        m.id DESC
+      LIMIT ?
+    `;
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as MemoryItemRow[];
+      const items: MemoryItem[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) {
+          return mapped;
+        }
+        items.push(mapped.value);
+      }
+      return ok(items);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list active items for context.compile()', {
+          cause,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Checks whether any mandatory policy/constraint items (`authority = 'policy'` or
+   * `epistemic_type = 'constraint'`) are currently in `contested` state within scope.
+   */
+  public listContestedMandatoryPolicies(filter: {
+    readonly scopes: readonly Scope[];
+    readonly tenantId?: string | null;
+    readonly projectId?: string | null;
+    readonly allowedProjectIds?: readonly string[] | null;
+  }): Result<MemoryItem[], StorageError> {
+    if (filter.scopes.length === 0) {
+      return ok([]);
+    }
+
+    const params: unknown[] = [];
+    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+    if (scopeTenantClause === null) {
+      return ok([]);
+    }
+
+    const whereClauses: string[] = [
+      "m.lifecycle = 'contested'",
+      scopeTenantClause,
+      "(m.authority = 'policy' OR m.epistemic_type = 'constraint')",
+    ];
+
+    if (filter.projectId !== undefined && filter.projectId !== null) {
+      params.push(filter.projectId);
+      whereClauses.push("(m.project_id = ? OR m.scope = 'org')");
+    }
+
+    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
+      if (filter.allowedProjectIds.length === 0) {
+        whereClauses.push('m.project_id IS NULL');
+      } else {
+        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
+        params.push(...filter.allowedProjectIds);
+        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+      }
+    }
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.* FROM memory_items AS m WHERE ${whereClauses.join(' AND ')} ORDER BY m.updated_at DESC LIMIT 50`,
+        )
+        .all(...params) as MemoryItemRow[];
+      const items: MemoryItem[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) return mapped;
+        items.push(mapped.value);
+      }
+      return ok(items);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list contested mandatory policies', { cause }),
       );
     }
   }

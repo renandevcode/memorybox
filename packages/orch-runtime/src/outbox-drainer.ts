@@ -1,28 +1,22 @@
-import * as net from 'node:net';
-import * as os from 'node:os';
-import * as path from 'node:path';
 import {
   EventReceiptSchema,
   OutboxEventEnvelopeSchema,
-  UdsOrchestratorCapabilitySchema,
   type EventReceipt,
   type UdsOrchestratorCapability,
 } from '@memorybox/contracts';
 import { generateUlid } from '@memorybox/orch-core';
 import type { OrchestratorRepository, OutboxRecord } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
+import {
+  ForbiddenUdsCapabilityError,
+  isOfflineTransportError,
+  resolveDefaultMemoryBoxSocketPath,
+  sendNdjsonOverUds,
+  validateRequiredOrchestratorCapabilities,
+  type UdsJsonResponse,
+} from './uds-transport.js';
 
-export class ForbiddenUdsCapabilityError extends Error {
-  readonly capability: string;
-
-  constructor(capability: string) {
-    super(
-      `Forbidden UDS capability "${capability}" for Orchestrator outbox drainer (allowed: events:append, context:compile, work:link, notes:capture; never facts:activate)`,
-    );
-    this.name = 'ForbiddenUdsCapabilityError';
-    this.capability = capability;
-  }
-}
+export { ForbiddenUdsCapabilityError, resolveDefaultMemoryBoxSocketPath };
 
 export interface OutboxDrainerOptions {
   readonly repo: OrchestratorRepository;
@@ -45,17 +39,6 @@ export interface OutboxDrainReport {
   readonly offline: boolean;
 }
 
-interface UdsJsonResponse {
-  readonly id?: unknown;
-  readonly ok?: unknown;
-  readonly result?: unknown;
-  readonly error?: {
-    readonly code?: unknown;
-    readonly message?: unknown;
-  };
-}
-
-const MAX_RESPONSE_BYTES = 1024 * 1024;
 const PERMANENT_ERROR_CODES = new Set([
   'VALIDATION_ERROR',
   'INVALID_PARAMS',
@@ -64,99 +47,10 @@ const PERMANENT_ERROR_CODES = new Set([
   'UNSUPPORTED_SCHEMA_VERSION',
 ]);
 
-export function resolveDefaultMemoryBoxSocketPath(): string {
-  return path.join(os.homedir(), '.memorybox', 'run', 'daemon.sock');
-}
-
 export function validateOrchestratorCapabilities(
   capabilities: readonly string[],
 ): readonly UdsOrchestratorCapability[] {
-  const validated: UdsOrchestratorCapability[] = [];
-  for (const cap of capabilities) {
-    const parsed = UdsOrchestratorCapabilitySchema.safeParse(cap);
-    if (!parsed.success) {
-      throw new ForbiddenUdsCapabilityError(cap);
-    }
-    validated.push(parsed.data);
-  }
-  if (!validated.includes('events:append')) {
-    throw new Error('OutboxDrainer requires the "events:append" capability');
-  }
-  return validated;
-}
-
-function sendNdjsonOverUds(input: {
-  readonly socketPath: string;
-  readonly payloadLine: string;
-  readonly timeoutMs: number;
-}): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const socket = net.createConnection({ path: input.socketPath });
-    let settled = false;
-    let buffer = '';
-
-    const finish = (err: Error | null, line?: string): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      if (err !== null) {
-        reject(err);
-      } else {
-        resolve(line ?? '');
-      }
-    };
-
-    const timer = setTimeout(() => {
-      finish(new Error(`UDS request timed out after ${String(input.timeoutMs)}ms`));
-    }, input.timeoutMs);
-
-    socket.on('error', (err) => {
-      finish(err);
-    });
-
-    socket.on('connect', () => {
-      socket.write(`${input.payloadLine}\n`, 'utf8');
-    });
-
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
-      if (Buffer.byteLength(buffer, 'utf8') > MAX_RESPONSE_BYTES) {
-        finish(new Error('UDS response exceeded 1 MiB framing limit'));
-        return;
-      }
-      const newlineIdx = buffer.indexOf('\n');
-      if (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        finish(null, line);
-      }
-    });
-
-    socket.on('end', () => {
-      if (!settled) {
-        const trimmed = buffer.trim();
-        if (trimmed.length > 0) {
-          finish(null, trimmed);
-        } else {
-          finish(new Error('UDS connection closed before receiving a response'));
-        }
-      }
-    });
-  });
-}
-
-function isOfflineTransportError(err: unknown): boolean {
-  if (typeof err !== 'object' || err === null) {
-    return false;
-  }
-  const code = (err as { readonly code?: unknown }).code;
-  return (
-    code === 'ENOENT' ||
-    code === 'ECONNREFUSED' ||
-    code === 'ECONNRESET' ||
-    code === 'EPIPE' ||
-    code === 'EACCES'
-  );
+  return validateRequiredOrchestratorCapabilities(capabilities, 'events:append');
 }
 
 /**

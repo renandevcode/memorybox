@@ -1,12 +1,16 @@
 import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
+  isBlockingAutonomousDegradation,
   type CheckerResult,
   type CheckerVerdict,
   type GateStatus,
   type OutboxEventEnvelope,
   type PlanSpec,
   type PlanTask,
+  type PrepareContextRequest,
+  type PrepareContextResponse,
+  type ProcessingPolicy,
   type Provider,
   type RiskLevel,
   type WorkerQuestion,
@@ -37,6 +41,7 @@ import {
   type CounterexampleExecutionResult,
   type CounterexampleExecutor,
 } from './counterexample-runner.js';
+import type { ContextCompilerPort } from './context-client.js';
 import { runDeterministicGates, type GateCheckOutcome } from './gate-runner.js';
 import {
   createCandidateCommit,
@@ -49,6 +54,7 @@ import type { OutboxDrainer } from './outbox-drainer.js';
 import { recoverOrchestratorState, type BootRecoveryReport } from './recovery.js';
 import { runShadowConsultation, type ShadowArchitectPort } from './shadow-resolver.js';
 import { ProcessSupervisor } from './supervisor.js';
+import { deriveOrchestratorRepoId } from './uds-transport.js';
 
 export type MakerOutcomeKind =
   | 'COMPLETED'
@@ -71,6 +77,8 @@ export interface MakerInvocationContext {
   readonly artifactDir: string;
   readonly emptyRoDir: string;
   readonly baseSha: string;
+  readonly compiledBriefing?: string;
+  readonly snapshotId?: string;
   readonly previousGateFeedback: string | null;
   readonly previousDecisionFeedback: string | null;
   readonly wallTimeoutMs: number;
@@ -129,6 +137,8 @@ export interface CheckerInvocationContext {
   readonly artifactDir: string;
   readonly emptyRoDir: string;
   readonly baseSha: string;
+  readonly compiledBriefing?: string;
+  readonly snapshotId?: string;
   readonly changes: readonly WorktreeFileChange[];
   readonly diffRedacted: string;
   readonly gateRuns: readonly GateCheckOutcome[];
@@ -201,6 +211,14 @@ export interface OrchestratorRunnerOptions {
   readonly orchestratorHome: string;
   readonly maker: MakerExecutor;
   readonly checker?: CheckerExecutor;
+  readonly contextClient?: ContextCompilerPort;
+  readonly processingPolicy?: ProcessingPolicy;
+  readonly repoId?: string;
+  readonly tenantId?: string;
+  readonly workspaceId?: string;
+  readonly contextDeadlineMs?: number;
+  readonly makerTokenBudget?: number;
+  readonly checkerTokenBudget?: number;
   readonly shadowArchitect?: ShadowArchitectPort;
   readonly outboxDrainer?: OutboxDrainer;
   readonly counterexampleExecutor?: CounterexampleExecutor;
@@ -254,6 +272,14 @@ export class OrchestratorRunner {
   private readonly orchestratorHome: string;
   private readonly maker: MakerExecutor;
   private readonly checker?: CheckerExecutor;
+  private readonly contextClient?: ContextCompilerPort;
+  private readonly processingPolicy?: ProcessingPolicy;
+  private readonly repoIdOverride?: string;
+  private readonly tenantId?: string;
+  private readonly workspaceId: string;
+  private readonly contextDeadlineMs: number;
+  private readonly makerTokenBudget: number;
+  private readonly checkerTokenBudget: number;
   private readonly shadowArchitect?: ShadowArchitectPort;
   private readonly outboxDrainer?: OutboxDrainer;
   private readonly counterexampleExecutor: CounterexampleExecutor;
@@ -272,6 +298,14 @@ export class OrchestratorRunner {
     this.orchestratorHome = options.orchestratorHome;
     this.maker = options.maker;
     this.checker = options.checker;
+    this.contextClient = options.contextClient;
+    this.processingPolicy = options.processingPolicy;
+    this.repoIdOverride = options.repoId;
+    this.tenantId = options.tenantId;
+    this.workspaceId = options.workspaceId ?? 'local';
+    this.contextDeadlineMs = options.contextDeadlineMs ?? 300;
+    this.makerTokenBudget = options.makerTokenBudget ?? 4000;
+    this.checkerTokenBudget = options.checkerTokenBudget ?? 1500;
     this.shadowArchitect = options.shadowArchitect;
     this.outboxDrainer = options.outboxDrainer;
     this.counterexampleExecutor =
@@ -284,6 +318,94 @@ export class OrchestratorRunner {
     this.allowDirectIntegration = options.allowDirectIntegration ?? false;
     this.decisionTtlMs = options.decisionTtlMs ?? DEFAULT_DECISION_TTL_MS;
     this.hooks = options.hooks;
+  }
+
+  private buildContextRequest(input: {
+    readonly plan: PlanSpec;
+    readonly task: PlanTask;
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly executionId: string;
+    readonly baseSha: string;
+    readonly role: 'maker' | 'checker';
+    readonly provider: Provider;
+    readonly tokenBudget: number;
+  }): PrepareContextRequest {
+    const repoId = this.repoIdOverride ?? deriveOrchestratorRepoId(input.plan.repo_path);
+    const workItemId = input.plan.work_item_id ?? generateUlid();
+    const policy: ProcessingPolicy = this.processingPolicy ?? {
+      allowed_providers: [],
+      local_only: false,
+      external_transmission_allowed: true,
+    };
+    return {
+      schema_version: 1,
+      principal: {
+        principal_type: 'orchestrator',
+        principal_id: this.holderId,
+        ...(this.tenantId !== undefined ? { tenant_id: this.tenantId } : {}),
+        workspace_id: this.workspaceId,
+      },
+      execution: {
+        orchestrator_id: this.holderId,
+        plan_id: input.plan.plan_id,
+        task_id: input.task.id,
+        run_id: input.runId,
+        attempt_id: input.attemptId,
+        execution_id: input.executionId,
+        role: input.role,
+        provider: input.provider,
+      },
+      work_item: {
+        work_item_id: workItemId,
+        workspace_id: this.workspaceId,
+        repo_id: repoId,
+        epoch: null,
+        title: input.task.title,
+        touches_paths: [...input.task.touches_paths],
+      },
+      objective: input.task.objective,
+      acceptance_criteria: input.task.acceptance.map((check) => check.description ?? check.cmd),
+      repository: {
+        base_sha: input.baseSha,
+        touches_paths: [...input.task.touches_paths],
+      },
+      token_budget: input.tokenBudget,
+      deadline_ms: this.contextDeadlineMs,
+      processing_policy: policy,
+    };
+  }
+
+  private recordContextExposures(input: {
+    readonly runId: string;
+    readonly executionId: string;
+    readonly role: 'maker' | 'checker';
+    readonly provider: Provider;
+    readonly response: PrepareContextResponse;
+  }): void {
+    if (input.response.fact_ids.length === 0) {
+      return;
+    }
+    const approxTotalTokens = Math.ceil(Buffer.byteLength(input.response.briefing, 'utf8') / 3.5);
+    const perFactTokens = Math.max(
+      1,
+      Math.floor(approxTotalTokens / Math.max(1, input.response.fact_ids.length)),
+    );
+    for (const factId of input.response.fact_ids) {
+      this.repo.recordMemoryExposure({
+        runId: input.runId,
+        exposure: {
+          execution_id: input.executionId,
+          snapshot_id: input.response.snapshot_id,
+          fact_id: factId,
+          fact_version: 1,
+          reason: `context.compile:${input.role}`,
+          estimated_tokens: perFactTokens,
+          model: input.provider,
+          exposure: 'injected',
+        },
+      });
+    }
   }
 
   private resolveEffectiveBaseSha(
@@ -587,6 +709,57 @@ export class OrchestratorRunner {
       baseSha: effectiveBaseSha,
     });
 
+    // Optional P3A surgical context compilation during PREPARING (zero LLM, ADR-012)
+    let compiledMakerContext: PrepareContextResponse | null = null;
+    const plannedMakerExecutionId = `exec_${generateUlid()}`;
+    if (this.contextClient !== undefined) {
+      const ctxReq = this.buildContextRequest({
+        plan,
+        task,
+        runId,
+        attemptId: `pre_att_${runId}`,
+        executionId: plannedMakerExecutionId,
+        baseSha: effectiveBaseSha,
+        role: 'maker',
+        provider: this.maker.provider,
+        tokenBudget: this.makerTokenBudget,
+      });
+
+      compiledMakerContext = await this.contextClient.compile(ctxReq, {
+        plan,
+        task,
+        role: 'maker',
+      });
+
+      const blockingReasons = compiledMakerContext.degradation_reasons.filter(
+        isBlockingAutonomousDegradation,
+      );
+      if (blockingReasons.length > 0) {
+        const blockMsg = redactText(
+          `Context compilation blocked in PREPARING (${blockingReasons.join(', ')}): ${compiledMakerContext.warnings.join('; ')}`,
+        ).redacted;
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'context.compile_blocked',
+          eventPayload: {
+            role: 'maker',
+            snapshot_id: compiledMakerContext.snapshot_id,
+            briefing_hash: compiledMakerContext.briefing_hash,
+            degradation_reasons: compiledMakerContext.degradation_reasons,
+          },
+          updates: {
+            snapshot_id: compiledMakerContext.snapshot_id,
+            briefing_hash: compiledMakerContext.briefing_hash,
+            blocked_reason: blockMsg,
+            last_deny_cause: blockingReasons.join(','),
+          },
+        });
+      }
+    }
+
     // 3. EXECUTING (Maker)
     const attempt = this.repo.createAttempt({
       runId,
@@ -603,11 +776,34 @@ export class OrchestratorRunner {
         attempt_id: attempt.attempt_id,
         attempt_number: attempt.attempt_number,
         provider: this.maker.provider,
+        ...(compiledMakerContext !== null
+          ? {
+              snapshot_id: compiledMakerContext.snapshot_id,
+              briefing_hash: compiledMakerContext.briefing_hash,
+              degradation_reasons: compiledMakerContext.degradation_reasons,
+            }
+          : {}),
       },
       updates: {
         model_calls_used: claimedRun.model_calls_used + 1,
+        ...(compiledMakerContext !== null
+          ? {
+              snapshot_id: compiledMakerContext.snapshot_id,
+              briefing_hash: compiledMakerContext.briefing_hash,
+            }
+          : {}),
       },
     });
+
+    if (compiledMakerContext !== null) {
+      this.recordContextExposures({
+        runId,
+        executionId: plannedMakerExecutionId,
+        role: 'maker',
+        provider: this.maker.provider,
+        response: compiledMakerContext,
+      });
+    }
 
     await this.hooks?.onStageEntered?.({
       stage: 'EXECUTING',
@@ -635,6 +831,12 @@ export class OrchestratorRunner {
       artifactDir: attemptArtifactDir,
       emptyRoDir,
       baseSha: effectiveBaseSha,
+      ...(compiledMakerContext !== null
+        ? {
+            compiledBriefing: compiledMakerContext.briefing,
+            snapshotId: compiledMakerContext.snapshot_id,
+          }
+        : {}),
       previousGateFeedback: claimedRun.last_gate_feedback,
       previousDecisionFeedback: claimedRun.last_decision_feedback,
       wallTimeoutMs: budgets.max_wall_ms,
@@ -642,6 +844,7 @@ export class OrchestratorRunner {
       supervisor: this.supervisor,
       onSpawned: (identity) => {
         const rec = this.repo.recordExecutionSpawned({
+          executionId: plannedMakerExecutionId,
           attemptId: attempt.attempt_id,
           runId,
           provider: this.maker.provider,
@@ -656,6 +859,7 @@ export class OrchestratorRunner {
 
     if (executionId === null) {
       const rec = this.repo.recordExecutionSpawned({
+        executionId: plannedMakerExecutionId,
         attemptId: attempt.attempt_id,
         runId,
         provider: makerResult.provider,
@@ -1115,6 +1319,62 @@ export class OrchestratorRunner {
         });
       }
 
+      // Optional P3A isolated Checker context compilation before REVIEWING (SEC-006 / fail-closed)
+      let compiledCheckerContext: PrepareContextResponse | null = null;
+      const plannedCheckerExecutionId = `exec_${generateUlid()}`;
+      if (this.contextClient !== undefined) {
+        const checkerCtxReq = this.buildContextRequest({
+          plan,
+          task,
+          runId,
+          attemptId: `pre_chk_${runId}`,
+          executionId: plannedCheckerExecutionId,
+          baseSha: effectiveBaseSha,
+          role: 'checker',
+          provider: this.checker.provider,
+          tokenBudget: this.checkerTokenBudget,
+        });
+
+        compiledCheckerContext = await this.contextClient.compile(checkerCtxReq, {
+          plan,
+          task,
+          role: 'checker',
+        });
+
+        const checkerBlockingReasons = compiledCheckerContext.degradation_reasons.filter(
+          isBlockingAutonomousDegradation,
+        );
+        if (checkerBlockingReasons.length > 0) {
+          const blockMsg = redactText(
+            `Checker context compilation blocked before REVIEWING (${checkerBlockingReasons.join(', ')}): ${compiledCheckerContext.warnings.join('; ')}`,
+          ).redacted;
+          this.repo.finishAttempt({
+            attemptId: attempt.attempt_id,
+            status: 'COMPLETED',
+            diffHash: gateResult.diffHash,
+            countedAgainstRepair: false,
+          });
+          this.repo.releaseLease(runId, fencingToken);
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'BLOCKED_ON_HUMAN',
+            expectedFencingToken: fencingToken,
+            eventType: 'context.compile_blocked',
+            eventPayload: {
+              role: 'checker',
+              snapshot_id: compiledCheckerContext.snapshot_id,
+              briefing_hash: compiledCheckerContext.briefing_hash,
+              degradation_reasons: compiledCheckerContext.degradation_reasons,
+            },
+            updates: {
+              last_diff_hash: gateResult.diffHash,
+              blocked_reason: blockMsg,
+              last_deny_cause: checkerBlockingReasons.join(','),
+            },
+          });
+        }
+      }
+
       const preReviewRun = this.repo.getTaskRun(runId)!;
       const checkerAttempt = this.repo.createAttempt({
         runId,
@@ -1131,12 +1391,29 @@ export class OrchestratorRunner {
           attempt_id: checkerAttempt.attempt_id,
           checker_provider: this.checker.provider,
           diff_authors: diffAuthors,
+          ...(compiledCheckerContext !== null
+            ? {
+                checker_snapshot_id: compiledCheckerContext.snapshot_id,
+                checker_briefing_hash: compiledCheckerContext.briefing_hash,
+                checker_degradation_reasons: compiledCheckerContext.degradation_reasons,
+              }
+            : {}),
         },
         updates: {
           model_calls_used: preReviewRun.model_calls_used + 1,
           last_diff_hash: gateResult.diffHash,
         },
       });
+
+      if (compiledCheckerContext !== null) {
+        this.recordContextExposures({
+          runId,
+          executionId: plannedCheckerExecutionId,
+          role: 'checker',
+          provider: this.checker.provider,
+          response: compiledCheckerContext,
+        });
+      }
 
       await this.hooks?.onStageEntered?.({
         stage: 'REVIEWING',
@@ -1163,6 +1440,12 @@ export class OrchestratorRunner {
         artifactDir: checkerArtifactDir,
         emptyRoDir,
         baseSha: effectiveBaseSha,
+        ...(compiledCheckerContext !== null
+          ? {
+              compiledBriefing: compiledCheckerContext.briefing,
+              snapshotId: compiledCheckerContext.snapshot_id,
+            }
+          : {}),
         changes: gateResult.changes,
         diffRedacted: gateResult.diffRedacted,
         gateRuns: gateResult.checks,
@@ -1171,6 +1454,7 @@ export class OrchestratorRunner {
         supervisor: this.supervisor,
         onSpawned: (identity) => {
           const rec = this.repo.recordExecutionSpawned({
+            executionId: plannedCheckerExecutionId,
             attemptId: checkerAttempt.attempt_id,
             runId,
             provider: this.checker!.provider,
@@ -1185,6 +1469,7 @@ export class OrchestratorRunner {
 
       if (checkerExecutionId === null) {
         const rec = this.repo.recordExecutionSpawned({
+          executionId: plannedCheckerExecutionId,
           attemptId: checkerAttempt.attempt_id,
           runId,
           provider: checkerInvocation.provider,

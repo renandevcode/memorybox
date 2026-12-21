@@ -11,6 +11,7 @@ import {
   type Result,
   type ReviewAuditEvent,
   type ReviewQueueItem,
+  type Scope,
   type SummaryReceiptStats,
   type TeamNotificationRecord,
   type TelemetryEventRecord,
@@ -20,6 +21,7 @@ import {
 } from '@memorybox/core';
 import {
   LocalDatabase,
+  type ActiveItemsForCompileFilter,
   type ActiveItemsForLintFilter,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,
@@ -61,8 +63,11 @@ import type { LeaseStateRecord, LeaseStateRepository } from './security/index.js
 import type {
   AppendWorkCheckpointInput,
   AppendWorkCheckpointResult,
+  CompiledSnapshotRecord,
   IngestOutboxEventInput,
   IngestionSequences,
+  RecentGateFailureRecord,
+  SaveCompiledSnapshotInput,
   UpsertWorkItemInput,
   UpsertWorkItemResult,
 } from './v2-store.js';
@@ -303,6 +308,21 @@ export class LocalStorage implements LeaseStateRepository {
     return this.db.listActiveItemsForLint(filter);
   }
 
+  public listActiveItemsForCompile(
+    filter: ActiveItemsForCompileFilter,
+  ): Result<MemoryItem[], StorageError> {
+    return this.db.listActiveItemsForCompile(filter);
+  }
+
+  public listContestedMandatoryPolicies(filter: {
+    readonly scopes: readonly Scope[];
+    readonly tenantId?: string | null;
+    readonly projectId?: string | null;
+    readonly allowedProjectIds?: readonly string[] | null;
+  }): Result<MemoryItem[], StorageError> {
+    return this.db.listContestedMandatoryPolicies(filter);
+  }
+
   public getItemsForReceiptAudit(
     ids: readonly string[],
     access: ReceiptAuditAccessFilter,
@@ -528,6 +548,29 @@ export class LocalStorage implements LeaseStateRepository {
     >,
   ): Result<EventReceipt, StorageError> {
     return this.db.v2.ingestOutboxEventTransaction(input, project);
+  }
+
+  public getObservedSequencesByStream(): Result<Record<string, number>, StorageError> {
+    return this.db.v2.getObservedSequencesByStream();
+  }
+
+  public listRecentGateFailures(options?: {
+    readonly workItemId?: string;
+    readonly limit?: number;
+  }): Result<RecentGateFailureRecord[], StorageError> {
+    return this.db.v2.listRecentGateFailures(options);
+  }
+
+  public saveCompiledSnapshot(
+    input: SaveCompiledSnapshotInput,
+  ): Result<CompiledSnapshotRecord, StorageError> {
+    return this.db.v2.saveCompiledSnapshot(input);
+  }
+
+  public getCompiledSnapshotById(
+    snapshotId: string,
+  ): Result<CompiledSnapshotRecord | null, StorageError> {
+    return this.db.v2.getCompiledSnapshotById(snapshotId);
   }
 
   public close(): void {
