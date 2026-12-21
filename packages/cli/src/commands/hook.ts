@@ -419,6 +419,11 @@ async function resolveSessionStartToken(options: {
 }
 
 export async function runHookCommand(args: readonly string[], io: CliIo): Promise<CliExitCode> {
+  // SEC-001: Immediate no-op when running inside an isolated executor (zero I/O, no UDS connect).
+  if ((io.env['MEMORYBOX_ROLE'] ?? process.env['MEMORYBOX_ROLE']) === 'executor') {
+    return EXIT_OK;
+  }
+
   const [subcommand, ...rest] = args;
 
   if (

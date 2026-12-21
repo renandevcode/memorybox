@@ -3,7 +3,9 @@ node_modules
 coverage
 pnpm-lock.yaml
 AGENTS.md
+AGENTS.v1.bak.md
 CLAUDE.md
 ARCHITECTURE.md
 DATA_AND_SYNC_SPEC.md
 DEVELOPMENT_PLAN.md
+docs/v2/
