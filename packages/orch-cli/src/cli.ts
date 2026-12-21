@@ -12,6 +12,9 @@ import {
 } from '@memorybox/orch-persistence';
 import {
   OrchestratorRunner,
+  PlanSubmissionService,
+  formatMorningDigestCli,
+  generateMorningDigest,
   recoverOrchestratorState,
   terminateProcessGroup,
   type CheckerExecutor,
@@ -23,6 +26,11 @@ import {
   FakeAdapter,
   FakeCheckerAdapter,
 } from '@memorybox/orch-adapters';
+import {
+  HttpTelegramBotApiClient,
+  TelegramHitlBot,
+  type TelegramBotApiClient,
+} from '@memorybox/orch-telegram';
 import { loadPlanInputFile } from './plan-loader.js';
 
 export interface OrchCliIO {
@@ -34,6 +42,9 @@ export interface RunOrchCliOptions {
   readonly io?: OrchCliIO;
   readonly makerOverride?: MakerExecutor;
   readonly checkerOverride?: CheckerExecutor;
+  readonly telegramApiOverride?: TelegramBotApiClient;
+  readonly telegramUserIdOverride?: number;
+  readonly telegramChatIdOverride?: number;
 }
 
 interface ParsedFlags {
@@ -41,7 +52,17 @@ interface ParsedFlags {
   readonly flags: Map<string, string | boolean>;
 }
 
-const VALUE_FLAGS = new Set(['--db', '--home', '--plan', '--adapter', '--checker', '--model']);
+const VALUE_FLAGS = new Set([
+  '--db',
+  '--home',
+  '--plan',
+  '--adapter',
+  '--checker',
+  '--model',
+  '--since',
+  '--challenge',
+  '--channel',
+]);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
   const positionals: string[] = [];
@@ -176,6 +197,10 @@ function printHelp(io: OrchCliIO): void {
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
+      '  orch digest [--plan <plan_id>] [--since <iso>] [--db <path>] [--home <dir>] [--json] [--send-telegram]',
+      '  orch plan validate <plan.json|plan.yaml> [--json]',
+      '  orch plan request-approval <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
+      '  orch plan submit <plan.json|plan.yaml> --challenge <challenge_id> [--db <path>] [--home <dir>] [--json]',
       '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch cancel <run_id|plan_id> [--db <path>] [--home <dir>] [--json]',
       '',
@@ -328,6 +353,184 @@ export async function runOrchCli(
       } finally {
         handle.close();
       }
+    }
+
+    if (command === 'digest') {
+      const { dbPath } = resolvePaths(parsed.flags);
+      const planId = getStringFlag(parsed.flags, '--plan');
+      const sinceIso = getStringFlag(parsed.flags, '--since');
+      const sendTelegram = getBoolFlag(parsed.flags, '--send-telegram');
+      const handle = openOrchestratorDb({ dbPath });
+      try {
+        const repo = new OrchestratorRepository(handle.db);
+        const report = generateMorningDigest(repo, { planId, sinceIso });
+
+        let telegramMessageId: number | null = null;
+        if (sendTelegram) {
+          let api: TelegramBotApiClient;
+          let allowedUserId: number;
+          let allowedChatId: number;
+
+          if (options.telegramApiOverride !== undefined) {
+            api = options.telegramApiOverride;
+            allowedUserId = options.telegramUserIdOverride ?? 1;
+            allowedChatId = options.telegramChatIdOverride ?? 1;
+          } else {
+            const token = process.env.TELEGRAM_BOT_TOKEN;
+            const userRaw = process.env.TELEGRAM_ALLOWED_USER_ID;
+            const chatRaw = process.env.TELEGRAM_ALLOWED_CHAT_ID;
+            if (!token || !userRaw || !chatRaw) {
+              io.stderr(
+                '[orch] --send-telegram requires TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, and TELEGRAM_ALLOWED_CHAT_ID\n',
+              );
+              return 2;
+            }
+            allowedUserId = Number.parseInt(userRaw, 10);
+            allowedChatId = Number.parseInt(chatRaw, 10);
+            if (!Number.isInteger(allowedUserId) || !Number.isInteger(allowedChatId)) {
+              io.stderr(
+                '[orch] TELEGRAM_ALLOWED_USER_ID and TELEGRAM_ALLOWED_CHAT_ID must be numeric\n',
+              );
+              return 2;
+            }
+            api = new HttpTelegramBotApiClient({ botToken: token });
+          }
+
+          const bot = new TelegramHitlBot({
+            repo,
+            api,
+            allowedUserId,
+            allowedPrivateChatId: allowedChatId,
+          });
+          const sent = await bot.sendMorningDigest(report);
+          telegramMessageId = sent.messageId;
+        }
+
+        if (asJson) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ...report,
+                telegram_sent: sendTelegram,
+                telegram_message_id: telegramMessageId,
+              },
+              null,
+              2,
+            )}\n`,
+          );
+        } else {
+          io.stdout(`${formatMorningDigestCli(report)}\n`);
+          if (sendTelegram && telegramMessageId !== null) {
+            io.stdout(`[orch digest] Sent to Telegram (message_id=${telegramMessageId})\n`);
+          }
+        }
+        return 0;
+      } finally {
+        handle.close();
+      }
+    }
+
+    if (command === 'plan') {
+      const subcommand = parsed.positionals[0];
+      const filePath = parsed.positionals[1];
+      if (subcommand === undefined || filePath === undefined) {
+        io.stderr(
+          '[orch] Usage: orch plan <validate|request-approval|submit> <plan.json|plan.yaml> [options]\n',
+        );
+        return 2;
+      }
+
+      if (subcommand === 'validate') {
+        const rawPlan = await loadPlanInputFile(filePath);
+        const result = lintPlanSpec(rawPlan);
+        if (asJson) {
+          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+        } else if (result.valid) {
+          io.stdout(`Plan "${result.plan!.plan_id}" is VALID (spec_hash=${result.spec_hash})\n`);
+        } else {
+          io.stderr(`Plan validation FAILED (${result.errors.length} error(s)):\n`);
+          for (const err of result.errors) {
+            io.stderr(`  - [${err.code}] ${err.path}: ${err.message}\n`);
+          }
+        }
+        return result.valid ? 0 : 1;
+      }
+
+      if (subcommand === 'request-approval') {
+        const rawPlan = await loadPlanInputFile(filePath);
+        const { dbPath } = resolvePaths(parsed.flags);
+        const channelRaw = getStringFlag(parsed.flags, '--channel');
+        const requiredChannel =
+          channelRaw === 'telegram' || channelRaw === 'interactive_verified'
+            ? channelRaw
+            : 'interactive_verified';
+        const handle = openOrchestratorDb({ dbPath });
+        try {
+          const repo = new OrchestratorRepository(handle.db);
+          const service = new PlanSubmissionService({ repo });
+          const req = service.requestApproval(rawPlan, { requiredChannel });
+          if (asJson) {
+            io.stdout(`${JSON.stringify(req, null, 2)}\n`);
+          } else {
+            io.stdout(
+              `Created plan approval challenge "${req.challenge.challenge_id}" for "${req.plan_id}" (spec_hash=${req.spec_hash}, expires=${req.challenge.expires_at})\n`,
+            );
+          }
+          return 0;
+        } finally {
+          handle.close();
+        }
+      }
+
+      if (subcommand === 'submit') {
+        const challengeId = getStringFlag(parsed.flags, '--challenge');
+        if (challengeId === undefined) {
+          io.stderr(
+            '[orch] Usage: orch plan submit <plan.json|plan.yaml> --challenge <challenge_id> [--db <path>] [--json]\n',
+          );
+          return 2;
+        }
+        const rawPlan = await loadPlanInputFile(filePath);
+        const { dbPath } = resolvePaths(parsed.flags);
+        const handle = openOrchestratorDb({ dbPath });
+        try {
+          const repo = new OrchestratorRepository(handle.db);
+          const service = new PlanSubmissionService({ repo });
+          const submitted = service.submit(rawPlan, { challengeId });
+          if (asJson) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  plan_id: submitted.plan.plan_id,
+                  status: submitted.plan.status,
+                  spec_hash: submitted.plan.spec_hash,
+                  already_imported: submitted.alreadyImported,
+                  runs: submitted.runs.map((r) => ({
+                    run_id: r.run_id,
+                    task_id: r.task_id,
+                    state: r.state,
+                    target_ref: r.target_ref,
+                  })),
+                },
+                null,
+                2,
+              )}\n`,
+            );
+          } else {
+            io.stdout(
+              `Submitted approved plan "${submitted.plan.plan_id}" (status=${submitted.plan.status}, runs=${submitted.runs.length})\n`,
+            );
+          }
+          return 0;
+        } finally {
+          handle.close();
+        }
+      }
+
+      io.stderr(
+        `[orch] Unknown plan subcommand "${subcommand}". Expected validate, request-approval, or submit.\n`,
+      );
+      return 2;
     }
 
     if (command === 'run' || command === 'resume') {

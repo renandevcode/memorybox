@@ -2,6 +2,8 @@ import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
   type CheckerResult,
+  type CheckerVerdict,
+  type GateStatus,
   type OutboxEventEnvelope,
   type PlanSpec,
   type PlanTask,
@@ -43,7 +45,9 @@ import {
   updateRefConditional,
 } from './git-worktree.js';
 import type { ProcessIdentity } from './proc-identity.js';
+import type { OutboxDrainer } from './outbox-drainer.js';
 import { recoverOrchestratorState, type BootRecoveryReport } from './recovery.js';
+import { runShadowConsultation, type ShadowArchitectPort } from './shadow-resolver.js';
 import { ProcessSupervisor } from './supervisor.js';
 
 export type MakerOutcomeKind =
@@ -197,6 +201,8 @@ export interface OrchestratorRunnerOptions {
   readonly orchestratorHome: string;
   readonly maker: MakerExecutor;
   readonly checker?: CheckerExecutor;
+  readonly shadowArchitect?: ShadowArchitectPort;
+  readonly outboxDrainer?: OutboxDrainer;
   readonly counterexampleExecutor?: CounterexampleExecutor;
   readonly catalog?: GateCatalog;
   readonly supervisor?: ProcessSupervisor;
@@ -248,6 +254,8 @@ export class OrchestratorRunner {
   private readonly orchestratorHome: string;
   private readonly maker: MakerExecutor;
   private readonly checker?: CheckerExecutor;
+  private readonly shadowArchitect?: ShadowArchitectPort;
+  private readonly outboxDrainer?: OutboxDrainer;
   private readonly counterexampleExecutor: CounterexampleExecutor;
   private readonly catalog?: GateCatalog;
   private readonly supervisor: ProcessSupervisor;
@@ -257,12 +265,15 @@ export class OrchestratorRunner {
   private readonly allowDirectIntegration: boolean;
   private readonly decisionTtlMs: number;
   private readonly hooks?: RunnerLifecycleHooks;
+  private readonly pendingShadowPromises = new Set<Promise<void>>();
 
   constructor(options: OrchestratorRunnerOptions) {
     this.repo = options.repo;
     this.orchestratorHome = options.orchestratorHome;
     this.maker = options.maker;
     this.checker = options.checker;
+    this.shadowArchitect = options.shadowArchitect;
+    this.outboxDrainer = options.outboxDrainer;
     this.counterexampleExecutor =
       options.counterexampleExecutor ?? new DefaultCounterexampleExecutor();
     this.catalog = options.catalog;
@@ -320,6 +331,119 @@ export class OrchestratorRunner {
     return null;
   }
 
+  /**
+   * Waits for all in-flight non-blocking shadow consultations to finish persisting.
+   */
+  async flushPendingShadowConsultations(): Promise<void> {
+    if (this.pendingShadowPromises.size === 0) {
+      return;
+    }
+    await Promise.allSettled(Array.from(this.pendingShadowPromises));
+  }
+
+  private scheduleShadowConsultation(input: {
+    readonly plan: PlanSpec;
+    readonly task: PlanTask;
+    readonly runId: string;
+    readonly decisionId: string;
+    readonly question: WorkerQuestion;
+    readonly riskLevel: RiskLevel;
+    readonly worktreePath: string | null;
+    readonly approvedDecisions: readonly ApprovedDecisionSnapshot[];
+  }): void {
+    if (this.shadowArchitect === undefined || input.riskLevel !== 2) {
+      return;
+    }
+    const architect = this.shadowArchitect;
+    const promise = runShadowConsultation({
+      repo: this.repo,
+      architect,
+      plan: input.plan,
+      task: input.task,
+      runId: input.runId,
+      decisionId: input.decisionId,
+      question: input.question,
+      riskLevel: input.riskLevel,
+      worktreePath: input.worktreePath,
+      approvedDecisions: input.approvedDecisions,
+    })
+      .then(() => undefined)
+      .catch(() => undefined);
+
+    this.pendingShadowPromises.add(promise);
+    void promise.finally(() => {
+      this.pendingShadowPromises.delete(promise);
+    });
+  }
+
+  private recordTerminalOutcome(finalRun: TaskRunRecord, fallbackExecutionId?: string): void {
+    if (finalRun.state !== 'APPROVED' && finalRun.state !== 'FAILED_TERMINAL') {
+      return;
+    }
+    const executions = this.repo.listExecutions(finalRun.run_id);
+    const gateRuns = this.repo.listGateRuns(finalRun.run_id);
+    const reviews = this.repo.listReviews(finalRun.run_id);
+    const attempts = this.repo.listAttempts(finalRun.run_id);
+
+    const lastExecution = executions[executions.length - 1];
+    const executionId =
+      lastExecution?.execution_id ?? fallbackExecutionId ?? `exec_none_${finalRun.run_id}`;
+
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalCostUsd = 0;
+    let durationMs = 0;
+    for (const exec of executions) {
+      inputTokens += exec.input_tokens;
+      outputTokens += exec.output_tokens;
+      totalCostUsd += exec.cost_usd;
+      durationMs += exec.duration_ms;
+    }
+    if (totalCostUsd === 0 && finalRun.estimated_cost_usd > 0) {
+      totalCostUsd = finalRun.estimated_cost_usd;
+    }
+
+    const fingerprintsSet = new Set<string>();
+    for (const gate of gateRuns) {
+      if (gate.failure_fingerprint !== null && gate.failure_fingerprint.length > 0) {
+        fingerprintsSet.add(gate.failure_fingerprint);
+      }
+    }
+    for (const att of attempts) {
+      if (att.failure_fingerprint !== null && att.failure_fingerprint.length > 0) {
+        fingerprintsSet.add(att.failure_fingerprint);
+      }
+    }
+
+    const integrated = finalRun.state === 'APPROVED' && finalRun.integrated_commit !== null;
+    const lastGate = gateRuns[gateRuns.length - 1];
+    const gateStatus: GateStatus = integrated ? 'passed' : (lastGate?.status ?? 'failed');
+
+    const lastReview = reviews[reviews.length - 1];
+    const checkerVerdict: CheckerVerdict =
+      lastReview?.verdict ??
+      (integrated && this.allowDirectIntegration ? 'APPROVED' : 'UNAVAILABLE');
+
+    this.repo.recordVerifiedOutcome({
+      runId: finalRun.run_id,
+      planId: finalRun.plan_id,
+      taskId: finalRun.task_id,
+      costUsd: totalCostUsd,
+      outcome: {
+        execution_id: executionId,
+        gate_status: gateStatus,
+        failure_fingerprints: Array.from(fingerprintsSet),
+        checker_verdict: checkerVerdict,
+        repair_count: finalRun.repair_attempts_used,
+        integrated,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        duration_ms: durationMs,
+        first_pass_provisional: integrated && finalRun.repair_attempts_used === 0,
+      },
+    });
+  }
+
   async runAll(options?: {
     readonly planId?: string;
     readonly maxIterations?: number;
@@ -352,6 +476,12 @@ export class OrchestratorRunner {
       await this.executeSingleAttemptCycle(nextRun.run_id);
     }
 
+    await this.flushPendingShadowConsultations();
+
+    if (this.outboxDrainer !== undefined) {
+      await this.outboxDrainer.drainOnce();
+    }
+
     return {
       recovery,
       processedRuns,
@@ -378,7 +508,7 @@ export class OrchestratorRunner {
       estimated_cost_usd: initial.estimated_cost_usd,
     });
     if (!preCheck.ok) {
-      return this.repo.transitionTaskRun({
+      const terminated = this.repo.transitionTaskRun({
         runId,
         toState: initial.state === 'RETRY_QUEUED' ? 'FAILED_TERMINAL' : 'CANCELLED',
         eventType: 'run.budget_exhausted',
@@ -388,6 +518,8 @@ export class OrchestratorRunner {
           completed_at: new Date().toISOString(),
         },
       });
+      this.recordTerminalOutcome(terminated);
+      return terminated;
     }
 
     // 1. CLAIMED (acquire lease + monotonic fencing_token)
@@ -696,6 +828,22 @@ export class OrchestratorRunner {
       });
 
       await this.hooks?.onDecisionOpened?.(decision);
+
+      // Non-blocking Level 2 shadow consultation (ORCHESTRATOR_SPEC §6):
+      // never alters the human escalation path or blocks the scheduler.
+      if (classification.level === 2) {
+        this.scheduleShadowConsultation({
+          plan,
+          task,
+          runId,
+          decisionId: decision.decision_id,
+          question,
+          riskLevel: classification.level,
+          worktreePath,
+          approvedDecisions: approvedSnapshots,
+        });
+      }
+
       return blockedRun;
     }
 
@@ -907,7 +1055,7 @@ export class OrchestratorRunner {
       });
 
       if (!canRepair || currentRun.model_calls_used >= budgets.max_model_calls) {
-        return this.repo.transitionTaskRun({
+        const failed = this.repo.transitionTaskRun({
           runId,
           toState: 'FAILED_TERMINAL',
           eventType: 'run.repair_budget_exhausted',
@@ -922,6 +1070,8 @@ export class OrchestratorRunner {
             completed_at: new Date().toISOString(),
           },
         });
+        this.recordTerminalOutcome(failed, executionId);
+        return failed;
       }
 
       return requeued;
@@ -1365,7 +1515,7 @@ export class OrchestratorRunner {
         });
 
         if (!canRepair || currentRun.model_calls_used >= budgets.max_model_calls) {
-          return this.repo.transitionTaskRun({
+          const failed = this.repo.transitionTaskRun({
             runId,
             toState: 'FAILED_TERMINAL',
             eventType: 'run.repair_budget_exhausted',
@@ -1378,6 +1528,8 @@ export class OrchestratorRunner {
               completed_at: new Date().toISOString(),
             },
           });
+          this.recordTerminalOutcome(failed, checkerExecutionId);
+          return failed;
         }
 
         return requeued;
@@ -1491,12 +1643,14 @@ export class OrchestratorRunner {
       countedAgainstRepair: false,
     });
 
-    return this.repo.commitIntegrationAndApprove({
+    const approvedRun = this.repo.commitIntegrationAndApprove({
       integrationId: intent.integration_id,
       runId,
       expectedFencingToken: fencingToken,
       candidateCommit,
       outboxEnvelope: integrationOutbox,
     });
+    this.recordTerminalOutcome(approvedRun, executionId);
+    return approvedRun;
   }
 }

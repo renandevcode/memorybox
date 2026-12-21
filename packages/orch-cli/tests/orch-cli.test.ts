@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 import type { PlanSpec } from '@memorybox/contracts';
 import { FakeAdapter, FakeCheckerAdapter } from '@memorybox/orch-adapters';
+import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
 import { runGit } from '@memorybox/orch-runtime';
+import type { SendMessageParams, TelegramBotApiClient } from '@memorybox/orch-telegram';
 import { runOrchCli } from '../src/index.js';
 
 function createBufferIo() {
@@ -181,5 +183,118 @@ describe('@memorybox/orch-cli', () => {
         checkerOverride: checker,
       }),
     ).toBe(0);
+
+    // 7. orch digest (--json and --send-telegram via fake Telegram API)
+    const sentMessages: SendMessageParams[] = [];
+    const fakeTgApi: TelegramBotApiClient = {
+      getUpdates: async () => [],
+      sendMessage: async (params) => {
+        sentMessages.push(params);
+        return {
+          message_id: 901,
+          date: 1,
+          chat: { id: params.chat_id, type: 'private' },
+          text: params.text,
+        };
+      },
+      editMessageText: async () => undefined,
+      editMessageReplyMarkup: async () => undefined,
+      answerCallbackQuery: async () => undefined,
+    };
+
+    const digestBuf = createBufferIo();
+    expect(
+      await runOrchCli(
+        ['digest', '--plan', 'plan-cli-1', '--db', dbPath, '--json', '--send-telegram'],
+        {
+          io: digestBuf.io,
+          telegramApiOverride: fakeTgApi,
+          telegramUserIdOverride: 42,
+          telegramChatIdOverride: 42,
+        },
+      ),
+    ).toBe(0);
+    const digestJson = JSON.parse(digestBuf.getOut()) as {
+      readonly summary: { readonly approved: number; readonly outcomes_recorded: number };
+      readonly telegram_sent: boolean;
+      readonly telegram_message_id: number;
+    };
+    expect(digestJson.summary.approved).toBe(1);
+    expect(digestJson.summary.outcomes_recorded).toBe(1);
+    expect(digestJson.telegram_sent).toBe(true);
+    expect(digestJson.telegram_message_id).toBe(901);
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0]!.text).toContain('Digest Matinal');
+
+    // 8. orch plan validate / request-approval / submit (SEC-002)
+    const plan2: PlanSpec = { ...plan, plan_id: 'plan-cli-approved', tasks: [plan.tasks[0]!] };
+    const plan2Path = path.join(dir, 'plan2.json');
+    await fs.writeFile(plan2Path, JSON.stringify(plan2, null, 2), 'utf8');
+
+    const valBuf = createBufferIo();
+    expect(await runOrchCli(['plan', 'validate', plan2Path, '--json'], { io: valBuf.io })).toBe(0);
+
+    const reqBuf = createBufferIo();
+    expect(
+      await runOrchCli(['plan', 'request-approval', plan2Path, '--db', dbPath, '--json'], {
+        io: reqBuf.io,
+      }),
+    ).toBe(0);
+    const reqJson = JSON.parse(reqBuf.getOut()) as {
+      readonly challenge: { readonly challenge_id: string };
+    };
+
+    // Unapproved submit MUST fail (exit 1)
+    const failSubBuf = createBufferIo();
+    expect(
+      await runOrchCli(
+        [
+          'plan',
+          'submit',
+          plan2Path,
+          '--challenge',
+          reqJson.challenge.challenge_id,
+          '--db',
+          dbPath,
+        ],
+        { io: failSubBuf.io },
+      ),
+    ).toBe(1);
+
+    // Approve out-of-band, then submit succeeds
+    const handle = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      repo.approvePlanApprovalChallengeCas({
+        challengeId: reqJson.challenge.challenge_id,
+        approvedBy: 'owner:cli',
+        humanMessageId: 'cli-ok-1',
+      });
+    } finally {
+      handle.close();
+    }
+
+    const okSubBuf = createBufferIo();
+    expect(
+      await runOrchCli(
+        [
+          'plan',
+          'submit',
+          plan2Path,
+          '--challenge',
+          reqJson.challenge.challenge_id,
+          '--db',
+          dbPath,
+          '--json',
+        ],
+        { io: okSubBuf.io },
+      ),
+    ).toBe(0);
+    const subJson = JSON.parse(okSubBuf.getOut()) as {
+      readonly plan_id: string;
+      readonly status: string;
+    };
+    expect(subJson.plan_id).toBe('plan-cli-approved');
+    expect(subJson.status).toBe('APPROVED');
   });
 });

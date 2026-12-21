@@ -311,6 +311,137 @@ CREATE TABLE IF NOT EXISTS telegram_daily_cards (
 CREATE INDEX IF NOT EXISTS idx_telegram_daily_cards_day ON telegram_daily_cards (utc_day);
 `;
 
+const MIGRATION_003_SQL = `
+CREATE TABLE outbox_v3 (
+  outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  stream TEXT NOT NULL,
+  stream_seq INTEGER NOT NULL CHECK (stream_seq >= 1),
+  event_type TEXT NOT NULL,
+  envelope_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SENT', 'FAILED_RETRYABLE', 'FAILED_PERMANENT')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_attempt_at TEXT,
+  last_error TEXT,
+  receipt_status TEXT CHECK (receipt_status IN ('accepted', 'duplicate', 'rejected')),
+  persisted_sequence INTEGER CHECK (persisted_sequence >= 0),
+  projected_sequence INTEGER CHECK (projected_sequence >= 0),
+  created_at TEXT NOT NULL,
+  sent_at TEXT
+);
+
+INSERT INTO outbox_v3 (
+  outbox_id, event_id, stream, stream_seq, event_type, envelope_json, status,
+  attempts, next_attempt_at, last_error, created_at, sent_at
+)
+SELECT
+  outbox_id,
+  event_id,
+  stream,
+  stream_seq,
+  event_type,
+  envelope_json,
+  CASE status
+    WHEN 'DELIVERED' THEN 'SENT'
+    WHEN 'FAILED' THEN 'FAILED_RETRYABLE'
+    ELSE 'PENDING'
+  END,
+  attempts,
+  next_retry_at,
+  last_error,
+  created_at,
+  delivered_at
+FROM outbox;
+
+DROP TABLE outbox;
+ALTER TABLE outbox_v3 RENAME TO outbox;
+
+CREATE INDEX IF NOT EXISTS idx_outbox_status_next_attempt ON outbox (status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS memory_exposures (
+  exposure_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  fact_id TEXT NOT NULL,
+  fact_version INTEGER NOT NULL CHECK (fact_version > 0),
+  reason TEXT NOT NULL,
+  estimated_tokens INTEGER NOT NULL CHECK (estimated_tokens >= 0),
+  model TEXT NOT NULL,
+  exposure TEXT NOT NULL CHECK (exposure IN ('injected', 'retrieved')),
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_exposures_run ON memory_exposures (run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_exposures_exec ON memory_exposures (execution_id);
+
+CREATE TABLE IF NOT EXISTS verified_outcomes (
+  outcome_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE,
+  plan_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL,
+  gate_status TEXT NOT NULL CHECK (gate_status IN ('passed', 'failed', 'errored', 'skipped')),
+  failure_fingerprints_json TEXT NOT NULL,
+  checker_verdict TEXT NOT NULL CHECK (checker_verdict IN ('APPROVED', 'REJECTED_WITH_EVIDENCE', 'CONCERNS', 'UNAVAILABLE')),
+  repair_count INTEGER NOT NULL CHECK (repair_count >= 0),
+  integrated INTEGER NOT NULL CHECK (integrated IN (0, 1)),
+  input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+  output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+  cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
+  duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+  first_pass_provisional INTEGER NOT NULL CHECK (first_pass_provisional IN (0, 1)),
+  first_pass_confirmed_7d INTEGER CHECK (first_pass_confirmed_7d IN (0, 1)),
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_verified_outcomes_plan ON verified_outcomes (plan_id, created_at);
+
+CREATE TABLE IF NOT EXISTS shadow_resolutions (
+  shadow_id TEXT PRIMARY KEY,
+  decision_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  question_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  recommended_option_id TEXT,
+  recommended_risk_level INTEGER CHECK (recommended_risk_level BETWEEN 0 AND 3),
+  abstained INTEGER NOT NULL CHECK (abstained IN (0, 1)),
+  rationale_redacted TEXT NOT NULL,
+  citations_json TEXT NOT NULL,
+  citations_valid INTEGER NOT NULL CHECK (citations_valid IN (0, 1)),
+  citation_errors_json TEXT NOT NULL,
+  latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+  human_chosen_option_id TEXT,
+  agreed_with_human INTEGER CHECK (agreed_with_human IN (0, 1)),
+  created_at TEXT NOT NULL,
+  audited_at TEXT,
+  FOREIGN KEY (decision_id) REFERENCES decisions (decision_id) ON DELETE CASCADE,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_shadow_resolutions_decision ON shadow_resolutions (decision_id);
+CREATE INDEX IF NOT EXISTS idx_shadow_resolutions_run ON shadow_resolutions (run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS plan_approvals (
+  challenge_id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  required_channel TEXT NOT NULL CHECK (required_channel IN ('telegram', 'interactive_verified')),
+  status TEXT NOT NULL CHECK (status IN ('OPEN', 'APPROVED', 'DENIED', 'EXPIRED')),
+  approved_by TEXT,
+  human_message_id TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_approvals_spec_hash ON plan_approvals (spec_hash, status);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -321,6 +452,11 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     version: 2,
     name: '002_p1b_decisions_and_telegram',
     sql: MIGRATION_002_SQL,
+  },
+  {
+    version: 3,
+    name: '003_p1c_outbox_telemetry_shadow_and_plan_approvals',
+    sql: MIGRATION_003_SQL,
   },
 ];
 

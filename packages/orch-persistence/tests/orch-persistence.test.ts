@@ -57,7 +57,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -88,6 +88,10 @@ describe('@memorybox/orch-persistence', () => {
         'telegram_bot_state',
         'telegram_updates',
         'telegram_daily_cards',
+        'memory_exposures',
+        'verified_outcomes',
+        'shadow_resolutions',
+        'plan_approvals',
       ]) {
         expect(names.has(required), `missing table ${required}`).toBe(true);
       }
@@ -322,6 +326,220 @@ describe('@memorybox/orch-persistence', () => {
         payloadRedacted: 'd:dec:json',
       });
       expect(upd1Dup.alreadyProcessed).toBe(true);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('supports P1C tables: outbox lifecycle, memory_exposures, verified_outcomes, shadow_resolutions human backfill, and plan_approvals (SEC-002)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pers-p1c-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec(makePlan());
+      expect(lint.valid).toBe(true);
+
+      // 1. plan_approvals (SEC-002): reject unapproved/mismatched submit, allow exact approved spec_hash
+      const challenge = repo.createPlanApprovalChallenge({
+        planId: lint.plan!.plan_id,
+        specHash: lint.spec_hash!,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+      expect(challenge.status).toBe('OPEN');
+
+      expect(() =>
+        repo.importApprovedPlan({
+          plan: lint.plan!,
+          specHash: lint.spec_hash!,
+          taskRisks: lint.task_risks,
+          challengeId: challenge.challenge_id,
+        }),
+      ).toThrow(/SEC-002/);
+
+      const approvedCas = repo.approvePlanApprovalChallengeCas({
+        challengeId: challenge.challenge_id,
+        approvedBy: 'human:cli',
+        humanMessageId: 'cli-msg-1',
+        nowIso: '2026-12-21T12:00:00.000Z',
+      });
+      expect(approvedCas.applied).toBe(true);
+
+      expect(() =>
+        repo.importApprovedPlan({
+          plan: lint.plan!,
+          specHash: `sha256:${'f'.repeat(64)}`,
+          taskRisks: lint.task_risks,
+          challengeId: challenge.challenge_id,
+          nowIso: '2026-12-21T12:01:00.000Z',
+        }),
+      ).toThrow(/spec_hash mismatch/);
+
+      const imported = repo.importApprovedPlan({
+        plan: lint.plan!,
+        specHash: lint.spec_hash!,
+        taskRisks: lint.task_risks,
+        challengeId: challenge.challenge_id,
+        nowIso: '2026-12-21T12:01:00.000Z',
+      });
+      expect(imported.plan.status).toBe('APPROVED');
+      const runId = imported.runs[0]!.run_id;
+
+      // 2. memory_exposures + verified_outcomes
+      const exp = repo.recordMemoryExposure({
+        runId,
+        exposure: {
+          execution_id: 'exec-1',
+          snapshot_id: 'snap-1',
+          fact_id: 'fact-42',
+          fact_version: 2,
+          reason: 'Relevant architectural convention',
+          estimated_tokens: 180,
+          model: 'claude-sonnet-4-6',
+          exposure: 'injected',
+        },
+      });
+      expect(exp.fact_id).toBe('fact-42');
+      expect(repo.listMemoryExposures({ runId })).toHaveLength(1);
+
+      const outcome = repo.recordVerifiedOutcome({
+        runId,
+        planId: imported.plan.plan_id,
+        taskId: 't1',
+        costUsd: 0.012,
+        outcome: {
+          execution_id: 'exec-1',
+          gate_status: 'passed',
+          failure_fingerprints: [],
+          checker_verdict: 'APPROVED',
+          repair_count: 0,
+          integrated: true,
+          input_tokens: 1200,
+          output_tokens: 400,
+          duration_ms: 3500,
+          first_pass_provisional: true,
+        },
+      });
+      expect(outcome.first_pass_provisional).toBe(1);
+      expect(repo.getVerifiedOutcome(runId)?.input_tokens).toBe(1200);
+
+      // 3. shadow_resolutions + automatic backfill on resolveDecisionByHumanCas
+      const { lease } = repo.acquireLease({ runId, holderId: 'h1' });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'PREPARING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 't.prep',
+      });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'EXECUTING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 't.exec',
+      });
+      repo.transitionTaskRun({
+        runId,
+        toState: 'BLOCKED_ON_DECISION',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 't.dec',
+      });
+      const { decision } = repo.createDecisionChallenge({
+        runId,
+        executionId: 'exec-1',
+        expectedFencingToken: lease.fencing_token,
+        question: {
+          question_id: 'q-shd',
+          execution_id: 'exec-1',
+          category: 'architecture',
+          question: 'Pick pattern',
+          options: [
+            { id: 'a', label: 'Option A' },
+            { id: 'b', label: 'Option B' },
+          ],
+          affected_paths: ['src/a.ts'],
+          evidence_refs: [],
+        },
+        riskLevel: 2,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        blockedReason: 'Level 2 escalation',
+      });
+
+      const shadow = repo.recordShadowResolution({
+        decisionId: decision.decision_id,
+        runId,
+        questionId: 'q-shd',
+        provider: 'codex',
+        model: 'gpt-5',
+        recommendedOptionId: 'a',
+        recommendedRiskLevel: 2,
+        abstained: false,
+        rationaleRedacted: 'Grounded in fact:01ABC',
+        citations: ['fact:01ABC'],
+        citationsValid: true,
+        citationErrors: [],
+        latencyMs: 42,
+      });
+      expect(shadow.agreed_with_human).toBeNull();
+
+      const resolved = repo.resolveDecisionByHumanCas({
+        decisionId: decision.decision_id,
+        chosenOptionId: 'a',
+        chosenOptionLabel: 'Option A',
+        answeredBy: 'telegram:777',
+        humanMessageId: 'tg-42',
+        nowIso: '2026-12-21T12:05:00.000Z',
+      });
+      expect(resolved.applied).toBe(true);
+
+      const audited = repo.listShadowResolutions({ decisionId: decision.decision_id })[0]!;
+      expect(audited.human_chosen_option_id).toBe('a');
+      expect(audited.agreed_with_human).toBe(1);
+      expect(audited.audited_at).toBe('2026-12-21T12:05:00.000Z');
+
+      // 4. Outbox lifecycle: PENDING -> FAILED_RETRYABLE -> SENT / FAILED_PERMANENT
+      const pending = repo.listOutbox('PENDING');
+      expect(pending.length).toBeGreaterThanOrEqual(2);
+      const firstRow = pending[0]!;
+      const retryRow = repo.markOutboxFailedRetryable({
+        outboxId: firstRow.outbox_id,
+        error: 'ENOENT daemon.sock',
+        nextAttemptAt: '2026-12-21T12:06:00.000Z',
+      });
+      expect(retryRow.status).toBe('FAILED_RETRYABLE');
+      expect(retryRow.attempts).toBe(1);
+
+      expect(
+        repo
+          .listDueOutbox({ nowIso: '2026-12-21T12:05:30.000Z' })
+          .some((r) => r.outbox_id === firstRow.outbox_id),
+      ).toBe(false);
+      expect(
+        repo
+          .listDueOutbox({ nowIso: '2026-12-21T12:06:01.000Z' })
+          .some((r) => r.outbox_id === firstRow.outbox_id),
+      ).toBe(true);
+
+      const sentRow = repo.markOutboxSent({
+        outboxId: firstRow.outbox_id,
+        receiptStatus: 'accepted',
+        persistedSequence: 7,
+        projectedSequence: 7,
+      });
+      expect(sentRow.status).toBe('SENT');
+      expect(sentRow.receipt_status).toBe('accepted');
+      expect(sentRow.persisted_sequence).toBe(7);
+
+      const secondRow = pending[1]!;
+      const permRow = repo.markOutboxFailedPermanent({
+        outboxId: secondRow.outbox_id,
+        error: 'schema rejected',
+        receiptStatus: 'rejected',
+        persistedSequence: 7,
+        projectedSequence: 7,
+      });
+      expect(permRow.status).toBe('FAILED_PERMANENT');
+      expect(permRow.receipt_status).toBe('rejected');
     } finally {
       handle.close();
     }

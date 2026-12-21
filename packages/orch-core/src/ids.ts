@@ -60,7 +60,7 @@ export function generateUlid(nowMs: number = Date.now()): Ulid {
 }
 
 export type OrchestratorEntityPrefix =
-  'run' | 'att' | 'exec' | 'gate' | 'rev' | 'dec' | 'int' | 'chl';
+  'run' | 'att' | 'exec' | 'gate' | 'rev' | 'dec' | 'int' | 'chl' | 'exp' | 'out' | 'shd';
 
 export function generateEntityId(prefix: OrchestratorEntityPrefix, nowMs?: number): string {
   return `${prefix}_${generateUlid(nowMs)}`;

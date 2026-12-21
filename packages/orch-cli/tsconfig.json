@@ -20,6 +20,9 @@
     },
     {
       "path": "../orch-adapters"
+    },
+    {
+      "path": "../orch-telegram"
     }
   ],
   "include": ["src"]

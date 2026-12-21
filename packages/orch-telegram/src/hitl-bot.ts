@@ -6,8 +6,10 @@ import {
   parseTelegramCallbackData,
   renderDecisionCard,
   renderDeniedOrExpiredMessage,
+  renderMorningDigestMessage,
   renderResolvedDecisionMessage,
   renderRuleProposedConfirmation,
+  type MorningDigestTelegramInput,
 } from './templates.js';
 
 export const DEFAULT_DAILY_CARD_LIMIT = 3;
@@ -484,6 +486,23 @@ export class TelegramHitlBot {
       ignoredDuplicates,
       nextOffset,
       expiredDecisionIds: expired.map((d) => d.decision_id),
+    };
+  }
+
+  /**
+   * Sends the sanitized closed-template Morning Digest (`SEC-008`) to the allowed private chat.
+   */
+  async sendMorningDigest(
+    report: MorningDigestTelegramInput,
+  ): Promise<{ readonly messageId: number; readonly text: string }> {
+    const text = renderMorningDigestMessage(report);
+    const sent = await this.api.sendMessage({
+      chat_id: this.allowedPrivateChatId,
+      text,
+    });
+    return {
+      messageId: sent.message_id,
+      text,
     };
   }
 

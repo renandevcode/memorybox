@@ -14,6 +14,7 @@ import {
   encodeDeferCallbackData,
   encodeRuleProposalCallbackData,
   renderDecisionCard,
+  renderMorningDigestMessage,
   type AnswerCallbackQueryParams,
   type EditMessageReplyMarkupParams,
   type EditMessageTextParams,
@@ -554,6 +555,68 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       const r2ByTask = new Map(round2.finalRuns.map((r) => [r.task_id, r]));
       expect(r2ByTask.get('t1')?.state).toBe('APPROVED');
       expect(r2ByTask.get('t1')?.repair_attempts_used).toBe(0);
+
+      // Morning Digest closed template strips raw code and redacts secrets (SEC-008)
+      const digestMsg = renderMorningDigestMessage({
+        generated_at: '2026-12-21T08:00:00.000Z',
+        plan_id: 'plan-tg-e2e',
+        summary: {
+          total_runs: 2,
+          approved: 2,
+          blocked_on_human: 0,
+          failed_terminal: 0,
+          waiting_quota: 0,
+          outcomes_recorded: 2,
+          first_pass_provisional_count: 2,
+          first_pass_provisional_rate: 1,
+          total_input_tokens: 500,
+          total_output_tokens: 200,
+          total_cost_usd: 0.02,
+        },
+        approved_tasks: [
+          {
+            plan_id: 'plan-tg-e2e',
+            task_id: 't1',
+            target_ref: 'refs/orchestrator/plans/plan-tg-e2e/t1',
+            integrated_commit: 'abcdef1234567890',
+            concerns: [
+              '```ts\nconst leak = "ghp_1234567890abcdef1234567890abcdef1234";\n```\nRevisar cobertura',
+            ],
+            repair_count: 0,
+          },
+        ],
+        attention_tasks: [],
+        decisions: { total: 1, open: 0, approved: 1, denied: 0, expired: 0 },
+        outbox: { PENDING: 0, SENT: 3, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
+      });
+      expect(digestMsg).toContain('[Orquestrador] Digest Matinal');
+      expect(digestMsg).toContain('2/2 aprovadas');
+      expect(digestMsg).toContain('Revisar cobertura');
+      expect(digestMsg).not.toContain('```');
+      expect(digestMsg).not.toContain('ghp_1234567890');
+
+      const sentDigest = await bot.sendMorningDigest({
+        generated_at: '2026-12-21T08:00:00.000Z',
+        plan_id: 'plan-tg-e2e',
+        summary: {
+          total_runs: 2,
+          approved: 2,
+          blocked_on_human: 0,
+          failed_terminal: 0,
+          waiting_quota: 0,
+          outcomes_recorded: 2,
+          first_pass_provisional_count: 2,
+          first_pass_provisional_rate: 1,
+          total_input_tokens: 500,
+          total_output_tokens: 200,
+          total_cost_usd: 0.02,
+        },
+        approved_tasks: [],
+        attention_tasks: [],
+        decisions: { total: 1, open: 0, approved: 1, denied: 0, expired: 0 },
+        outbox: { PENDING: 0, SENT: 3, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
+      });
+      expect(sentDigest.messageId).toBeGreaterThan(0);
     } finally {
       handle.close();
     }

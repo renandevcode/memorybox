@@ -85,3 +85,37 @@ export {
   type OrchestratorRunnerOptions,
   type RunnerLifecycleHooks,
 } from './runner.js';
+
+export {
+  ForbiddenUdsCapabilityError,
+  OutboxDrainer,
+  resolveDefaultMemoryBoxSocketPath,
+  validateOrchestratorCapabilities,
+  type OutboxDrainReport,
+  type OutboxDrainerOptions,
+} from './outbox-drainer.js';
+
+export {
+  runShadowConsultation,
+  type RunShadowConsultationInput,
+  type ShadowArchitectInput,
+  type ShadowArchitectPort,
+  type ShadowArchitectResponse,
+} from './shadow-resolver.js';
+
+export {
+  formatMorningDigestCli,
+  generateMorningDigest,
+  type DigestApprovedTaskItem,
+  type DigestAttentionTaskItem,
+  type DigestDecisionSummary,
+  type DigestShadowAuditSummary,
+  type GenerateMorningDigestOptions,
+  type MorningDigestReport,
+} from './digest.js';
+
+export {
+  PlanSubmissionService,
+  PlanValidationError,
+  type RequestPlanApprovalResult,
+} from './plan-submission.js';

@@ -308,3 +308,96 @@ export function renderRuleProposedConfirmation(input: {
     replyMarkup: { inline_keyboard: [] },
   };
 }
+
+export interface MorningDigestTelegramInput {
+  readonly generated_at: string;
+  readonly plan_id: string | null;
+  readonly summary: {
+    readonly total_runs: number;
+    readonly approved: number;
+    readonly blocked_on_human: number;
+    readonly failed_terminal: number;
+    readonly waiting_quota: number;
+    readonly outcomes_recorded: number;
+    readonly first_pass_provisional_count: number;
+    readonly first_pass_provisional_rate: number | null;
+    readonly total_input_tokens: number;
+    readonly total_output_tokens: number;
+    readonly total_cost_usd: number;
+  };
+  readonly approved_tasks: readonly {
+    readonly plan_id: string;
+    readonly task_id: string;
+    readonly target_ref: string;
+    readonly integrated_commit: string | null;
+    readonly concerns: readonly string[];
+    readonly repair_count: number;
+  }[];
+  readonly attention_tasks: readonly {
+    readonly plan_id: string;
+    readonly task_id: string;
+    readonly state: string;
+    readonly blocked_reason: string | null;
+    readonly last_deny_cause: string | null;
+  }[];
+  readonly decisions: {
+    readonly total: number;
+    readonly open: number;
+    readonly approved: number;
+    readonly denied: number;
+    readonly expired: number;
+  };
+  readonly outbox: {
+    readonly PENDING: number;
+    readonly SENT: number;
+    readonly FAILED_RETRYABLE: number;
+    readonly FAILED_PERMANENT: number;
+  };
+}
+
+/**
+ * Closed Telegram Morning Digest template (`SEC-008` / `ORCHESTRATOR_SPEC §6`):
+ * Sanitizes every dynamic line via `sanitizeForTelegramTemplate` + `@memorybox/redaction`
+ * (zero raw code, zero raw logs, zero secrets).
+ */
+export function renderMorningDigestMessage(report: MorningDigestTelegramInput): string {
+  const scopeLabel = report.plan_id !== null ? report.plan_id : 'todos os planos';
+  const fpLabel =
+    report.summary.first_pass_provisional_rate !== null
+      ? `${(report.summary.first_pass_provisional_rate * 100).toFixed(0)}% (${report.summary.first_pass_provisional_count}/${report.summary.outcomes_recorded})`
+      : 'n/a';
+
+  const lines: string[] = [
+    `[Orquestrador] Digest Matinal (${truncateLine(sanitizeForTelegramTemplate(scopeLabel), 60)})`,
+    `Resumo: ${report.summary.approved}/${report.summary.total_runs} aprovadas | pausadas=${report.summary.blocked_on_human} | falhas=${report.summary.failed_terminal} | quota=${report.summary.waiting_quota}`,
+    `First-pass provisório: ${fpLabel}`,
+    `Consumo: ${report.summary.total_input_tokens} in / ${report.summary.total_output_tokens} out | est=$${report.summary.total_cost_usd.toFixed(4)}`,
+    `Decisões: abertas=${report.decisions.open}, aprovadas=${report.decisions.approved}, negadas=${report.decisions.denied}, expiradas=${report.decisions.expired}`,
+    `Outbox: enviadas=${report.outbox.SENT}, pendentes=${report.outbox.PENDING}, retry=${report.outbox.FAILED_RETRYABLE}, falha=${report.outbox.FAILED_PERMANENT}`,
+  ];
+
+  if (report.approved_tasks.length > 0) {
+    lines.push('Aprovadas:');
+    for (const item of report.approved_tasks.slice(0, 12)) {
+      const sha = item.integrated_commit !== null ? item.integrated_commit.slice(0, 8) : 'n/a';
+      const safeRef = truncateLine(sanitizeForTelegramTemplate(item.target_ref), 80);
+      const safeConcerns = item.concerns
+        .map((c) => truncateLine(sanitizeForTelegramTemplate(c), 80))
+        .filter((c) => c.length > 0);
+      const concernTag =
+        safeConcerns.length > 0 ? ` | CONCERNS: ${safeConcerns.slice(0, 2).join('; ')}` : '';
+      lines.push(`- ${item.task_id}: ${safeRef} @ ${sha}${concernTag}`);
+    }
+  }
+
+  if (report.attention_tasks.length > 0) {
+    lines.push('Pausadas/Falhas:');
+    for (const item of report.attention_tasks.slice(0, 10)) {
+      const rawReason = item.blocked_reason ?? item.last_deny_cause ?? 'aguardando revisão';
+      const safeReason = truncateLine(sanitizeForTelegramTemplate(rawReason), 100);
+      lines.push(`- ${item.task_id} [${item.state}]: ${safeReason}`);
+    }
+  }
+
+  return redactText(lines.join('\n')).redacted;
+}

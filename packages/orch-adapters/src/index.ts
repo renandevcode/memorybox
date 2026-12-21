@@ -49,3 +49,10 @@ export {
   type FakeCheckerHandler,
   type FakeCheckerPlan,
 } from './fake-checker-adapter.js';
+
+export {
+  FakeShadowArchitect,
+  type FakeShadowArchitectOptions,
+  type FakeShadowHandler,
+  type FakeShadowPlan,
+} from './fake-shadow-architect.js';

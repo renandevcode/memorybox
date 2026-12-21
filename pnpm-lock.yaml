@@ -311,6 +311,9 @@ importers:
       '@memorybox/orch-runtime':
         specifier: workspace:*
         version: link:../orch-runtime
+      '@memorybox/orch-telegram':
+        specifier: workspace:*
+        version: link:../orch-telegram
       yaml:
         specifier: ^2.7.0
         version: 2.9.1

@@ -3,18 +3,24 @@ import type BetterSqlite3 from 'better-sqlite3';
 import {
   ApprovalChallengeSchema,
   CheckerResultSchema,
+  MemoryExposureSchema,
   OutboxEventEnvelopeSchema,
+  VerifiedOutcomeSchema,
   type ApprovalChannel,
   type ApprovalStatus,
   type ApprovalTargetType,
   type CheckerResult,
   type CheckerVerdict,
   type ContentHash,
+  type EventReceiptStatus,
   type GateStatus,
+  type MemoryExposure,
+  type MemoryExposureMode,
   type OutboxEventEnvelope,
   type PlanSpec,
   type PlanTask,
   type RiskLevel,
+  type VerifiedOutcome,
   type WorkerQuestion,
 } from '@memorybox/contracts';
 import {
@@ -289,6 +295,8 @@ export interface EventRecord {
   readonly created_at: string;
 }
 
+export type OutboxStatus = 'PENDING' | 'SENT' | 'FAILED_RETRYABLE' | 'FAILED_PERMANENT';
+
 export interface OutboxRecord {
   readonly outbox_id: number;
   readonly event_id: string;
@@ -296,12 +304,101 @@ export interface OutboxRecord {
   readonly stream_seq: number;
   readonly event_type: string;
   readonly envelope_json: string;
-  readonly status: 'PENDING' | 'DELIVERED' | 'FAILED';
+  readonly status: OutboxStatus;
   readonly attempts: number;
-  readonly next_retry_at: string | null;
+  readonly next_attempt_at: string | null;
   readonly last_error: string | null;
+  readonly receipt_status: EventReceiptStatus | null;
+  readonly persisted_sequence: number | null;
+  readonly projected_sequence: number | null;
   readonly created_at: string;
-  readonly delivered_at: string | null;
+  readonly sent_at: string | null;
+}
+
+export interface MemoryExposureRecord {
+  readonly exposure_id: string;
+  readonly run_id: string;
+  readonly execution_id: string;
+  readonly snapshot_id: string;
+  readonly fact_id: string;
+  readonly fact_version: number;
+  readonly reason: string;
+  readonly estimated_tokens: number;
+  readonly model: string;
+  readonly exposure: MemoryExposureMode;
+  readonly created_at: string;
+}
+
+export interface VerifiedOutcomeRecord {
+  readonly outcome_id: string;
+  readonly run_id: string;
+  readonly plan_id: string;
+  readonly task_id: string;
+  readonly execution_id: string;
+  readonly gate_status: GateStatus;
+  readonly failure_fingerprints_json: string;
+  readonly checker_verdict: CheckerVerdict;
+  readonly repair_count: number;
+  readonly integrated: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cost_usd: number;
+  readonly duration_ms: number;
+  readonly first_pass_provisional: number;
+  readonly first_pass_confirmed_7d: number | null;
+  readonly created_at: string;
+}
+
+export interface ShadowResolutionRecord {
+  readonly shadow_id: string;
+  readonly decision_id: string;
+  readonly run_id: string;
+  readonly question_id: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly recommended_option_id: string | null;
+  readonly recommended_risk_level: RiskLevel | null;
+  readonly abstained: number;
+  readonly rationale_redacted: string;
+  readonly citations_json: string;
+  readonly citations_valid: number;
+  readonly citation_errors_json: string;
+  readonly latency_ms: number;
+  readonly human_chosen_option_id: string | null;
+  readonly agreed_with_human: number | null;
+  readonly created_at: string;
+  readonly audited_at: string | null;
+}
+
+export interface PlanApprovalRecord {
+  readonly challenge_id: string;
+  readonly plan_id: string;
+  readonly spec_hash: string;
+  readonly nonce: string;
+  readonly required_channel: ApprovalChannel;
+  readonly status: ApprovalStatus;
+  readonly approved_by: string | null;
+  readonly human_message_id: string | null;
+  readonly expires_at: string;
+  readonly created_at: string;
+  readonly resolved_at: string | null;
+}
+
+export type ApprovePlanChallengeCasResult =
+  | { readonly applied: true; readonly approval: PlanApprovalRecord }
+  | {
+      readonly applied: false;
+      readonly reason: 'not_found' | 'already_resolved' | 'expired';
+      readonly approval: PlanApprovalRecord | null;
+    };
+
+export interface DigestSnapshot {
+  readonly runs: readonly TaskRunRecord[];
+  readonly reviews: readonly ReviewRecord[];
+  readonly decisions: readonly DecisionRecord[];
+  readonly outcomes: readonly VerifiedOutcomeRecord[];
+  readonly shadowResolutions: readonly ShadowResolutionRecord[];
+  readonly outboxCounts: Readonly<Record<OutboxStatus, number>>;
 }
 
 export interface ImportPlanResult {
@@ -1447,13 +1544,120 @@ export class OrchestratorRepository {
     return this.db.prepare('SELECT * FROM events ORDER BY seq ASC').all() as EventRecord[];
   }
 
-  listOutbox(status?: 'PENDING' | 'DELIVERED' | 'FAILED'): OutboxRecord[] {
+  listOutbox(status?: OutboxStatus): OutboxRecord[] {
     if (status !== undefined) {
       return this.db
         .prepare('SELECT * FROM outbox WHERE status = ? ORDER BY outbox_id ASC')
         .all(status) as OutboxRecord[];
     }
     return this.db.prepare('SELECT * FROM outbox ORDER BY outbox_id ASC').all() as OutboxRecord[];
+  }
+
+  listDueOutbox(options?: { readonly nowIso?: string; readonly limit?: number }): OutboxRecord[] {
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const limit = Math.max(1, Math.floor(options?.limit ?? 100));
+    return this.db
+      .prepare(
+        `SELECT * FROM outbox
+         WHERE status IN ('PENDING', 'FAILED_RETRYABLE')
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         ORDER BY outbox_id ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, limit) as OutboxRecord[];
+  }
+
+  markOutboxSent(input: {
+    readonly outboxId: number;
+    readonly receiptStatus: 'accepted' | 'duplicate';
+    readonly persistedSequence: number;
+    readonly projectedSequence: number;
+    readonly sentAt?: string;
+  }): OutboxRecord {
+    const sentAt = input.sentAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE outbox
+         SET status = 'SENT',
+             attempts = attempts + 1,
+             next_attempt_at = NULL,
+             last_error = NULL,
+             receipt_status = ?,
+             persisted_sequence = ?,
+             projected_sequence = ?,
+             sent_at = ?
+         WHERE outbox_id = ?`,
+      )
+      .run(
+        input.receiptStatus,
+        input.persistedSequence,
+        input.projectedSequence,
+        sentAt,
+        input.outboxId,
+      );
+    if (res.changes === 0) {
+      throw new EntityNotFoundError('Outbox', String(input.outboxId));
+    }
+    return this.db
+      .prepare('SELECT * FROM outbox WHERE outbox_id = ?')
+      .get(input.outboxId) as OutboxRecord;
+  }
+
+  markOutboxFailedRetryable(input: {
+    readonly outboxId: number;
+    readonly error: string;
+    readonly nextAttemptAt: string;
+  }): OutboxRecord {
+    const res = this.db
+      .prepare(
+        `UPDATE outbox
+         SET status = 'FAILED_RETRYABLE',
+             attempts = attempts + 1,
+             next_attempt_at = ?,
+             last_error = ?
+         WHERE outbox_id = ?`,
+      )
+      .run(input.nextAttemptAt, input.error, input.outboxId);
+    if (res.changes === 0) {
+      throw new EntityNotFoundError('Outbox', String(input.outboxId));
+    }
+    return this.db
+      .prepare('SELECT * FROM outbox WHERE outbox_id = ?')
+      .get(input.outboxId) as OutboxRecord;
+  }
+
+  markOutboxFailedPermanent(input: {
+    readonly outboxId: number;
+    readonly error: string;
+    readonly receiptStatus?: 'rejected';
+    readonly persistedSequence?: number;
+    readonly projectedSequence?: number;
+  }): OutboxRecord {
+    const res = this.db
+      .prepare(
+        `UPDATE outbox
+         SET status = 'FAILED_PERMANENT',
+             attempts = attempts + 1,
+             next_attempt_at = NULL,
+             last_error = ?,
+             receipt_status = ?,
+             persisted_sequence = ?,
+             projected_sequence = ?
+         WHERE outbox_id = ?`,
+      )
+      .run(
+        input.error,
+        input.receiptStatus ?? null,
+        input.persistedSequence ?? null,
+        input.projectedSequence ?? null,
+        input.outboxId,
+      );
+    if (res.changes === 0) {
+      throw new EntityNotFoundError('Outbox', String(input.outboxId));
+    }
+    return this.db
+      .prepare('SELECT * FROM outbox WHERE outbox_id = ?')
+      .get(input.outboxId) as OutboxRecord;
   }
 
   /**
@@ -1993,6 +2197,20 @@ export class OrchestratorRepository {
       };
       this.appendOutboxInternal(outboxEnvelope, now);
 
+      // Automatically backfill shadow resolution agreement against the authoritative human answer.
+      this.db
+        .prepare(
+          `UPDATE shadow_resolutions
+           SET human_chosen_option_id = ?,
+               agreed_with_human = CASE
+                 WHEN abstained = 0 AND citations_valid = 1 AND recommended_option_id = ? THEN 1
+                 ELSE 0
+               END,
+               audited_at = ?
+           WHERE decision_id = ?`,
+        )
+        .run(input.chosenOptionId, input.chosenOptionId, now, existing.decision_id);
+
       return {
         applied: true,
         decision: this.getDecision(existing.decision_id)!,
@@ -2362,5 +2580,474 @@ export class OrchestratorRepository {
       .prepare('SELECT COUNT(*) AS cnt FROM telegram_daily_cards WHERE utc_day = ?')
       .get(utcDay) as { readonly cnt: number };
     return row.cnt;
+  }
+
+  recordMemoryExposure(input: {
+    readonly runId: string;
+    readonly exposure: MemoryExposure;
+    readonly createdAt?: string;
+  }): MemoryExposureRecord {
+    const validated = MemoryExposureSchema.parse(input.exposure);
+    const exposureId = generateEntityId('exp');
+    const createdAt = input.createdAt ?? new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO memory_exposures (
+          exposure_id, run_id, execution_id, snapshot_id, fact_id, fact_version,
+          reason, estimated_tokens, model, exposure, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        exposureId,
+        input.runId,
+        validated.execution_id,
+        validated.snapshot_id,
+        validated.fact_id,
+        validated.fact_version,
+        validated.reason,
+        validated.estimated_tokens,
+        validated.model,
+        validated.exposure,
+        createdAt,
+      );
+
+    return this.db
+      .prepare('SELECT * FROM memory_exposures WHERE exposure_id = ?')
+      .get(exposureId) as MemoryExposureRecord;
+  }
+
+  listMemoryExposures(filter?: {
+    readonly runId?: string;
+    readonly executionId?: string;
+  }): MemoryExposureRecord[] {
+    if (filter?.runId !== undefined && filter.executionId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM memory_exposures WHERE run_id = ? AND execution_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.runId, filter.executionId) as MemoryExposureRecord[];
+    }
+    if (filter?.runId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM memory_exposures WHERE run_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.runId) as MemoryExposureRecord[];
+    }
+    if (filter?.executionId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM memory_exposures WHERE execution_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.executionId) as MemoryExposureRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM memory_exposures ORDER BY created_at ASC, rowid ASC')
+      .all() as MemoryExposureRecord[];
+  }
+
+  recordVerifiedOutcome(input: {
+    readonly runId: string;
+    readonly planId: string;
+    readonly taskId: string;
+    readonly outcome: VerifiedOutcome;
+    readonly costUsd?: number;
+    readonly createdAt?: string;
+  }): VerifiedOutcomeRecord {
+    const validated = VerifiedOutcomeSchema.parse(input.outcome);
+    const outcomeId = generateEntityId('out');
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const costUsd = Math.max(0, input.costUsd ?? 0);
+
+    this.db
+      .prepare(
+        `INSERT INTO verified_outcomes (
+          outcome_id, run_id, plan_id, task_id, execution_id, gate_status,
+          failure_fingerprints_json, checker_verdict, repair_count, integrated,
+          input_tokens, output_tokens, cost_usd, duration_ms,
+          first_pass_provisional, first_pass_confirmed_7d, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          execution_id = excluded.execution_id,
+          gate_status = excluded.gate_status,
+          failure_fingerprints_json = excluded.failure_fingerprints_json,
+          checker_verdict = excluded.checker_verdict,
+          repair_count = excluded.repair_count,
+          integrated = excluded.integrated,
+          input_tokens = excluded.input_tokens,
+          output_tokens = excluded.output_tokens,
+          cost_usd = excluded.cost_usd,
+          duration_ms = excluded.duration_ms,
+          first_pass_provisional = excluded.first_pass_provisional,
+          first_pass_confirmed_7d = excluded.first_pass_confirmed_7d,
+          created_at = excluded.created_at`,
+      )
+      .run(
+        outcomeId,
+        input.runId,
+        input.planId,
+        input.taskId,
+        validated.execution_id,
+        validated.gate_status,
+        JSON.stringify(validated.failure_fingerprints),
+        validated.checker_verdict,
+        validated.repair_count,
+        validated.integrated ? 1 : 0,
+        validated.input_tokens,
+        validated.output_tokens,
+        costUsd,
+        validated.duration_ms,
+        validated.first_pass_provisional ? 1 : 0,
+        validated.first_pass_confirmed_7d === undefined
+          ? null
+          : validated.first_pass_confirmed_7d
+            ? 1
+            : 0,
+        createdAt,
+      );
+
+    return this.db
+      .prepare('SELECT * FROM verified_outcomes WHERE run_id = ?')
+      .get(input.runId) as VerifiedOutcomeRecord;
+  }
+
+  getVerifiedOutcome(runId: string): VerifiedOutcomeRecord | null {
+    const row = this.db.prepare('SELECT * FROM verified_outcomes WHERE run_id = ?').get(runId) as
+      VerifiedOutcomeRecord | undefined;
+    return row ?? null;
+  }
+
+  listVerifiedOutcomes(filter?: {
+    readonly planId?: string;
+    readonly sinceIso?: string;
+  }): VerifiedOutcomeRecord[] {
+    if (filter?.planId !== undefined && filter.sinceIso !== undefined) {
+      return this.db
+        .prepare(
+          `SELECT * FROM verified_outcomes
+           WHERE plan_id = ? AND created_at >= ?
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(filter.planId, filter.sinceIso) as VerifiedOutcomeRecord[];
+    }
+    if (filter?.planId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM verified_outcomes WHERE plan_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.planId) as VerifiedOutcomeRecord[];
+    }
+    if (filter?.sinceIso !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM verified_outcomes WHERE created_at >= ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.sinceIso) as VerifiedOutcomeRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM verified_outcomes ORDER BY created_at ASC, rowid ASC')
+      .all() as VerifiedOutcomeRecord[];
+  }
+
+  recordShadowResolution(input: {
+    readonly decisionId: string;
+    readonly runId: string;
+    readonly questionId: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly recommendedOptionId: string | null;
+    readonly recommendedRiskLevel: RiskLevel | null;
+    readonly abstained: boolean;
+    readonly rationaleRedacted: string;
+    readonly citations: readonly string[];
+    readonly citationsValid: boolean;
+    readonly citationErrors: readonly string[];
+    readonly latencyMs: number;
+    readonly createdAt?: string;
+  }): ShadowResolutionRecord {
+    const tx = this.db.transaction((): ShadowResolutionRecord => {
+      const shadowId = generateEntityId('shd');
+      const createdAt = input.createdAt ?? new Date().toISOString();
+
+      // If the human already resolved this decision while the non-blocking shadow call was in flight,
+      // backfill human agreement immediately.
+      const decision = this.getDecision(input.decisionId);
+      const humanOption =
+        decision !== null && decision.status === 'APPROVED' ? decision.chosen_option_id : null;
+      const agreedWithHuman =
+        humanOption === null
+          ? null
+          : !input.abstained && input.citationsValid && input.recommendedOptionId === humanOption
+            ? 1
+            : 0;
+      const auditedAt = humanOption === null ? null : createdAt;
+
+      this.db
+        .prepare(
+          `INSERT INTO shadow_resolutions (
+            shadow_id, decision_id, run_id, question_id, provider, model,
+            recommended_option_id, recommended_risk_level, abstained, rationale_redacted,
+            citations_json, citations_valid, citation_errors_json, latency_ms,
+            human_chosen_option_id, agreed_with_human, created_at, audited_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          shadowId,
+          input.decisionId,
+          input.runId,
+          input.questionId,
+          input.provider,
+          input.model,
+          input.recommendedOptionId,
+          input.recommendedRiskLevel,
+          input.abstained ? 1 : 0,
+          input.rationaleRedacted,
+          JSON.stringify(input.citations),
+          input.citationsValid ? 1 : 0,
+          JSON.stringify(input.citationErrors),
+          Math.max(0, Math.floor(input.latencyMs)),
+          humanOption,
+          agreedWithHuman,
+          createdAt,
+          auditedAt,
+        );
+
+      return this.db
+        .prepare('SELECT * FROM shadow_resolutions WHERE shadow_id = ?')
+        .get(shadowId) as ShadowResolutionRecord;
+    });
+    return tx();
+  }
+
+  listShadowResolutions(filter?: {
+    readonly decisionId?: string;
+    readonly runId?: string;
+  }): ShadowResolutionRecord[] {
+    if (filter?.decisionId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM shadow_resolutions WHERE decision_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.decisionId) as ShadowResolutionRecord[];
+    }
+    if (filter?.runId !== undefined) {
+      return this.db
+        .prepare(
+          'SELECT * FROM shadow_resolutions WHERE run_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all(filter.runId) as ShadowResolutionRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM shadow_resolutions ORDER BY created_at ASC, rowid ASC')
+      .all() as ShadowResolutionRecord[];
+  }
+
+  getDigestSnapshot(filter?: {
+    readonly planId?: string;
+    readonly sinceIso?: string;
+  }): DigestSnapshot {
+    const planId = filter?.planId;
+    const sinceIso = filter?.sinceIso;
+
+    const runs = this.listTaskRuns(planId).filter(
+      (run) => sinceIso === undefined || run.updated_at >= sinceIso,
+    );
+    const runIds = new Set(runs.map((r) => r.run_id));
+
+    const allReviews = this.db
+      .prepare('SELECT * FROM reviews ORDER BY created_at ASC, rowid ASC')
+      .all() as ReviewRecord[];
+    const reviews = allReviews.filter(
+      (rev) =>
+        (planId === undefined || runIds.has(rev.run_id)) &&
+        (sinceIso === undefined || rev.created_at >= sinceIso),
+    );
+
+    const allDecisions = this.listDecisions();
+    const decisions = allDecisions.filter(
+      (dec) =>
+        (planId === undefined || runIds.has(dec.run_id)) &&
+        (sinceIso === undefined || dec.created_at >= sinceIso),
+    );
+
+    const outcomes = this.listVerifiedOutcomes({ planId, sinceIso });
+
+    const allShadows = this.listShadowResolutions();
+    const shadowResolutions = allShadows.filter(
+      (shd) =>
+        (planId === undefined || runIds.has(shd.run_id)) &&
+        (sinceIso === undefined || shd.created_at >= sinceIso),
+    );
+
+    const outboxRows = this.db
+      .prepare('SELECT status, COUNT(*) AS cnt FROM outbox GROUP BY status')
+      .all() as Array<{ readonly status: OutboxStatus; readonly cnt: number }>;
+    const outboxCounts: Record<OutboxStatus, number> = {
+      PENDING: 0,
+      SENT: 0,
+      FAILED_RETRYABLE: 0,
+      FAILED_PERMANENT: 0,
+    };
+    for (const row of outboxRows) {
+      outboxCounts[row.status] = row.cnt;
+    }
+
+    return {
+      runs,
+      reviews,
+      decisions,
+      outcomes,
+      shadowResolutions,
+      outboxCounts,
+    };
+  }
+
+  createPlanApprovalChallenge(input: {
+    readonly planId: string;
+    readonly specHash: ContentHash;
+    readonly requiredChannel?: ApprovalChannel;
+    readonly expiresAt: string;
+    readonly nowIso?: string;
+  }): PlanApprovalRecord {
+    const now = input.nowIso ?? new Date().toISOString();
+    const challengeId = generateEntityId('chl');
+    const nonce = randomBytes(16).toString('hex');
+    const requiredChannel = input.requiredChannel ?? 'interactive_verified';
+
+    ApprovalChallengeSchema.parse({
+      challenge_id: challengeId,
+      target_type: 'plan',
+      content_hash: input.specHash,
+      nonce,
+      required_channel: requiredChannel,
+      expires_at: input.expiresAt,
+      status: 'OPEN',
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO plan_approvals (
+          challenge_id, plan_id, spec_hash, nonce, required_channel, status,
+          expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?)`,
+      )
+      .run(challengeId, input.planId, input.specHash, nonce, requiredChannel, input.expiresAt, now);
+
+    return this.getPlanApprovalChallenge(challengeId)!;
+  }
+
+  getPlanApprovalChallenge(challengeId: string): PlanApprovalRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM plan_approvals WHERE challenge_id = ?')
+      .get(challengeId) as PlanApprovalRecord | undefined;
+    return row ?? null;
+  }
+
+  listPlanApprovalChallenges(specHash?: ContentHash): PlanApprovalRecord[] {
+    if (specHash !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM plan_approvals WHERE spec_hash = ? ORDER BY created_at DESC')
+        .all(specHash) as PlanApprovalRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM plan_approvals ORDER BY created_at DESC')
+      .all() as PlanApprovalRecord[];
+  }
+
+  approvePlanApprovalChallengeCas(input: {
+    readonly challengeId: string;
+    readonly approvedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): ApprovePlanChallengeCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): ApprovePlanChallengeCasResult => {
+      const existing = this.getPlanApprovalChallenge(input.challengeId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found', approval: null };
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE plan_approvals
+           SET status = 'APPROVED',
+               approved_by = ?,
+               human_message_id = ?,
+               resolved_at = ?
+           WHERE challenge_id = ?
+             AND status = 'OPEN'
+             AND expires_at > ?`,
+        )
+        .run(input.approvedBy, input.humanMessageId, now, input.challengeId, now);
+
+      if (res.changes === 0) {
+        const refreshed = this.getPlanApprovalChallenge(input.challengeId);
+        const reason =
+          refreshed === null
+            ? 'not_found'
+            : refreshed.status === 'OPEN' && refreshed.expires_at <= now
+              ? 'expired'
+              : 'already_resolved';
+        return { applied: false, reason, approval: refreshed };
+      }
+
+      return {
+        applied: true,
+        approval: this.getPlanApprovalChallenge(input.challengeId)!,
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Imports a validated `PlanSpec` ONLY if backed by an APPROVED `plan_approvals` challenge
+   * bound to the exact `spec_hash` (SEC-002).
+   */
+  importApprovedPlan(input: {
+    readonly plan: PlanSpec;
+    readonly specHash: ContentHash;
+    readonly taskRisks: readonly TaskRiskAssessment[];
+    readonly challengeId: string;
+    readonly nowIso?: string;
+  }): ImportPlanResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): ImportPlanResult => {
+      const approval = this.getPlanApprovalChallenge(input.challengeId);
+      if (approval === null) {
+        throw new Error(
+          `Plan approval challenge "${input.challengeId}" not found (SEC-002: out-of-band approval required)`,
+        );
+      }
+      if (approval.status !== 'APPROVED') {
+        throw new Error(
+          `Plan approval challenge "${input.challengeId}" is "${approval.status}", expected "APPROVED" (SEC-002)`,
+        );
+      }
+      if (approval.spec_hash !== input.specHash) {
+        throw new Error(
+          `Plan approval challenge "${input.challengeId}" spec_hash mismatch: approved "${approval.spec_hash}", submitted "${input.specHash}" (SEC-002)`,
+        );
+      }
+      if (approval.expires_at <= now) {
+        throw new Error(
+          `Plan approval challenge "${input.challengeId}" expired at ${approval.expires_at} (SEC-002)`,
+        );
+      }
+
+      const imported = this.importPlan(input.plan, input.specHash, input.taskRisks);
+      if (imported.plan.status === 'IMPORTED') {
+        this.db
+          .prepare(`UPDATE plans SET status = 'APPROVED', updated_at = ? WHERE plan_id = ?`)
+          .run(now, imported.plan.plan_id);
+      }
+      const updatedPlan = this.getPlan(imported.plan.plan_id)!;
+      return {
+        plan: updatedPlan,
+        runs: imported.runs,
+        alreadyImported: imported.alreadyImported,
+      };
+    });
+    return tx();
   }
 }

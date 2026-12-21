@@ -92,3 +92,14 @@ export {
   type ReviewPolicyDecision,
   type ValidateExogenousCheckerInput,
 } from './review-policy.js';
+
+export {
+  parseShadowCitation,
+  validateShadowResolutionOutput,
+  type ParsedShadowCitation,
+  type ShadowCitationKind,
+  type ShadowValidationResult,
+  type ValidateShadowResolutionInput,
+} from './shadow-validator.js';
+
+export { validatePlan, type ValidatePlanResponse } from './plan-validation.js';
