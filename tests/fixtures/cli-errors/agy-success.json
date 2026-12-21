@@ -1,0 +1,7 @@
+{
+  "cli": "agy",
+  "cli_version": "1.6.1",
+  "exit_code": 0,
+  "stdout": "{\"conversation_id\":\"00000000-0000-4000-8000-000000000000\",\"status\":\"SUCCESS\",\"response\":\"{\\\"ok\\\":true}\\n\",\"duration_seconds\":4.072228141,\"num_turns\":1,\"usage\":{\"input_tokens\":13962,\"output_tokens\":45,\"thinking_tokens\":39,\"cache_read_tokens\":0,\"total_tokens\":14007}}\n",
+  "stderr": ""
+}

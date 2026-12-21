@@ -1,0 +1,7 @@
+{
+  "cli": "agy",
+  "cli_version": "1.6.1",
+  "exit_code": 2,
+  "stdout": "",
+  "stderr": "Error: unexpected argument \"hi\".\nPrompts are read only from -p/--print, -i/--prompt-interactive, or stdin, so this argument would have been ignored.\n"
+}
