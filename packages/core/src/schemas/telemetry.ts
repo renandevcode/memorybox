@@ -248,7 +248,7 @@ export const TelemetryEventRecordSchema = z.object({
   id: UlidSchema,
   event_type: TelemetryEventTypeSchema,
   method: z.string().min(1).nullable(),
-  client_kind: z.enum(['claude-code', 'codex', 'antigravity', 'cli']).nullable(),
+  client_kind: z.enum(['claude-code', 'codex', 'antigravity', 'cli', 'orchestrator']).nullable(),
   agent: AgentKindSchema.nullable(),
   ok: z.boolean(),
   error_code: TelemetryErrorCodeSchema.nullable(),

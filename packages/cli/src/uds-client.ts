@@ -14,6 +14,7 @@ import {
   DaemonResponseSchema,
   LintRepoOutputSchema,
   MetricsSummaryOutputSchema,
+  NotesCaptureOutputSchema,
   ReceiptGetOutputSchema,
   ReceiptListOutputSchema,
   ReindexOutputSchema,
@@ -27,6 +28,8 @@ import {
   TelemetryResetOutputSchema,
   TelemetrySetOutputSchema,
   TelemetryStatusOutputSchema,
+  WorkCheckpointOutputSchema,
+  WorkLinkOutputSchema,
   err,
   ok,
   type CliHandoffInput,
@@ -50,6 +53,8 @@ import {
   type LintRepoOutput,
   type MetricsSummaryInput,
   type MetricsSummaryOutput,
+  type NotesCaptureInput,
+  type NotesCaptureOutput,
   type ReceiptGetInput,
   type ReceiptGetOutput,
   type ReceiptListInput,
@@ -75,6 +80,10 @@ import {
   type TelemetrySetInput,
   type TelemetrySetOutput,
   type TelemetryStatusOutput,
+  type WorkCheckpointInput,
+  type WorkCheckpointOutput,
+  type WorkLinkInput,
+  type WorkLinkOutput,
 } from '@memorybox/core';
 import type { ZodType, ZodTypeDef } from 'zod';
 
@@ -677,6 +686,47 @@ export async function callDaemonMetricsSummary(
     'metrics_summary',
     params,
     MetricsSummaryOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonWorkLink(
+  socketPath: string,
+  token: string,
+  params: WorkLinkInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<WorkLinkOutput, CliUdsError>> {
+  return sendDaemonRequest(socketPath, token, 'work.link', params, WorkLinkOutputSchema, timeoutMs);
+}
+
+export async function callDaemonWorkCheckpoint(
+  socketPath: string,
+  token: string,
+  params: WorkCheckpointInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<WorkCheckpointOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'work.checkpoint',
+    params,
+    WorkCheckpointOutputSchema,
+    timeoutMs,
+  );
+}
+
+export async function callDaemonNotesCapture(
+  socketPath: string,
+  token: string,
+  params: NotesCaptureInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<NotesCaptureOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'notes.capture',
+    params,
+    NotesCaptureOutputSchema,
     timeoutMs,
   );
 }

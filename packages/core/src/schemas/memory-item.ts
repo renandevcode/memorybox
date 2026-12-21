@@ -1,3 +1,4 @@
+import { AuthoritySchema } from '@memorybox/contracts';
 import { z } from 'zod';
 import { EpistemicTypeSchema, LifecycleSchema, OriginSchema, ScopeSchema } from '../enums.js';
 import { ContentHashSchema } from '../hash.js';
@@ -20,6 +21,10 @@ export const MemoryItemSchema = z
     valid_from: IsoUtcDatetimeSchema,
     valid_to: IsoUtcDatetimeSchema.nullable(),
     replaces_id: UlidSchema.nullable(),
+    supersedes: UlidSchema.nullable().optional(),
+    authority: AuthoritySchema.optional(),
+    anchor: z.string().trim().min(1).max(240).nullable().optional(),
+    audience: z.array(z.string().trim().min(1).max(64)).optional(),
     related_paths: z.array(z.string().min(1)).default([]),
     commit_sha: CommitShaSchema.nullable(),
     provenance: ProvenanceSchema,
@@ -58,6 +63,23 @@ export const MemoryItemSchema = z
         path: ['replaces_id'],
         message: 'A MemoryItem cannot replace itself',
       });
+    }
+
+    if (item.supersedes !== undefined && item.supersedes !== null) {
+      if (item.supersedes === item.id) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['supersedes'],
+          message: 'A MemoryItem cannot supersede itself',
+        });
+      }
+      if (item.replaces_id !== null && item.replaces_id !== item.supersedes) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['supersedes'],
+          message: 'supersedes must match replaces_id when both are specified',
+        });
+      }
     }
   });
 

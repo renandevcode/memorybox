@@ -27,8 +27,9 @@ import {
   SummaryReviewAuditEntrySchema,
   SummaryReviewAuditStatsSchema,
 } from './summary.js';
+import { WorkCheckpointSummarySchema } from './work-item.js';
 
-export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli'] as const;
+export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli', 'orchestrator'] as const;
 export const ClientKindSchema = z.enum(CLIENT_KINDS);
 export type ClientKind = z.infer<typeof ClientKindSchema>;
 
@@ -97,6 +98,7 @@ export const TeamNotificationCardSchema = z.object({
   urgent: z.boolean(),
   created_at: IsoUtcDatetimeSchema,
   untrusted: z.literal(true).optional(),
+  taint: z.literal('tainted').optional(),
   verified_sender: z.boolean().optional(),
   expires_at: IsoUtcDatetimeSchema.optional(),
 });
@@ -120,6 +122,7 @@ export const ContextBootstrapOutputSchema = z.object({
   stale_reason: StaleReasonSchema.optional(),
   stale_message: z.string().min(1).optional(),
   handoff: HandoffSummarySchema.optional(),
+  work_checkpoint: WorkCheckpointSummarySchema.optional(),
   delta_items: z.array(MemoryCardSchema),
   contested_alerts: z.array(z.string().min(1)),
   pending_notifications: z.array(TeamNotificationCardSchema),
@@ -787,6 +790,10 @@ export const DAEMON_METHODS = [
   'memory_get',
   'memory_propose',
   'memory_handoff',
+  'events.append',
+  'work.link',
+  'work.checkpoint',
+  'notes.capture',
 ] as const;
 export const DaemonMethodSchema = z.enum(DAEMON_METHODS);
 export type DaemonMethod = z.infer<typeof DaemonMethodSchema>;

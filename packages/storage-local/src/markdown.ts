@@ -79,6 +79,10 @@ export function serializeMemoryItemMarkdown(item: MemoryItem): SerializedMarkdow
     valid_from: normalizedItem.valid_from,
     valid_to: normalizedItem.valid_to,
     replaces_id: normalizedItem.replaces_id,
+    ...(normalizedItem.supersedes !== undefined ? { supersedes: normalizedItem.supersedes } : {}),
+    ...(normalizedItem.authority !== undefined ? { authority: normalizedItem.authority } : {}),
+    ...(normalizedItem.anchor !== undefined ? { anchor: normalizedItem.anchor } : {}),
+    ...(normalizedItem.audience !== undefined ? { audience: [...normalizedItem.audience] } : {}),
     related_paths: [...normalizedItem.related_paths],
     commit_sha: normalizedItem.commit_sha,
     provenance: provenanceBlock,
@@ -254,7 +258,25 @@ export function parseMemoryItemMarkdown(
       ? fm['updated_at']
       : (options.fallbackUpdatedAt ?? validFrom);
 
-  const candidate = {
+  const rawSupersedes = fm['supersedes'];
+  const hasSupersedes = rawSupersedes !== undefined;
+  const rawReplacesId = fm['replaces_id'];
+  const effectiveReplacesId =
+    rawReplacesId !== undefined && rawReplacesId !== null
+      ? rawReplacesId
+      : rawSupersedes !== undefined
+        ? rawSupersedes
+        : null;
+
+  const rawAudience = fm['audience'];
+  const normalizedAudience =
+    typeof rawAudience === 'string' && rawAudience.trim().length > 0
+      ? [rawAudience.trim()]
+      : Array.isArray(rawAudience)
+        ? rawAudience
+        : undefined;
+
+  const candidate: Record<string, unknown> = {
     id: fm['id'],
     tenant_id: fm['tenant_id'] ?? null,
     project_id: fm['project_id'] ?? null,
@@ -267,7 +289,11 @@ export function parseMemoryItemMarkdown(
     body_md: bodyMd,
     valid_from: validFrom,
     valid_to: fm['valid_to'] ?? null,
-    replaces_id: fm['replaces_id'] ?? null,
+    replaces_id: effectiveReplacesId,
+    ...(hasSupersedes ? { supersedes: rawSupersedes } : {}),
+    ...(fm['authority'] !== undefined ? { authority: fm['authority'] } : {}),
+    ...(fm['anchor'] !== undefined ? { anchor: fm['anchor'] } : {}),
+    ...(normalizedAudience !== undefined ? { audience: normalizedAudience } : {}),
     related_paths: fm['related_paths'] ?? [],
     commit_sha: fm['commit_sha'] ?? null,
     provenance: fm['provenance'],

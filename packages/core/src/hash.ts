@@ -88,6 +88,7 @@ export interface BootstrapHashInput {
   readonly stale: boolean;
   readonly stale_reason?: string;
   readonly handoff?: unknown;
+  readonly work_checkpoint?: unknown;
   readonly delta_items: readonly unknown[];
   readonly contested_alerts: readonly string[];
   readonly pending_notifications: readonly unknown[];

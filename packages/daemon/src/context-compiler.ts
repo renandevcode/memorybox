@@ -20,6 +20,7 @@ import {
   type Scope,
   type StaleReason,
   type TeamNotificationCard,
+  type WorkCheckpointSummary,
 } from '@memorybox/core';
 import type {
   BootstrapActiveCard,
@@ -214,6 +215,129 @@ function fitHandoffWithinBudget(
     const totalWithHandoff = estimateJsonTokens({ ...draft, handoff: candidate });
     const sectionDelta = totalWithHandoff - startTokens;
     if (totalWithHandoff <= maxTokens && sectionDelta <= sectionBudget) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+function toCompactWorkCheckpointSummary(
+  cp: WorkCheckpointSummary,
+  limits: {
+    titleChars: number;
+    objectiveChars: number;
+    nextActionChars: number;
+    maxVerified: number;
+    maxChanges: number;
+    maxPending: number;
+    maxDecisions: number;
+    itemChars: number;
+  },
+): WorkCheckpointSummary {
+  return {
+    work_item_id: cp.work_item_id,
+    title: truncateText(cp.title, limits.titleChars) || cp.title.slice(0, 40),
+    epoch: cp.epoch,
+    lease_owner: cp.lease_owner,
+    checkpoint_id: cp.checkpoint_id,
+    revision: cp.revision,
+    source: cp.source,
+    provider: cp.provider,
+    base_commit: cp.base_commit,
+    objective: truncateText(cp.objective, limits.objectiveChars) || 'Active work item',
+    verified: cp.verified
+      .slice(-limits.maxVerified)
+      .map((s) => truncateText(s, limits.itemChars))
+      .filter((s) => s.length > 0),
+    changes: cp.changes
+      .slice(0, limits.maxChanges)
+      .map((s) => truncateText(s, limits.itemChars))
+      .filter((s) => s.length > 0),
+    pending: cp.pending
+      .slice(0, limits.maxPending)
+      .map((s) => truncateText(s, limits.itemChars))
+      .filter((s) => s.length > 0),
+    decisions: limits.maxDecisions > 0 ? cp.decisions.slice(-limits.maxDecisions) : [],
+    next_action:
+      cp.next_action !== null && limits.nextActionChars > 0
+        ? truncateText(cp.next_action, limits.nextActionChars)
+        : null,
+    conflict_flag: cp.conflict_flag,
+    created_at: cp.created_at,
+  };
+}
+
+function fitWorkCheckpointWithinBudget(
+  draft: ContextBootstrapOutput,
+  cp: WorkCheckpointSummary,
+  sectionBudget: number,
+  maxTokens: number,
+): WorkCheckpointSummary | undefined {
+  const startTokens = estimateJsonTokens(draft);
+  const available = Math.min(sectionBudget, Math.max(0, maxTokens - startTokens));
+  if (available <= 0) {
+    return undefined;
+  }
+
+  const tiers = [
+    {
+      titleChars: 140,
+      objectiveChars: 360,
+      nextActionChars: 200,
+      maxVerified: 6,
+      maxChanges: 8,
+      maxPending: 6,
+      maxDecisions: 4,
+      itemChars: 120,
+    },
+    {
+      titleChars: 100,
+      objectiveChars: 220,
+      nextActionChars: 140,
+      maxVerified: 4,
+      maxChanges: 5,
+      maxPending: 4,
+      maxDecisions: 3,
+      itemChars: 80,
+    },
+    {
+      titleChars: 80,
+      objectiveChars: 140,
+      nextActionChars: 100,
+      maxVerified: 2,
+      maxChanges: 3,
+      maxPending: 2,
+      maxDecisions: 2,
+      itemChars: 60,
+    },
+    {
+      titleChars: 60,
+      objectiveChars: 90,
+      nextActionChars: 80,
+      maxVerified: 1,
+      maxChanges: 0,
+      maxPending: 1,
+      maxDecisions: 1,
+      itemChars: 50,
+    },
+    {
+      titleChars: 50,
+      objectiveChars: 70,
+      nextActionChars: 0,
+      maxVerified: 0,
+      maxChanges: 0,
+      maxPending: 0,
+      maxDecisions: 0,
+      itemChars: 40,
+    },
+  ];
+
+  for (const tier of tiers) {
+    const candidate = toCompactWorkCheckpointSummary(cp, tier);
+    const totalWithCp = estimateJsonTokens({ ...draft, work_checkpoint: candidate });
+    const sectionDelta = totalWithCp - startTokens;
+    if (totalWithCp <= maxTokens && sectionDelta <= sectionBudget) {
       return candidate;
     }
   }
@@ -461,6 +585,22 @@ export class ContextCompiler {
         deltaBaseline.agent !== agent ||
         isPacketNewerThanReceipt(latestHandoffPacket, deltaBaseline));
 
+    // Resolve latest v2 WorkCheckpoint for zero-terminal continuity (indexed SQLite lookup)
+    const latestWorkCheckpointResult = this.storage.getLatestWorkCheckpointByRepo(repoId);
+    if (!latestWorkCheckpointResult.ok) {
+      return err(
+        new DaemonError('STORAGE_ERROR', latestWorkCheckpointResult.error.message, {
+          cause: latestWorkCheckpointResult.error,
+        }),
+      );
+    }
+    const latestWorkCheckpoint = latestWorkCheckpointResult.value;
+    const shouldIncludeWorkCheckpoint =
+      latestWorkCheckpoint !== null &&
+      (deltaBaseline === null ||
+        deltaBaseline.agent !== agent ||
+        latestWorkCheckpoint.created_at > deltaBaseline.created_at);
+
     // Fetch & prioritize active delta items for Section 3 (SQL ACL + temporal delta)
     const activeCardsResult = this.storage.listActiveCardsForBootstrap({
       scopes: effectiveScopes,
@@ -525,7 +665,7 @@ export class ContextCompiler {
       }
     }
 
-    // Section 2 (Priority 2): Compact HandoffSummary (omitted in delta mode when unchanged)
+    // Section 2 (Priority 2): Compact HandoffSummary & active WorkCheckpoint
     if (shouldIncludeHandoff && latestHandoffPacket !== null) {
       const compactHandoff = fitHandoffWithinBudget(
         draft,
@@ -535,6 +675,19 @@ export class ContextCompiler {
       );
       if (compactHandoff !== undefined) {
         draft.handoff = compactHandoff;
+      }
+    }
+
+    if (shouldIncludeWorkCheckpoint && latestWorkCheckpoint !== null) {
+      const checkpointBudget = Math.min(this.maxTokens, Math.max(this.sectionBudgets.handoff, 420));
+      const compactCheckpoint = fitWorkCheckpointWithinBudget(
+        draft,
+        latestWorkCheckpoint,
+        checkpointBudget,
+        this.maxTokens,
+      );
+      if (compactCheckpoint !== undefined) {
+        draft.work_checkpoint = compactCheckpoint;
       }
     }
 
@@ -602,6 +755,9 @@ export class ContextCompiler {
     if (draft.handoff !== undefined && estimateJsonTokens(draft) > this.maxTokens) {
       delete draft.handoff;
     }
+    if (draft.work_checkpoint !== undefined && estimateJsonTokens(draft) > this.maxTokens) {
+      delete draft.work_checkpoint;
+    }
     while (draft.contested_alerts.length > 0 && estimateJsonTokens(draft) > this.maxTokens) {
       draft.contested_alerts = draft.contested_alerts.slice(0, -1);
     }
@@ -638,6 +794,9 @@ export class ContextCompiler {
       stale: validatedOutput.data.stale,
       stale_reason: validatedOutput.data.stale_reason,
       handoff: validatedOutput.data.handoff,
+      ...(validatedOutput.data.work_checkpoint !== undefined
+        ? { work_checkpoint: validatedOutput.data.work_checkpoint }
+        : {}),
       delta_items: validatedOutput.data.delta_items,
       contested_alerts: validatedOutput.data.contested_alerts,
       pending_notifications: validatedOutput.data.pending_notifications,

@@ -49,6 +49,7 @@ import { StorageError } from './errors.js';
 import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
 import { LOCAL_SCHEMA_DDL } from './schema.js';
 import { validateTenantId, type LeaseStateRecord } from './security/index.js';
+import { V2ContextStore } from './v2-store.js';
 
 const require = createRequire(import.meta.url);
 const DatabaseConstructor = require('better-sqlite3') as typeof BetterSqlite3;
@@ -370,6 +371,9 @@ interface MemoryItemRow {
   valid_from: string;
   valid_to: string | null;
   replaces_id: string | null;
+  authority: string | null;
+  anchor: string | null;
+  audience_json: string | null;
   related_paths_json: string;
   commit_sha: string | null;
   provenance_json: string;
@@ -556,6 +560,15 @@ function mapRowToMemoryItem(row: MemoryItemRow): Result<MemoryItem, StorageError
     return provenance;
   }
 
+  let audience: unknown = undefined;
+  if (row.audience_json !== null && row.audience_json !== undefined) {
+    const parsedAudience = parseJsonColumn(row.audience_json, 'audience_json');
+    if (!parsedAudience.ok) {
+      return parsedAudience;
+    }
+    audience = parsedAudience.value;
+  }
+
   const parsed = MemoryItemSchema.safeParse({
     id: row.id,
     tenant_id: row.tenant_id,
@@ -570,6 +583,9 @@ function mapRowToMemoryItem(row: MemoryItemRow): Result<MemoryItem, StorageError
     valid_from: row.valid_from,
     valid_to: row.valid_to,
     replaces_id: row.replaces_id,
+    ...(row.authority !== null && row.authority !== undefined ? { authority: row.authority } : {}),
+    ...(row.anchor !== null && row.anchor !== undefined ? { anchor: row.anchor } : {}),
+    ...(audience !== undefined ? { audience } : {}),
     related_paths: relatedPaths.value,
     commit_sha: row.commit_sha,
     provenance: provenance.value,
@@ -847,12 +863,14 @@ function isReplacementBoundaryCompatible(
 
 export class LocalDatabase {
   public readonly dbPath: string;
+  public readonly v2: V2ContextStore;
   private readonly db: BetterSqlite3.Database;
   private closed = false;
 
   private constructor(dbPath: string, db: BetterSqlite3.Database) {
     this.dbPath = dbPath;
     this.db = db;
+    this.v2 = new V2ContextStore(db);
   }
 
   public static open(dbPath: string): Result<LocalDatabase, StorageError> {
@@ -988,6 +1006,63 @@ export class LocalDatabase {
       });
       migrateHandoffTable();
     }
+
+    // P2 retrocompatible migrations: extended memory_items frontmatter columns
+    const memoryColumns = this.getTableColumns('memory_items');
+    if (!memoryColumns.includes('authority')) {
+      this.db.exec(
+        "ALTER TABLE memory_items ADD COLUMN authority TEXT CHECK (authority IS NULL OR authority IN ('observation', 'convention', 'decision', 'policy'))",
+      );
+    }
+    if (!memoryColumns.includes('anchor')) {
+      this.db.exec('ALTER TABLE memory_items ADD COLUMN anchor TEXT');
+    }
+    if (!memoryColumns.includes('audience_json')) {
+      this.db.exec('ALTER TABLE memory_items ADD COLUMN audience_json TEXT');
+    }
+
+    // P2 retrocompatible migration: allow 'orchestrator' in telemetry_events.client_kind CHECK
+    const telemetryTableSql = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'telemetry_events'")
+      .get() as { sql: string | null } | undefined;
+    if (
+      telemetryTableSql?.sql !== null &&
+      telemetryTableSql?.sql !== undefined &&
+      !telemetryTableSql.sql.includes("'orchestrator'")
+    ) {
+      const migrateTelemetryTable = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE telemetry_events_v2 (
+            id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL CHECK (event_type IN ('daemon_rpc', 'bootstrap', 'sync_run')),
+            method TEXT,
+            client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator')),
+            agent TEXT CHECK (agent IS NULL OR agent IN ('claude-code', 'codex', 'antigravity')),
+            ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0, 1)),
+            error_code TEXT,
+            duration_ms REAL,
+            token_count INTEGER,
+            receipt_id TEXT,
+            session_id TEXT,
+            pushed_accepted INTEGER,
+            pushed_already_processed INTEGER,
+            pushed_conflicts INTEGER,
+            pushed_failed INTEGER,
+            pulled_events INTEGER,
+            revoked_code TEXT CHECK (revoked_code IS NULL OR revoked_code IN ('LEASE_REVOKED', 'UNAUTHORIZED_REVOKED')),
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO telemetry_events_v2 SELECT * FROM telemetry_events;
+          DROP TABLE telemetry_events;
+          ALTER TABLE telemetry_events_v2 RENAME TO telemetry_events;
+          CREATE INDEX IF NOT EXISTS idx_telemetry_type_created
+            ON telemetry_events (event_type, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_telemetry_created
+            ON telemetry_events (created_at DESC);
+        `);
+      });
+      migrateTelemetryTable();
+    }
   }
 
   public getPragmaStatus(): SqlitePragmaStatus {
@@ -1089,11 +1164,13 @@ export class LocalDatabase {
           `INSERT INTO memory_items (
             id, tenant_id, project_id, scope, epistemic_type, lifecycle, origin,
             title, summary, body_md, valid_from, valid_to, replaces_id,
+            authority, anchor, audience_json,
             related_paths_json, commit_sha, provenance_json, file_path,
             version, content_hash, updated_at
           ) VALUES (
             @id, @tenant_id, @project_id, @scope, @epistemic_type, @lifecycle, @origin,
             @title, @summary, @body_md, @valid_from, @valid_to, @replaces_id,
+            @authority, @anchor, @audience_json,
             @related_paths_json, @commit_sha, @provenance_json, @file_path,
             @version, @content_hash, @updated_at
           )
@@ -1110,6 +1187,9 @@ export class LocalDatabase {
             valid_from = excluded.valid_from,
             valid_to = excluded.valid_to,
             replaces_id = excluded.replaces_id,
+            authority = excluded.authority,
+            anchor = excluded.anchor,
+            audience_json = excluded.audience_json,
             related_paths_json = excluded.related_paths_json,
             commit_sha = excluded.commit_sha,
             provenance_json = excluded.provenance_json,
@@ -1131,7 +1211,10 @@ export class LocalDatabase {
           body_md: v.body_md,
           valid_from: v.valid_from,
           valid_to: v.valid_to,
-          replaces_id: v.replaces_id,
+          replaces_id: v.replaces_id ?? v.supersedes ?? null,
+          authority: v.authority ?? null,
+          anchor: v.anchor ?? null,
+          audience_json: v.audience !== undefined ? JSON.stringify(v.audience) : null,
           related_paths_json: JSON.stringify(v.related_paths),
           commit_sha: v.commit_sha,
           provenance_json: JSON.stringify(v.provenance),
@@ -1645,11 +1728,13 @@ export class LocalDatabase {
         `INSERT INTO memory_items (
           id, tenant_id, project_id, scope, epistemic_type, lifecycle, origin,
           title, summary, body_md, valid_from, valid_to, replaces_id,
+          authority, anchor, audience_json,
           related_paths_json, commit_sha, provenance_json, file_path,
           version, content_hash, updated_at
         ) VALUES (
           @id, @tenant_id, @project_id, @scope, @epistemic_type, @lifecycle, @origin,
           @title, @summary, @body_md, @valid_from, @valid_to, @replaces_id,
+          @authority, @anchor, @audience_json,
           @related_paths_json, @commit_sha, @provenance_json, @file_path,
           @version, @content_hash, @updated_at
         )`,
@@ -1675,7 +1760,10 @@ export class LocalDatabase {
             body_md: v.body_md,
             valid_from: v.valid_from,
             valid_to: v.valid_to,
-            replaces_id: v.replaces_id,
+            replaces_id: v.replaces_id ?? v.supersedes ?? null,
+            authority: v.authority ?? null,
+            anchor: v.anchor ?? null,
+            audience_json: v.audience !== undefined ? JSON.stringify(v.audience) : null,
             related_paths_json: JSON.stringify(v.related_paths),
             commit_sha: v.commit_sha,
             provenance_json: JSON.stringify(v.provenance),

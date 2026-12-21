@@ -18,12 +18,32 @@ import { DaemonError } from '../errors.js';
 
 export const TOKEN_PREFIX = 'mb_tok_';
 
+export const DAEMON_CAPABILITIES = [
+  'events:append',
+  'context:compile',
+  'work:link',
+  'work:checkpoint',
+  'notes:capture',
+  'facts:activate',
+] as const;
+export const DaemonCapabilitySchema = z.enum(DAEMON_CAPABILITIES);
+export type DaemonCapability = z.infer<typeof DaemonCapabilitySchema>;
+
+export const DEFAULT_ORCHESTRATOR_CAPABILITIES: readonly DaemonCapability[] = [
+  'events:append',
+  'context:compile',
+  'work:link',
+  'work:checkpoint',
+  'notes:capture',
+];
+
 export const SessionRecordSchema = z.object({
   token_id: UlidSchema,
   token_hash: z.string().regex(/^[0-9a-f]{64}$/),
   client_kind: ClientKindSchema,
   user_id: z.string().trim().min(1),
   allowed_scopes: z.array(ScopeSchema).min(1),
+  capabilities: z.array(DaemonCapabilitySchema).optional(),
   tenant_id: z.string().min(1).nullable(),
   allowed_project_ids: z.array(z.string().min(1)).nullable(),
   created_at: IsoUtcDatetimeSchema,
@@ -42,6 +62,7 @@ export interface SessionRecord {
   readonly client_kind: ClientKind;
   readonly user_id: string;
   readonly allowed_scopes: readonly Scope[];
+  readonly capabilities?: readonly DaemonCapability[];
   readonly tenant_id: string | null;
   readonly allowed_project_ids: readonly string[] | null;
   readonly created_at: string;
@@ -52,6 +73,7 @@ export interface IssueTokenInput {
   readonly client_kind: ClientKind;
   readonly user_id: string;
   readonly allowed_scopes: readonly Scope[];
+  readonly capabilities?: readonly DaemonCapability[];
   readonly tenant_id?: string | null;
   readonly allowed_project_ids?: readonly string[] | null;
 }
@@ -90,6 +112,7 @@ function toPublicRecord(stored: StoredTokenRecord): SessionRecord {
     client_kind: stored.client_kind,
     user_id: stored.user_id,
     allowed_scopes: [...stored.allowed_scopes],
+    ...(stored.capabilities !== undefined ? { capabilities: [...stored.capabilities] } : {}),
     tenant_id: stored.tenant_id,
     allowed_project_ids:
       stored.allowed_project_ids === null ? null : [...stored.allowed_project_ids],
@@ -142,6 +165,33 @@ export class FileTokenStore implements TokenStore {
       );
     }
 
+    let resolvedCapabilities: DaemonCapability[] | undefined;
+    if (input.client_kind === 'orchestrator') {
+      const requested =
+        input.capabilities !== undefined
+          ? [...new Set(input.capabilities)]
+          : [...DEFAULT_ORCHESTRATOR_CAPABILITIES];
+      if (requested.includes('facts:activate')) {
+        return err(
+          new DaemonError(
+            'FORBIDDEN',
+            'Orchestrator tokens must never receive the "facts:activate" capability (SEC-001)',
+          ),
+        );
+      }
+      if (requested.length === 0) {
+        return err(
+          new DaemonError(
+            'TOKEN_STORE_ERROR',
+            'Orchestrator tokens must declare at least one allowed capability',
+          ),
+        );
+      }
+      resolvedCapabilities = requested;
+    } else if (input.capabilities !== undefined) {
+      resolvedCapabilities = [...new Set(input.capabilities)];
+    }
+
     const loaded = await this.loadRecords();
     if (!loaded.ok) {
       return loaded;
@@ -154,6 +204,7 @@ export class FileTokenStore implements TokenStore {
       client_kind: input.client_kind,
       user_id: input.user_id.trim(),
       allowed_scopes: uniqueScopes,
+      ...(resolvedCapabilities !== undefined ? { capabilities: resolvedCapabilities } : {}),
       tenant_id: input.tenant_id ?? null,
       allowed_project_ids:
         input.allowed_project_ids === undefined || input.allowed_project_ids === null

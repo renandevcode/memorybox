@@ -1,8 +1,10 @@
 import { performance } from 'node:perf_hooks';
+import type { EventReceipt } from '@memorybox/contracts';
 import {
   err,
   ok,
   type HandoffPacket,
+  type IngestedEventRecord,
   type MemoryCard,
   type MemoryItem,
   type MemoryReceipt,
@@ -12,6 +14,9 @@ import {
   type SummaryReceiptStats,
   type TeamNotificationRecord,
   type TelemetryEventRecord,
+  type WorkCheckpointRecord,
+  type WorkCheckpointSummary,
+  type WorkItemRecord,
 } from '@memorybox/core';
 import {
   LocalDatabase,
@@ -53,6 +58,14 @@ import {
 import { StorageError, type StorageErrorCode } from './errors.js';
 import { PersonalVault, type VaultWriteResult } from './personal-vault.js';
 import type { LeaseStateRecord, LeaseStateRepository } from './security/index.js';
+import type {
+  AppendWorkCheckpointInput,
+  AppendWorkCheckpointResult,
+  IngestOutboxEventInput,
+  IngestionSequences,
+  UpsertWorkItemInput,
+  UpsertWorkItemResult,
+} from './v2-store.js';
 
 export interface LocalStorageOptions {
   readonly vaultDir: string;
@@ -417,6 +430,104 @@ export class LocalStorage implements LeaseStateRepository {
 
   public getMemoryReceiptsByIds(ids: readonly string[]): Result<MemoryReceipt[], StorageError> {
     return this.db.getMemoryReceiptsByIds(ids);
+  }
+
+  // Memory Box v2 Stage 1 (WorkItem, WorkCheckpoint, ingested_events)
+  public getWorkItemById(workItemId: string): Result<WorkItemRecord | null, StorageError> {
+    return this.db.v2.getWorkItemById(workItemId);
+  }
+
+  public getLatestActiveWorkItemByRepo(
+    repoId: string,
+  ): Result<WorkItemRecord | null, StorageError> {
+    return this.db.v2.getLatestActiveWorkItemByRepo(repoId);
+  }
+
+  public listWorkItemsByRepo(
+    repoId: string,
+    limit?: number,
+  ): Result<WorkItemRecord[], StorageError> {
+    return this.db.v2.listWorkItemsByRepo(repoId, limit);
+  }
+
+  public upsertWorkItem(input: UpsertWorkItemInput): Result<UpsertWorkItemResult, StorageError> {
+    return this.db.v2.upsertWorkItem(input);
+  }
+
+  public aliasWorkItem(
+    duplicateWorkItemId: string,
+    canonicalWorkItemId: string,
+    now?: string,
+  ): Result<WorkItemRecord, StorageError> {
+    return this.db.v2.aliasWorkItem(duplicateWorkItemId, canonicalWorkItemId, now);
+  }
+
+  public incrementWorkItemEpoch(
+    workItemId: string,
+    options?: {
+      readonly touchesPaths?: readonly string[];
+      readonly releaseRunId?: boolean;
+      readonly now?: string;
+    },
+  ): Result<WorkItemRecord, StorageError> {
+    return this.db.v2.incrementWorkItemEpoch(workItemId, options);
+  }
+
+  public appendWorkCheckpoint(
+    input: AppendWorkCheckpointInput,
+  ): Result<AppendWorkCheckpointResult, StorageError> {
+    return this.db.v2.appendWorkCheckpoint(input);
+  }
+
+  public getLatestWorkCheckpointByWorkItem(
+    workItemId: string,
+  ): Result<WorkCheckpointRecord | null, StorageError> {
+    return this.db.v2.getLatestWorkCheckpointByWorkItem(workItemId);
+  }
+
+  public listWorkCheckpoints(
+    workItemId: string,
+    limit?: number,
+  ): Result<WorkCheckpointRecord[], StorageError> {
+    return this.db.v2.listWorkCheckpoints(workItemId, limit);
+  }
+
+  public getLatestWorkCheckpointByRepo(
+    repoId: string,
+  ): Result<WorkCheckpointSummary | null, StorageError> {
+    return this.db.v2.getLatestWorkCheckpointByRepo(repoId);
+  }
+
+  public getIngestionSequences(): Result<IngestionSequences, StorageError> {
+    return this.db.v2.getIngestionSequences();
+  }
+
+  public getIngestedEventByKey(
+    sourceId: string,
+    eventId: string,
+  ): Result<IngestedEventRecord | null, StorageError> {
+    return this.db.v2.getIngestedEventByKey(sourceId, eventId);
+  }
+
+  public findWorkItemIdByStream(stream: string): Result<string | null, StorageError> {
+    return this.db.v2.findWorkItemIdByStream(stream);
+  }
+
+  public findLatestOrchestratorWorkItem(): Result<WorkItemRecord | null, StorageError> {
+    return this.db.v2.findLatestOrchestratorWorkItem();
+  }
+
+  public ingestOutboxEventTransaction(
+    input: IngestOutboxEventInput,
+    project: (context: {
+      readonly persistedSeq: number;
+      readonly nowIso: string;
+    }) => Result<
+      { readonly projected: boolean; readonly workItemId?: string | null },
+      StorageError
+    >,
+  ): Result<EventReceipt, StorageError> {
+    return this.db.v2.ingestOutboxEventTransaction(input, project);
   }
 
   public close(): void {

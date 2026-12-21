@@ -1,8 +1,12 @@
 export { DaemonError, type DaemonErrorCode, type DaemonErrorOptions } from './errors.js';
 export {
+  DAEMON_CAPABILITIES,
+  DEFAULT_ORCHESTRATOR_CAPABILITIES,
+  DaemonCapabilitySchema,
   FileTokenStore,
   SessionRecordSchema,
   TOKEN_PREFIX,
+  type DaemonCapability,
   type IssueTokenInput,
   type IssuedToken,
   type SessionRecord,
@@ -17,10 +21,20 @@ export {
 export {
   assertAgentIdentity,
   assertCanWriteScope,
+  assertHasCapability,
+  assertOrchestratorMethodAllowed,
   assertProjectAllowed,
   deriveWriteOrigin,
   resolveEffectiveSearchScopes,
 } from './auth/session.js';
+export {
+  handleEventsAppend,
+  handleNotesCapture,
+  handleWorkCheckpoint,
+  handleWorkLink,
+  mirrorHandoffToWorkCheckpoint,
+  type V2ServiceContext,
+} from './v2/index.js';
 export {
   deriveSummaryFromBody,
   estimateJsonTokens,

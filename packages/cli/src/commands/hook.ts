@@ -15,6 +15,7 @@ import { EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from '../types.js';
 import {
   callDaemonContextBootstrap,
   callDaemonHandoff,
+  callDaemonWorkCheckpoint,
   isDaemonSocketActive,
   resolveCliToken,
 } from '../uds-client.js';
@@ -24,7 +25,7 @@ const STDIN_READ_TIMEOUT_MS = 200;
 const MAX_STDIN_BYTES = 64 * 1024;
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 
-const HOOK_HELP = `Usage: mb hook <session-start|stop> --agent <claude-code|codex|antigravity> [options]
+const HOOK_HELP = `Usage: mb hook <session-start|stop|checkpoint> --agent <claude-code|codex|antigravity> [options]
 
 Lightweight, fail-open lifecycle hook handler for AI agent sessions.
 Communicates exclusively with the running local Daemon via UDS (Invariant 1)
@@ -33,6 +34,7 @@ and always returns valid agent-native JSON on stdout with exit code 0 on runtime
 Subcommands:
   session-start   Fetch compiled context_bootstrap (<= 1500 tokens) and inject at session start
   stop            Capture passive Git handoff & failing checks (secret-scanned) on turn stop
+  checkpoint      Record an incremental WorkItem checkpoint via UDS (zero-terminal continuity)
 
 Options:
       --agent <kind>        Required agent kind: claude-code | codex | antigravity
@@ -41,6 +43,9 @@ Options:
       --socket <path>       Daemon Unix Domain Socket path override
       --token-file <file>   Explicit 0600 token file override
       --timeout-ms <ms>     UDS request timeout in milliseconds (default: ${DEFAULT_HOOK_UDS_TIMEOUT_MS})
+      --objective <text>    Checkpoint objective override (for "checkpoint" subcommand)
+      --next-action <text>  Next action override (for "checkpoint" subcommand)
+      --work-item <ulid>    Explicit WorkItem ULID (for "checkpoint" subcommand)
       --allow-non-git       Allow passive stop handoff even outside a Git repository
   -h, --help                Show this help message
 `;
@@ -240,6 +245,39 @@ export function formatBootstrapForHook(
       ? ['', '## Alerts', ...output.contested_alerts.map((alert) => `- ${alert}`)]
       : [];
 
+  const checkpointLines: string[] = [];
+  if (output.work_checkpoint !== undefined) {
+    const cp = output.work_checkpoint;
+    const commitTag = cp.base_commit !== null ? ` @ \`${cp.base_commit.slice(0, 7)}\`` : '';
+    const leaseTag = cp.lease_owner !== null ? ` | lease: \`${cp.lease_owner}\`` : '';
+    checkpointLines.push(
+      '',
+      '## Active Work Checkpoint',
+      `- WorkItem \`${cp.work_item_id}\` (epoch ${cp.epoch}, rev ${cp.revision}, via \`${cp.provider}\`/${cp.source}${commitTag}${leaseTag}): **${cp.title}**`,
+      `- Objective: ${cp.objective}`,
+    );
+    if (cp.conflict_flag) {
+      checkpointLines.push(
+        '- **Lease Conflict Notice:** Interactive checkpoint overlapped an active orchestrator lease; review before overwriting.',
+      );
+    }
+    if (cp.verified.length > 0) {
+      checkpointLines.push(`- Verified: ${cp.verified.join(' | ')}`);
+    }
+    if (cp.decisions.length > 0) {
+      const renderedDecisions = cp.decisions
+        .map((d) => `${d.decision_id}=${d.chosen_option_id} (${d.scope})`)
+        .join(' | ');
+      checkpointLines.push(`- Decisions: ${renderedDecisions}`);
+    }
+    if (cp.pending.length > 0) {
+      checkpointLines.push(`- Pending: ${cp.pending.join(' | ')}`);
+    }
+    if (cp.next_action !== null) {
+      checkpointLines.push(`- Next action: ${cp.next_action}`);
+    }
+  }
+
   const handoffLines: string[] = [];
   if (output.handoff !== undefined) {
     const h = output.handoff;
@@ -284,12 +322,13 @@ export function formatBootstrapForHook(
 
   const assemble = (
     alerts: readonly string[],
+    checkpoint: readonly string[],
     handoff: readonly string[],
     cards: readonly string[],
     notifications: readonly string[],
     includeFooter: boolean,
   ): string => {
-    const parts: string[] = [...headerLines, ...alerts, ...handoff];
+    const parts: string[] = [...headerLines, ...alerts, ...checkpoint, ...handoff];
     if (cards.length > 0) {
       parts.push('', '## Active Memory Cards', ...cards);
     }
@@ -307,37 +346,109 @@ export function formatBootstrapForHook(
   };
 
   const curAlerts = [...alertLines];
+  let curCheckpoint = [...checkpointLines];
   let curHandoff = [...handoffLines];
   const curCards = [...cardLines];
   const curNotifications = [...notificationLines];
   let includeFooter = true;
 
-  let rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+  let rendered = assemble(
+    curAlerts,
+    curCheckpoint,
+    curHandoff,
+    curCards,
+    curNotifications,
+    includeFooter,
+  );
 
-  // Reverse priority shedding: notifications -> cards -> handoff details -> alerts -> footer
+  // Reverse priority shedding: notifications -> cards -> handoff -> checkpoint details -> alerts -> footer
   while (curNotifications.length > 0 && estimateMarkdownTokens(rendered) > maxTokens) {
     curNotifications.pop();
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   while (curCards.length > 0 && estimateMarkdownTokens(rendered) > maxTokens) {
     curCards.pop();
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   while (curHandoff.length > 3 && estimateMarkdownTokens(rendered) > maxTokens) {
     curHandoff.pop();
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   if (curHandoff.length > 0 && estimateMarkdownTokens(rendered) > maxTokens) {
     curHandoff = [];
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
+  }
+  while (curCheckpoint.length > 4 && estimateMarkdownTokens(rendered) > maxTokens) {
+    curCheckpoint.pop();
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
+  }
+  if (curCheckpoint.length > 0 && estimateMarkdownTokens(rendered) > maxTokens) {
+    curCheckpoint = [];
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   while (curAlerts.length > 2 && estimateMarkdownTokens(rendered) > maxTokens) {
     curAlerts.pop();
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   if (estimateMarkdownTokens(rendered) > maxTokens) {
     includeFooter = false;
-    rendered = assemble(curAlerts, curHandoff, curCards, curNotifications, includeFooter);
+    rendered = assemble(
+      curAlerts,
+      curCheckpoint,
+      curHandoff,
+      curCards,
+      curNotifications,
+      includeFooter,
+    );
   }
   if (estimateMarkdownTokens(rendered) > maxTokens) {
     // Hard defensive ceiling if any single line was unusually dense.
@@ -436,7 +547,7 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
     return EXIT_OK;
   }
 
-  if (subcommand !== 'session-start' && subcommand !== 'stop') {
+  if (subcommand !== 'session-start' && subcommand !== 'stop' && subcommand !== 'checkpoint') {
     io.stderr(`Unknown hook subcommand: "${subcommand}"\n\n${HOOK_HELP}`);
     return EXIT_USAGE;
   }
@@ -454,6 +565,9 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
         socket: { type: 'string' },
         'token-file': { type: 'string' },
         'timeout-ms': { type: 'string' },
+        objective: { type: 'string' },
+        'next-action': { type: 'string' },
+        'work-item': { type: 'string' },
         'allow-non-git': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -496,6 +610,12 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
   const socketFlag = typeof values['socket'] === 'string' ? values['socket'] : undefined;
   const tokenFileFlag = typeof values['token-file'] === 'string' ? values['token-file'] : undefined;
   const repoFlag = typeof values['repo'] === 'string' ? values['repo'] : undefined;
+  const objectiveFlag =
+    typeof values['objective'] === 'string' ? values['objective'].trim() : undefined;
+  const nextActionFlag =
+    typeof values['next-action'] === 'string' ? values['next-action'].trim() : undefined;
+  const workItemFlag =
+    typeof values['work-item'] === 'string' ? values['work-item'].trim() : undefined;
   const allowNonGit = values['allow-non-git'] === true;
 
   const failOpen = (): CliExitCode => {
@@ -556,6 +676,50 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
 
       const markdown = formatBootstrapForHook(bootstrap.value, BOOTSTRAP_MAX_TOKENS);
       io.stdout(formatSessionStartHookOutput(agent, markdown));
+      return EXIT_OK;
+    }
+
+    if (subcommand === 'checkpoint') {
+      const token = await resolveSessionStartToken({
+        agent,
+        explicitTokenFile: tokenFileFlag,
+        runDir,
+        cwd: io.cwd,
+        env: io.env,
+      });
+      if (token === null) {
+        debugHookLog(io, `No valid token found for "${agent}"; skipping checkpoint.`);
+        return failOpen();
+      }
+
+      const objective =
+        objectiveFlag !== undefined && objectiveFlag.length > 0
+          ? objectiveFlag
+          : `Interactive checkpoint from ${agent}`;
+
+      const cpRes = await callDaemonWorkCheckpoint(
+        socketPath,
+        token,
+        {
+          ...(workItemFlag !== undefined && workItemFlag.length > 0
+            ? { work_item_id: workItemFlag }
+            : {}),
+          repo_path: repoPath,
+          source: 'interactive_hook',
+          provider: agent,
+          objective,
+          ...(nextActionFlag !== undefined && nextActionFlag.length > 0
+            ? { next_action: nextActionFlag }
+            : {}),
+        },
+        timeoutMs,
+      );
+      if (!cpRes.ok) {
+        debugHookLog(io, `work.checkpoint failed: ${cpRes.error.message}`);
+        return failOpen();
+      }
+
+      io.stdout(formatStopHookOutput(agent));
       return EXIT_OK;
     }
 

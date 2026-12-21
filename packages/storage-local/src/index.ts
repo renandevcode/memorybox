@@ -20,6 +20,15 @@ export {
 } from './fts-query.js';
 export { LOCAL_SCHEMA_DDL } from './schema.js';
 export {
+  V2ContextStore,
+  type AppendWorkCheckpointInput,
+  type AppendWorkCheckpointResult,
+  type IngestOutboxEventInput,
+  type IngestionSequences,
+  type UpsertWorkItemInput,
+  type UpsertWorkItemResult,
+} from './v2-store.js';
+export {
   DEFAULT_SEARCH_LIMIT,
   LocalDatabase,
   MAX_SEARCH_LIMIT,

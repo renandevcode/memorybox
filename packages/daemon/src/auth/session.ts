@@ -2,13 +2,22 @@ import {
   err,
   ok,
   type AgentKind,
+  type DaemonMethod,
   type Origin,
   type Result,
   type Scope,
   type SearchScope,
 } from '@memorybox/core';
 import { DaemonError } from '../errors.js';
-import type { SessionRecord } from './token-store.js';
+import type { DaemonCapability, SessionRecord } from './token-store.js';
+
+const ORCHESTRATOR_ALLOWED_METHODS: ReadonlySet<DaemonMethod> = new Set<DaemonMethod>([
+  'health',
+  'events.append',
+  'work.link',
+  'work.checkpoint',
+  'notes.capture',
+]);
 
 /**
  * Invariant 5: Scope and identity derive strictly from the authenticated session.
@@ -96,6 +105,85 @@ export function assertAgentIdentity(
   }
 
   return ok(session.client_kind);
+}
+
+/**
+ * SEC-001: Orchestrator sessions may ONLY call explicitly allowed v2 UDS methods
+ * and may NEVER activate facts or invoke privileged human CLI review endpoints.
+ */
+export function assertOrchestratorMethodAllowed(
+  session: SessionRecord,
+  method: DaemonMethod,
+): Result<void, DaemonError> {
+  if (session.client_kind !== 'orchestrator') {
+    return ok(undefined);
+  }
+
+  if (!ORCHESTRATOR_ALLOWED_METHODS.has(method)) {
+    return err(
+      new DaemonError(
+        'FORBIDDEN',
+        `Orchestrator session is not authorized to invoke method "${method}" (SEC-001)`,
+        { details: { method, client_kind: session.client_kind } },
+      ),
+    );
+  }
+
+  return ok(undefined);
+}
+
+/**
+ * Enforces capability-scoped access for v2 UDS RPCs (SEC-001).
+ * Legacy v1 tokens without an explicit `capabilities` list remain backward compatible
+ * for non-orchestrator clients, while orchestrator tokens MUST explicitly hold the required capability
+ * and are unconditionally denied `facts:activate`.
+ */
+export function assertHasCapability(
+  session: SessionRecord,
+  capability: DaemonCapability,
+): Result<void, DaemonError> {
+  if (session.client_kind === 'orchestrator') {
+    if (capability === 'facts:activate') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          'Orchestrator tokens are forbidden from using "facts:activate" (SEC-001)',
+        ),
+      );
+    }
+    if (!session.capabilities?.includes(capability)) {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          `Orchestrator session lacks required capability "${capability}"`,
+          {
+            details: {
+              required_capability: capability,
+              granted_capabilities: session.capabilities ?? [],
+            },
+          },
+        ),
+      );
+    }
+    return ok(undefined);
+  }
+
+  if (session.capabilities !== undefined && !session.capabilities.includes(capability)) {
+    return err(
+      new DaemonError(
+        'FORBIDDEN',
+        `Session for "${session.client_kind}" lacks required capability "${capability}"`,
+        {
+          details: {
+            required_capability: capability,
+            granted_capabilities: session.capabilities,
+          },
+        },
+      ),
+    );
+  }
+
+  return ok(undefined);
 }
 
 export function assertProjectAllowed(

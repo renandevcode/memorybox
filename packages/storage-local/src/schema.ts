@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS memory_items (
   valid_from TEXT NOT NULL,
   valid_to TEXT,
   replaces_id TEXT,
+  authority TEXT CHECK (authority IS NULL OR authority IN ('observation', 'convention', 'decision', 'policy')),
+  anchor TEXT,
+  audience_json TEXT,
   related_paths_json TEXT NOT NULL DEFAULT '[]',
   commit_sha TEXT,
   provenance_json TEXT NOT NULL,
@@ -153,7 +156,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
   id TEXT PRIMARY KEY,
   event_type TEXT NOT NULL CHECK (event_type IN ('daemon_rpc', 'bootstrap', 'sync_run')),
   method TEXT,
-  client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli')),
+  client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator')),
   agent TEXT CHECK (agent IS NULL OR agent IN ('claude-code', 'codex', 'antigravity')),
   ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0, 1)),
   error_code TEXT,
@@ -175,4 +178,72 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_type_created
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_created
   ON telemetry_events (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS work_items (
+  work_item_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  repo_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+  title TEXT NOT NULL,
+  touches_paths_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'archived', 'aliased')),
+  lease_owner TEXT CHECK (lease_owner IS NULL OR lease_owner IN ('human', 'orchestrator')),
+  lease_run_id TEXT,
+  alias_of TEXT REFERENCES work_items(work_item_id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_items_repo_updated
+  ON work_items (repo_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_work_items_alias
+  ON work_items (alias_of);
+
+CREATE TABLE IF NOT EXISTS work_checkpoints (
+  checkpoint_id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id),
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  source TEXT NOT NULL CHECK (source IN ('interactive_hook', 'explicit_handoff', 'orchestrator_outbox', 'manual')),
+  provider TEXT NOT NULL,
+  base_commit TEXT,
+  workspace_digest TEXT,
+  objective TEXT NOT NULL,
+  verified_json TEXT NOT NULL DEFAULT '[]',
+  changes_json TEXT NOT NULL DEFAULT '[]',
+  pending_json TEXT NOT NULL DEFAULT '[]',
+  decisions_json TEXT NOT NULL DEFAULT '[]',
+  next_action TEXT,
+  conflict_flag INTEGER NOT NULL DEFAULT 0 CHECK (conflict_flag IN (0, 1)),
+  created_at TEXT NOT NULL,
+  UNIQUE (work_item_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_checkpoints_item_rev
+  ON work_checkpoints (work_item_id, revision DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ingested_events (
+  source_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  persisted_seq INTEGER NOT NULL UNIQUE,
+  projected_seq INTEGER,
+  stream TEXT NOT NULL,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  event_type TEXT NOT NULL,
+  work_item_id TEXT,
+  derived_origin TEXT NOT NULL CHECK (derived_origin IN ('human', 'agent', 'gate', 'system', 'external')),
+  derived_integrity TEXT NOT NULL CHECK (derived_integrity IN ('verified', 'unverified')),
+  derived_taint TEXT NOT NULL CHECK (derived_taint IN ('clean', 'tainted', 'unknown')),
+  derived_review TEXT NOT NULL CHECK (derived_review IN ('unreviewed', 'approved', 'rejected')),
+  payload_json TEXT NOT NULL,
+  persisted_at TEXT NOT NULL,
+  projected_at TEXT,
+  PRIMARY KEY (source_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingested_events_stream_seq
+  ON ingested_events (stream, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ingested_events_work_item
+  ON ingested_events (work_item_id, persisted_seq DESC);
 `;

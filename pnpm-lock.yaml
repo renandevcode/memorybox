@@ -240,6 +240,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@memorybox/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@memorybox/redaction':
         specifier: workspace:*
         version: link:../redaction
@@ -249,9 +252,15 @@ importers:
 
   packages/daemon:
     dependencies:
+      '@memorybox/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@memorybox/core':
         specifier: workspace:*
         version: link:../core
+      '@memorybox/redaction':
+        specifier: workspace:*
+        version: link:../redaction
       '@memorybox/storage-local':
         specifier: workspace:*
         version: link:../storage-local
@@ -388,6 +397,9 @@ importers:
 
   packages/storage-local:
     dependencies:
+      '@memorybox/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@memorybox/core':
         specifier: workspace:*
         version: link:../core

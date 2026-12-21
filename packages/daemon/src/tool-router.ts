@@ -88,6 +88,7 @@ import * as path from 'node:path';
 import {
   assertAgentIdentity,
   assertCanWriteScope,
+  assertOrchestratorMethodAllowed,
   assertProjectAllowed,
   deriveWriteOrigin,
   resolveEffectiveSearchScopes,
@@ -108,6 +109,14 @@ import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
+import {
+  handleEventsAppend,
+  handleNotesCapture,
+  handleWorkCheckpoint,
+  handleWorkLink,
+  mirrorHandoffToWorkCheckpoint,
+  type V2ServiceContext,
+} from './v2/index.js';
 
 function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
   const details = error.details !== undefined ? { ...error.details } : undefined;
@@ -263,11 +272,24 @@ export class ToolRouter {
     return result;
   }
 
+  private getV2Context(): V2ServiceContext {
+    return {
+      storage: this.storage,
+      now: this.now,
+    };
+  }
+
   private async dispatchInternal(
     session: SessionRecord,
     method: DaemonMethod,
     params: unknown,
   ): Promise<Result<unknown, DaemonError>> {
+    // SEC-001: Orchestrator sessions are strictly restricted to allowed v2 UDS methods.
+    const orchMethodCheck = assertOrchestratorMethodAllowed(session, method);
+    if (!orchMethodCheck.ok) {
+      return orchMethodCheck;
+    }
+
     switch (method) {
       case 'health':
         return ok(this.handleHealth());
@@ -329,6 +351,22 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() => this.handleMemoryPropose(session, params));
       case 'memory_handoff':
         return this.writeMutex.runExclusive(() => this.handleMemoryHandoff(session, params));
+      case 'events.append':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(handleEventsAppend(this.getV2Context(), session, params)),
+        );
+      case 'work.link':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(handleWorkLink(this.getV2Context(), session, params)),
+        );
+      case 'work.checkpoint':
+        return this.writeMutex.runExclusive(() =>
+          Promise.resolve(handleWorkCheckpoint(this.getV2Context(), session, params)),
+        );
+      case 'notes.capture':
+        return this.writeMutex.runExclusive(() =>
+          handleNotesCapture(this.getV2Context(), session, params),
+        );
     }
   }
 
@@ -571,6 +609,21 @@ export class ToolRouter {
       if (!captured.ok) {
         return captured;
       }
+      mirrorHandoffToWorkCheckpoint(this.getV2Context(), {
+        repoId,
+        provider: captured.value.packet.agent_from,
+        source: 'interactive_hook',
+        baseCommit: captured.value.packet.head_sha,
+        objective: captured.value.packet.summary,
+        changes: captured.value.packet.modified_files,
+        pending: [
+          ...captured.value.packet.next_steps,
+          ...captured.value.packet.open_questions,
+          ...captured.value.packet.blockers,
+        ],
+        nextAction: captured.value.packet.next_steps[0] ?? null,
+        workspaceId: session.tenant_id ?? 'local',
+      });
       return ok({
         as_of: asOf,
         source: 'captured' as const,
@@ -2015,7 +2068,7 @@ export class ToolRouter {
       );
     }
 
-    if (session.client_kind === 'cli') {
+    if (session.client_kind === 'cli' || session.client_kind === 'orchestrator') {
       return err(
         new DaemonError(
           'FORBIDDEN',
@@ -2060,6 +2113,22 @@ export class ToolRouter {
     if (!captured.ok) {
       return captured;
     }
+
+    mirrorHandoffToWorkCheckpoint(this.getV2Context(), {
+      repoId,
+      provider: captured.value.packet.agent_from,
+      source: 'explicit_handoff',
+      baseCommit: captured.value.packet.head_sha,
+      objective: captured.value.packet.summary,
+      changes: captured.value.packet.modified_files,
+      pending: [
+        ...captured.value.packet.next_steps,
+        ...captured.value.packet.open_questions,
+        ...captured.value.packet.blockers,
+      ],
+      nextAction: captured.value.packet.next_steps[0] ?? null,
+      workspaceId: session.tenant_id ?? 'local',
+    });
 
     return ok({
       as_of: captured.value.packet.created_at,
@@ -2145,6 +2214,8 @@ export class ToolRouter {
         urgent: notif.urgent,
         created_at: notif.created_at,
         untrusted: true,
+        // CONTRACTS_SPEC §3 / MEMORYBOX_V2_SPEC §2: third-party team_notify is ALWAYS tainted (citation only, never instruction).
+        taint: 'tainted',
         verified_sender: verifiedSender,
         expires_at: notif.expires_at,
       });
