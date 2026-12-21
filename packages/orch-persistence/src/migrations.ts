@@ -442,6 +442,27 @@ CREATE TABLE IF NOT EXISTS plan_approvals (
 CREATE INDEX IF NOT EXISTS idx_plan_approvals_spec_hash ON plan_approvals (spec_hash, status);
 `;
 
+const MIGRATION_004_SQL = `
+ALTER TABLE plan_approvals ADD COLUMN spec_json TEXT;
+ALTER TABLE plan_approvals ADD COLUMN task_risks_json TEXT;
+ALTER TABLE plan_approvals ADD COLUMN last_deny_cause TEXT;
+ALTER TABLE plan_approvals ADD COLUMN telegram_chat_id TEXT;
+ALTER TABLE plan_approvals ADD COLUMN telegram_message_id INTEGER;
+ALTER TABLE plan_approvals ADD COLUMN card_sent_at TEXT;
+ALTER TABLE plan_approvals ADD COLUMN card_send_count INTEGER NOT NULL DEFAULT 0 CHECK (card_send_count >= 0);
+
+CREATE INDEX IF NOT EXISTS idx_plan_approvals_status_expires ON plan_approvals (status, expires_at);
+
+ALTER TABLE shadow_resolutions ADD COLUMN resolution_mode TEXT NOT NULL DEFAULT 'shadow' CHECK (resolution_mode IN ('shadow', 'active'));
+ALTER TABLE shadow_resolutions ADD COLUMN severe_error INTEGER NOT NULL DEFAULT 0 CHECK (severe_error IN (0, 1));
+ALTER TABLE shadow_resolutions ADD COLUMN severe_error_reason TEXT;
+ALTER TABLE shadow_resolutions ADD COLUMN work_item_id TEXT;
+ALTER TABLE shadow_resolutions ADD COLUMN plan_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_shadow_resolutions_mode_scope
+  ON shadow_resolutions (resolution_mode, work_item_id, plan_id);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -457,6 +478,11 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     version: 3,
     name: '003_p1c_outbox_telemetry_shadow_and_plan_approvals',
     sql: MIGRATION_003_SQL,
+  },
+  {
+    version: 4,
+    name: '004_p3b_plan_approvals_and_l2_resolver',
+    sql: MIGRATION_004_SQL,
   },
 ];
 

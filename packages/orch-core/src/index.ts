@@ -94,6 +94,7 @@ export {
 } from './review-policy.js';
 
 export {
+  hasSelfOrDowngradeViolation,
   parseShadowCitation,
   validateShadowResolutionOutput,
   type ParsedShadowCitation,
@@ -102,4 +103,25 @@ export {
   type ValidateShadowResolutionInput,
 } from './shadow-validator.js';
 
+export {
+  DEFAULT_MAX_SEVERE_ERRORS,
+  DEFAULT_MIN_AUDITED_SHADOW_DECISIONS,
+  MAX_ACTIVE_L2_RESOLUTIONS_PER_WORK_ITEM,
+  classifyShadowSevereError,
+  evaluateLevel2ActivationGate,
+  type Level2ActivationAssessment,
+  type Level2ActivationGateOptions,
+  type ResolutionMode,
+  type SevereErrorClassification,
+  type ShadowAuditEntry,
+} from './level2-activation.js';
+
 export { validatePlan, type ValidatePlanResponse } from './plan-validation.js';
+
+export {
+  DEFAULT_PLAN_TASK_BUDGETS,
+  buildPlanDraft,
+  type PlanDraftInput,
+  type PlanDraftResult,
+  type PlanDraftTaskInput,
+} from './plan-draft.js';

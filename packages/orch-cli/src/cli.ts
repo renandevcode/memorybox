@@ -13,6 +13,7 @@ import {
 import {
   OrchestratorRunner,
   PlanSubmissionService,
+  evaluateRepositoryLevel2Gate,
   formatMorningDigestCli,
   generateMorningDigest,
   recoverOrchestratorState,
@@ -193,6 +194,7 @@ function printHelp(io: OrchCliIO): void {
       'Usage: orch <command> [options]',
       '',
       'Commands:',
+      '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
@@ -223,6 +225,11 @@ export async function runOrchCli(
   }
 
   const command = argv[0]!;
+  if (command === 'mcp') {
+    if (process.env.MEMORYBOX_ROLE === 'executor') return 1;
+    const { runOrchMcp } = await import('@memorybox/orch-mcp');
+    return runOrchMcp(argv.slice(1));
+  }
   let parsed: ParsedFlags;
   try {
     parsed = parseArgs(argv.slice(1));
@@ -334,6 +341,7 @@ export async function runOrchCli(
           runs,
           open_integration_intents: openIntents,
           provider_health: providerHealth,
+          level2_resolver_gate: evaluateRepositoryLevel2Gate(repo),
         };
 
         if (asJson) {
@@ -343,6 +351,7 @@ export async function runOrchCli(
           io.stdout(
             `Plans: ${plans.length}, Runs: ${runs.length}, Open Intents: ${openIntents.length}\n`,
           );
+          io.stdout(`Level 2: ${payload.level2_resolver_gate.reasons.join(' ')}\n`);
           for (const run of runs) {
             io.stdout(
               `  ${run.run_id} [${run.plan_id}/${run.task_id}] state=${run.state} fencing=${run.fencing_token} repair=${run.repair_attempts_used} model=${run.model_calls_used}\n`,

@@ -112,7 +112,11 @@ export {
 } from './uds-transport.js';
 
 export {
+  evaluateRepositoryLevel2Gate,
+  runConditionalLevel2Resolution,
   runShadowConsultation,
+  type ConditionalLevel2Result,
+  type RunConditionalLevel2Input,
   type RunShadowConsultationInput,
   type ShadowArchitectInput,
   type ShadowArchitectPort,
@@ -133,5 +137,10 @@ export {
 export {
   PlanSubmissionService,
   PlanValidationError,
+  type DraftPlanServiceInput,
+  type DraftPlanServiceResult,
+  type McpSubmitPlanResult,
+  type PlanStatusQuery,
+  type PlanStatusReport,
   type RequestPlanApprovalResult,
 } from './plan-submission.js';

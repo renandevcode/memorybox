@@ -314,6 +314,9 @@ importers:
       '@memorybox/orch-core':
         specifier: workspace:*
         version: link:../orch-core
+      '@memorybox/orch-mcp':
+        specifier: workspace:*
+        version: link:../orch-mcp
       '@memorybox/orch-persistence':
         specifier: workspace:*
         version: link:../orch-persistence
@@ -335,6 +338,33 @@ importers:
       '@memorybox/redaction':
         specifier: workspace:*
         version: link:../redaction
+
+  packages/orch-mcp:
+    dependencies:
+      '@memorybox/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@memorybox/orch-core':
+        specifier: workspace:*
+        version: link:../orch-core
+      '@memorybox/orch-persistence':
+        specifier: workspace:*
+        version: link:../orch-persistence
+      '@memorybox/orch-runtime':
+        specifier: workspace:*
+        version: link:../orch-runtime
+      '@memorybox/orch-telegram':
+        specifier: workspace:*
+        version: link:../orch-telegram
+      '@memorybox/redaction':
+        specifier: workspace:*
+        version: link:../redaction
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.12.1
+        version: 1.32.2(supports-color@7.2.0)(zod@3.25.76)
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
 
   packages/orch-persistence:
     dependencies:

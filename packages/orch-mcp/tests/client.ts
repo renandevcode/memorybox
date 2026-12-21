@@ -1,0 +1,20 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { PlanSubmissionService } from '@memorybox/orch-runtime';
+import { createOrchMcpServer } from '../src/index.js';
+
+export async function connectPlanner(service: PlanSubmissionService) {
+  const server = createOrchMcpServer({ service });
+  const client = new Client({ name: 'planner-test', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  async function call<T>(name: string, args: Record<string, unknown>): Promise<T> {
+    const response = await client.callTool({ name, arguments: args });
+    const content = response.content;
+    if (!Array.isArray(content) || content[0]?.type !== 'text')
+      throw new Error('Expected MCP text result');
+    return JSON.parse(content[0].text) as T;
+  }
+  return { client, call };
+}

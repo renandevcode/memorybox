@@ -52,7 +52,11 @@ import {
 import type { ProcessIdentity } from './proc-identity.js';
 import type { OutboxDrainer } from './outbox-drainer.js';
 import { recoverOrchestratorState, type BootRecoveryReport } from './recovery.js';
-import { runShadowConsultation, type ShadowArchitectPort } from './shadow-resolver.js';
+import {
+  runConditionalLevel2Resolution,
+  runShadowConsultation,
+  type ShadowArchitectPort,
+} from './shadow-resolver.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
 
@@ -220,6 +224,16 @@ export interface OrchestratorRunnerOptions {
   readonly makerTokenBudget?: number;
   readonly checkerTokenBudget?: number;
   readonly shadowArchitect?: ShadowArchitectPort;
+  /**
+   * Level 2 LLM Resolver mode (`EXECUTION_PLAN.md` P3B):
+   * - `'conditional_active'` (default): fail-closed; stays in shadow mode until `>= 20` audited
+   *   shadow doubts with `0` severe errors exist, then resolves Level 2 doubts actively (max 2/WorkItem)
+   *   with mandatory deterministic citation validation and circuit-breaker revocation on severe error.
+   * - `'shadow_only'`: forces shadow-only observation regardless of shadow audit count.
+   */
+  readonly level2ResolverMode?: 'shadow_only' | 'conditional_active';
+  readonly level2MinShadowDecisions?: number;
+  readonly level2MaxActivePerWorkItem?: number;
   readonly outboxDrainer?: OutboxDrainer;
   readonly counterexampleExecutor?: CounterexampleExecutor;
   readonly catalog?: GateCatalog;
@@ -281,6 +295,9 @@ export class OrchestratorRunner {
   private readonly makerTokenBudget: number;
   private readonly checkerTokenBudget: number;
   private readonly shadowArchitect?: ShadowArchitectPort;
+  private readonly level2ResolverMode: 'shadow_only' | 'conditional_active';
+  private readonly level2MinShadowDecisions?: number;
+  private readonly level2MaxActivePerWorkItem?: number;
   private readonly outboxDrainer?: OutboxDrainer;
   private readonly counterexampleExecutor: CounterexampleExecutor;
   private readonly catalog?: GateCatalog;
@@ -291,6 +308,7 @@ export class OrchestratorRunner {
   private readonly allowDirectIntegration: boolean;
   private readonly decisionTtlMs: number;
   private readonly hooks?: RunnerLifecycleHooks;
+  private readonly shadowErrors: unknown[] = [];
   private readonly pendingShadowPromises = new Set<Promise<void>>();
 
   constructor(options: OrchestratorRunnerOptions) {
@@ -307,6 +325,9 @@ export class OrchestratorRunner {
     this.makerTokenBudget = options.makerTokenBudget ?? 4000;
     this.checkerTokenBudget = options.checkerTokenBudget ?? 1500;
     this.shadowArchitect = options.shadowArchitect;
+    this.level2ResolverMode = options.level2ResolverMode ?? 'conditional_active';
+    this.level2MinShadowDecisions = options.level2MinShadowDecisions;
+    this.level2MaxActivePerWorkItem = options.level2MaxActivePerWorkItem;
     this.outboxDrainer = options.outboxDrainer;
     this.counterexampleExecutor =
       options.counterexampleExecutor ?? new DefaultCounterexampleExecutor();
@@ -457,10 +478,10 @@ export class OrchestratorRunner {
    * Waits for all in-flight non-blocking shadow consultations to finish persisting.
    */
   async flushPendingShadowConsultations(): Promise<void> {
-    if (this.pendingShadowPromises.size === 0) {
-      return;
+    await Promise.all(this.pendingShadowPromises);
+    if (this.shadowErrors.length > 0) {
+      throw new AggregateError(this.shadowErrors.splice(0), 'Failed to persist shadow audits');
     }
-    await Promise.allSettled(Array.from(this.pendingShadowPromises));
   }
 
   private scheduleShadowConsultation(input: {
@@ -490,7 +511,9 @@ export class OrchestratorRunner {
       approvedDecisions: input.approvedDecisions,
     })
       .then(() => undefined)
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        this.shadowErrors.push(error);
+      });
 
     this.pendingShadowPromises.add(promise);
     void promise.finally(() => {
@@ -970,7 +993,7 @@ export class OrchestratorRunner {
           planId: plan.plan_id,
           workItemId: plan.work_item_id,
         })
-        .filter((d) => d.chosen_option_id !== null)
+        .filter((d) => d.chosen_option_id !== null && d.answered_by !== 'llm_architect_l2')
         .map((d) => {
           const prevQ = JSON.parse(d.question_json) as WorkerQuestion;
           const prevOpt = prevQ.options.find((o) => o.id === d.chosen_option_id);
@@ -1016,6 +1039,109 @@ export class OrchestratorRunner {
         return requeued;
       }
 
+      // Conditional Level 2 LLM Resolver (P3B: fail-closed unless >= 20 audited shadow doubts & 0 severe errors)
+      let effectiveEscalationLevel: RiskLevel = classification.level;
+      let effectiveBlockedReason = `[Level ${classification.level}] ${resolution.detail}`;
+      let shouldScheduleShadow = classification.level === 2;
+      let activeFallbackAudit: {
+        readonly provider: string;
+        readonly model: string;
+        readonly abstained: boolean;
+        readonly recommendedOptionId: string | null;
+        readonly recommendedRiskLevel: RiskLevel | null;
+        readonly rationaleRedacted: string;
+        readonly citations: readonly string[];
+        readonly citationsValid: boolean;
+        readonly citationErrors: readonly string[];
+        readonly latencyMs: number;
+      } | null = null;
+
+      if (
+        classification.level === 2 &&
+        this.shadowArchitect !== undefined &&
+        this.level2ResolverMode === 'conditional_active'
+      ) {
+        const l2Res = await runConditionalLevel2Resolution({
+          repo: this.repo,
+          architect: this.shadowArchitect,
+          plan,
+          task,
+          runId,
+          question,
+          riskLevel: classification.level,
+          worktreePath,
+          approvedDecisions: approvedSnapshots,
+          gateOptions:
+            this.level2MinShadowDecisions !== undefined
+              ? { minAuditedShadowDecisions: this.level2MinShadowDecisions }
+              : undefined,
+          maxActivePerWorkItem: this.level2MaxActivePerWorkItem,
+        });
+
+        if (l2Res.outcome === 'RESOLVED_ACTIVE') {
+          const saved = this.repo.recordActiveLevel2Decision({
+            minShadowDecisions: this.level2MinShadowDecisions,
+            maxActivePerWorkItem: this.level2MaxActivePerWorkItem,
+            runId,
+            executionId,
+            expectedFencingToken: fencingToken,
+            question,
+            riskLevel: 2,
+            chosenOptionId: l2Res.chosenOptionId,
+            chosenOptionLabel: l2Res.chosenOptionLabel,
+            provider: l2Res.provider,
+            model: l2Res.model,
+            rationaleRedacted: l2Res.rationaleRedacted,
+            citations: l2Res.citations,
+            latencyMs: l2Res.latencyMs,
+            workItemId: plan.work_item_id ?? null,
+            planId: plan.plan_id,
+            gateSummary: l2Res.gate.reasons.join('; '),
+          });
+          if (saved) return saved.run;
+          effectiveBlockedReason =
+            '[Level 2] Eligibility or scope limit changed during consultation';
+          shouldScheduleShadow = false;
+        }
+
+        if (l2Res.outcome === 'ELEVATED_TO_LEVEL_3') {
+          effectiveEscalationLevel = 3;
+          effectiveBlockedReason = `[Level 3 — elevated by Level 2 architect] ${l2Res.rationaleRedacted}`;
+          shouldScheduleShadow = false;
+          activeFallbackAudit = {
+            provider: l2Res.provider,
+            model: l2Res.model,
+            abstained: true,
+            recommendedOptionId: null,
+            recommendedRiskLevel: 3,
+            rationaleRedacted: l2Res.rationaleRedacted,
+            citations: l2Res.citations,
+            citationsValid: l2Res.citationsValid,
+            citationErrors: l2Res.citationErrors,
+            latencyMs: l2Res.latencyMs,
+          };
+        } else if (l2Res.outcome === 'FALLBACK_INVALID_OR_ABSTAINED') {
+          effectiveBlockedReason = `[Level 2 — fail-closed fallback] ${l2Res.reason}`;
+          shouldScheduleShadow = false;
+          activeFallbackAudit = {
+            provider: l2Res.provider,
+            model: l2Res.model,
+            abstained: l2Res.abstained,
+            recommendedOptionId: l2Res.recommendedOptionId,
+            recommendedRiskLevel: l2Res.recommendedRiskLevel,
+            rationaleRedacted: l2Res.rationaleRedacted,
+            citations: l2Res.citations,
+            citationsValid: l2Res.citationsValid,
+            citationErrors: l2Res.citationErrors,
+            latencyMs: l2Res.latencyMs,
+          };
+        } else if (l2Res.outcome === 'FALLBACK_CAP_REACHED') {
+          effectiveBlockedReason = `[Level 2 — WorkItem cap reached] ${l2Res.reason}`;
+          shouldScheduleShadow = false;
+        }
+        // FALLBACK_TO_SHADOW keeps shouldScheduleShadow = true so shadow log continues accumulating
+      }
+
       // Escalate to BLOCKED_ON_HUMAN with ApprovalChallenge (Telegram HITL)
       const expiresAt = new Date(Date.now() + this.decisionTtlMs).toISOString();
       const { decision, run: blockedRun } = this.repo.createDecisionChallenge({
@@ -1023,19 +1149,20 @@ export class OrchestratorRunner {
         executionId,
         expectedFencingToken: fencingToken,
         question,
-        riskLevel: classification.level,
-        isSecurityCritical: classification.isSecurityCritical,
+        riskLevel: effectiveEscalationLevel,
+        isSecurityCritical: classification.isSecurityCritical || effectiveEscalationLevel === 3,
         requiredChannel: 'telegram',
         expiresAt,
-        blockedReason: `[Level ${classification.level}] ${resolution.detail}`,
+        blockedReason: redactText(effectiveBlockedReason).redacted,
         sourceId: this.sourceId,
+        activeFallbackAudit: activeFallbackAudit ?? undefined,
       });
 
       await this.hooks?.onDecisionOpened?.(decision);
 
       // Non-blocking Level 2 shadow consultation (ORCHESTRATOR_SPEC §6):
       // never alters the human escalation path or blocks the scheduler.
-      if (classification.level === 2) {
+      if (shouldScheduleShadow) {
         this.scheduleShadowConsultation({
           plan,
           task,

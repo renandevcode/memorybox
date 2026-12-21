@@ -1,4 +1,5 @@
-import type { RiskLevel, WorkerQuestion } from '@memorybox/contracts';
+import type { PlanSpec, RiskLevel, WorkerQuestion } from '@memorybox/contracts';
+import type { TaskRiskAssessment } from '@memorybox/orch-core';
 import { redactText } from '@memorybox/redaction';
 import type { TelegramInlineKeyboardButton, TelegramInlineKeyboardMarkup } from './bot-api.js';
 
@@ -9,6 +10,8 @@ export type ParsedTelegramCallback =
   | { readonly kind: 'option'; readonly decisionId: string; readonly optionToken: string }
   | { readonly kind: 'defer'; readonly decisionId: string }
   | { readonly kind: 'propose_rule'; readonly decisionId: string }
+  | { readonly kind: 'plan_approve'; readonly challengeId: string }
+  | { readonly kind: 'plan_deny'; readonly challengeId: string }
   | { readonly kind: 'invalid'; readonly raw: string };
 
 /**
@@ -94,8 +97,41 @@ export function encodeRuleProposalCallbackData(decisionId: string): string {
   return data;
 }
 
+export function encodePlanApprovalCallbackData(
+  challengeId: string,
+  action: 'approve' | 'deny',
+): string {
+  const suffix = action === 'approve' ? 'ok' : 'no';
+  const data = `p:${challengeId}:${suffix}`;
+  if (Buffer.byteLength(data, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    throw new Error(
+      `Plan approval callback_data for "${challengeId}" exceeds ${MAX_TELEGRAM_CALLBACK_BYTES} bytes`,
+    );
+  }
+  return data;
+}
+
 export function parseTelegramCallbackData(raw: string): ParsedTelegramCallback {
   if (Buffer.byteLength(raw, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    return { kind: 'invalid', raw };
+  }
+
+  if (raw.startsWith('p:')) {
+    const parts = raw.split(':');
+    if (parts.length !== 3) {
+      return { kind: 'invalid', raw };
+    }
+    const challengeId = parts[1]!;
+    const action = parts[2]!;
+    if (challengeId.length === 0) {
+      return { kind: 'invalid', raw };
+    }
+    if (action === 'ok') {
+      return { kind: 'plan_approve', challengeId };
+    }
+    if (action === 'no') {
+      return { kind: 'plan_deny', challengeId };
+    }
     return { kind: 'invalid', raw };
   }
 
@@ -305,6 +341,126 @@ export function renderRuleProposedConfirmation(input: {
 
   return {
     text,
+    replyMarkup: { inline_keyboard: [] },
+  };
+}
+
+export interface RenderPlanApprovalCardInput {
+  readonly challengeId: string;
+  readonly planId: string;
+  readonly specHash: string;
+  readonly expiresAt: string;
+  readonly plan?: PlanSpec | null;
+  readonly taskRisks?: readonly TaskRiskAssessment[];
+  readonly isResend?: boolean;
+}
+
+/**
+ * Closed Telegram HITL template for out-of-band Plan Approval (`SEC-002`, `SEC-008`):
+ * - Zero raw code, diffs, logs, or secrets (sanitized via `sanitizeForTelegramTemplate` + `@memorybox/redaction`)
+ * - Binds approval visually to `plan_id` + `spec_hash` and cryptographically via `p:<challenge_id>:ok|no` (`<= 64B`)
+ * - Explicit reminder that silence/expiration = DENY (`SEC-007`).
+ */
+export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): RenderedTelegramCard {
+  const maxRisk =
+    input.taskRisks !== undefined && input.taskRisks.length > 0
+      ? Math.max(...input.taskRisks.map((r) => r.effective_risk_level))
+      : 1;
+  const headerBase =
+    maxRisk >= 3 ? '[SEGURANÇA] Aprovação de Plano (Nível 3)' : '[Orquestrador] Aprovação de Plano';
+  const header = input.isResend === true ? `${headerBase} (reenvio)` : headerBase;
+
+  const safePlanId = truncateLine(sanitizeForTelegramTemplate(input.planId), 80);
+  const shortHash = input.specHash.length > 23 ? `${input.specHash.slice(0, 23)}…` : input.specHash;
+  const versionLabel =
+    input.plan !== undefined && input.plan !== null ? ` (v${input.plan.version})` : '';
+
+  const lines: string[] = [
+    header,
+    `Plano: ${safePlanId}${versionLabel}`,
+    `Spec Hash: ${shortHash}`,
+    `Risco máximo: Nível ${maxRisk}`,
+  ];
+
+  if (input.plan !== undefined && input.plan !== null) {
+    lines.push(`Tarefas: ${input.plan.tasks.length}`);
+    const riskByTask = new Map<string, number>();
+    for (const r of input.taskRisks ?? []) {
+      riskByTask.set(r.task_id, r.effective_risk_level);
+    }
+    for (const task of input.plan.tasks.slice(0, 5)) {
+      const safeTitle = truncateLine(sanitizeForTelegramTemplate(task.title), 70);
+      const lvl = riskByTask.get(task.id) ?? 1;
+      lines.push(
+        `- ${truncateLine(sanitizeForTelegramTemplate(task.id), 50)} [Nível ${lvl}]: ${safeTitle}`,
+      );
+    }
+    if (input.plan.tasks.length > 5) {
+      lines.push(`- (+${input.plan.tasks.length - 5} tarefa(s) adicionais)`);
+    }
+    const effects = Array.from(
+      new Set([
+        ...input.plan.authorized_effects,
+        ...input.plan.tasks.flatMap((t) => t.authorized_effects),
+      ]),
+    );
+    if (effects.length > 0) {
+      lines.push(`Efeitos autorizados: ${truncateLine(effects.join(', '), 100)}`);
+    }
+  }
+
+  lines.push(`Expira em: ${input.expiresAt}`);
+  lines.push('Silêncio ou expiração equivale a DENY (plano não será executado).');
+
+  return {
+    text: redactText(lines.join('\n')).redacted,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: 'Aprovar plano',
+            callback_data: encodePlanApprovalCallbackData(input.challengeId, 'approve'),
+          },
+        ],
+        [
+          {
+            text: 'Rejeitar plano',
+            callback_data: encodePlanApprovalCallbackData(input.challengeId, 'deny'),
+          },
+        ],
+      ],
+    },
+  };
+}
+
+export function renderPlanApprovalResolvedMessage(input: {
+  readonly planId: string;
+  readonly specHash: string;
+  readonly status: 'APPROVED' | 'DENIED' | 'EXPIRED';
+  readonly cause?: string;
+  readonly taskCount?: number;
+}): RenderedTelegramCard {
+  const safePlanId = truncateLine(sanitizeForTelegramTemplate(input.planId), 80);
+  const shortHash = input.specHash.length > 23 ? `${input.specHash.slice(0, 23)}…` : input.specHash;
+
+  const lines: string[] =
+    input.status === 'APPROVED'
+      ? [
+          '[Orquestrador] Plano aprovado fora de banda',
+          `Plano: ${safePlanId}`,
+          `Spec Hash: ${shortHash}`,
+          ...(input.taskCount !== undefined ? [`Tarefas enfileiradas: ${input.taskCount}`] : []),
+        ]
+      : [
+          `[Orquestrador] Plano não aprovado (${input.status} = DENY)`,
+          `Plano: ${safePlanId}`,
+          `Spec Hash: ${shortHash}`,
+          `Motivo: ${truncateLine(sanitizeForTelegramTemplate(input.cause ?? 'timeout_expired_deny'), 120)}`,
+          'Nenhuma tarefa foi enfileirada ou executada.',
+        ];
+
+  return {
+    text: redactText(lines.join('\n')).redacted,
     replyMarkup: { inline_keyboard: [] },
   };
 }

@@ -23,6 +23,9 @@
     },
     {
       "path": "../orch-telegram"
+    },
+    {
+      "path": "../orch-mcp"
     }
   ],
   "include": ["src"]

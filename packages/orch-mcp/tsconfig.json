@@ -1,0 +1,29 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../orch-core"
+    },
+    {
+      "path": "../orch-persistence"
+    },
+    {
+      "path": "../orch-runtime"
+    },
+    {
+      "path": "../orch-telegram"
+    },
+    {
+      "path": "../redaction"
+    }
+  ],
+  "include": ["src"]
+}

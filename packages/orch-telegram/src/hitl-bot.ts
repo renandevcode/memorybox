@@ -1,5 +1,10 @@
-import type { WorkerQuestion } from '@memorybox/contracts';
-import type { DecisionRecord, OrchestratorRepository } from '@memorybox/orch-persistence';
+import type { PlanSpec, WorkerQuestion } from '@memorybox/contracts';
+import type { TaskRiskAssessment } from '@memorybox/orch-core';
+import type {
+  DecisionRecord,
+  OrchestratorRepository,
+  PlanApprovalRecord,
+} from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 import type { TelegramBotApiClient, TelegramUpdate } from './bot-api.js';
 import {
@@ -7,6 +12,8 @@ import {
   renderDecisionCard,
   renderDeniedOrExpiredMessage,
   renderMorningDigestMessage,
+  renderPlanApprovalCard,
+  renderPlanApprovalResolvedMessage,
   renderResolvedDecisionMessage,
   renderRuleProposedConfirmation,
   type MorningDigestTelegramInput,
@@ -39,6 +46,12 @@ export interface CardDeliveryReport {
   readonly expiredDecisionIds: readonly string[];
 }
 
+export interface PlanApprovalCardDeliveryReport {
+  readonly sentChallengeIds: readonly string[];
+  readonly resentChallengeIds: readonly string[];
+  readonly expiredChallengeIds: readonly string[];
+}
+
 export interface PollOnceReport {
   readonly receivedUpdates: number;
   readonly processedAuthorized: number;
@@ -46,6 +59,7 @@ export interface PollOnceReport {
   readonly ignoredDuplicates: number;
   readonly nextOffset: number;
   readonly expiredDecisionIds: readonly string[];
+  readonly expiredPlanChallengeIds: readonly string[];
 }
 
 function resolveOptionFromToken(
@@ -136,6 +150,124 @@ export class TelegramHitlBot {
     }
 
     return expired;
+  }
+
+  /**
+   * Sweeps all expired OPEN plan approval challenges into `EXPIRED` (= explicit `DENY`, SEC-007)
+   * and clears inline buttons on Telegram so expired plan cards cannot be approved.
+   */
+  async sweepExpiredPlanApprovals(): Promise<readonly PlanApprovalRecord[]> {
+    const nowIso = new Date(this.now()).toISOString();
+    const expired = this.repo.expireOpenPlanApprovals(nowIso);
+
+    for (const approval of expired) {
+      if (approval.telegram_message_id !== null && approval.telegram_chat_id !== null) {
+        const card = renderPlanApprovalResolvedMessage({
+          planId: approval.plan_id,
+          specHash: approval.spec_hash,
+          status: 'EXPIRED',
+          cause: approval.last_deny_cause ?? 'timeout_expired_deny',
+        });
+        await this.api.editMessageText({
+          chat_id: Number(approval.telegram_chat_id),
+          message_id: approval.telegram_message_id,
+          text: card.text,
+          reply_markup: card.replyMarkup,
+        });
+      }
+    }
+
+    return expired;
+  }
+
+  private async deliverOpenPlanApprovalCards(options: {
+    readonly includeStaleResends: boolean;
+  }): Promise<PlanApprovalCardDeliveryReport> {
+    const expired = await this.sweepExpiredPlanApprovals();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const openApprovals = this.repo.listPlanApprovalChallenges({
+      status: 'OPEN',
+      requiredChannel: 'telegram',
+    });
+
+    const sentChallengeIds: string[] = [];
+    const resentChallengeIds: string[] = [];
+
+    for (const approval of openApprovals) {
+      if (Date.parse(approval.expires_at) <= nowMs) {
+        continue;
+      }
+
+      const neverSent = approval.card_sent_at === null;
+      const isStaleForResend =
+        options.includeStaleResends &&
+        approval.card_sent_at !== null &&
+        nowMs - Date.parse(approval.card_sent_at) >= this.resendWindowMs;
+
+      if (!neverSent && !isStaleForResend) {
+        continue;
+      }
+
+      const parsedPlan =
+        approval.spec_json !== null ? (JSON.parse(approval.spec_json) as PlanSpec) : null;
+      const parsedRisks =
+        approval.task_risks_json !== null
+          ? (JSON.parse(approval.task_risks_json) as readonly TaskRiskAssessment[])
+          : undefined;
+
+      const rendered = renderPlanApprovalCard({
+        challengeId: approval.challenge_id,
+        planId: approval.plan_id,
+        specHash: approval.spec_hash,
+        expiresAt: approval.expires_at,
+        plan: parsedPlan,
+        taskRisks: parsedRisks,
+        isResend: isStaleForResend,
+      });
+
+      const sentMsg = await this.api.sendMessage({
+        chat_id: this.allowedPrivateChatId,
+        text: rendered.text,
+        reply_markup: rendered.replyMarkup,
+      });
+
+      this.repo.recordPlanApprovalCardSent({
+        challengeId: approval.challenge_id,
+        chatId: String(this.allowedPrivateChatId),
+        messageId: sentMsg.message_id,
+        sentAt: nowIso,
+      });
+
+      if (isStaleForResend) {
+        resentChallengeIds.push(approval.challenge_id);
+      } else {
+        sentChallengeIds.push(approval.challenge_id);
+      }
+    }
+
+    return {
+      sentChallengeIds,
+      resentChallengeIds,
+      expiredChallengeIds: expired.map((a) => a.challenge_id),
+    };
+  }
+
+  /**
+   * Sends newly created OPEN plan approval challenges (`required_channel = 'telegram'`)
+   * to the allowlisted private chat using sanitized closed templates (`SEC-002`, `SEC-008`).
+   */
+  async sendPendingPlanApprovalCards(): Promise<PlanApprovalCardDeliveryReport> {
+    return this.deliverOpenPlanApprovalCards({ includeStaleResends: false });
+  }
+
+  /**
+   * Boot reconciliation for plan approval cards: expires overdue challenges (= DENY) and resends
+   * OPEN cards older than `resendWindowMs` (default 24h) while unexpired.
+   */
+  async onBootResendStalePlanApprovalCards(): Promise<PlanApprovalCardDeliveryReport> {
+    return this.deliverOpenPlanApprovalCards({ includeStaleResends: true });
   }
 
   private async deliverOpenCards(options: {
@@ -249,6 +381,112 @@ export class TelegramHitlBot {
 
     const humanMessageId = String(cq.message?.message_id ?? cq.id);
     const answeredBy = `telegram:${cq.from.id}`;
+
+    if (parsed.kind === 'plan_approve' || parsed.kind === 'plan_deny') {
+      const challenge = this.repo.getPlanApprovalChallenge(parsed.challengeId);
+      if (
+        challenge?.required_channel !== 'telegram' ||
+        challenge.telegram_chat_id !== String(cq.message?.chat.id) ||
+        challenge.telegram_message_id !== cq.message?.message_id
+      ) {
+        await this.api.answerCallbackQuery({
+          callback_query_id: cq.id,
+          text: 'Cartão de aprovação inválido ou substituído.',
+        });
+        return;
+      }
+    }
+    if (parsed.kind === 'plan_approve') {
+      const cas = this.repo.approveAndActivatePlanChallengeCas({
+        challengeId: parsed.challengeId,
+        approvedBy: answeredBy,
+        humanMessageId,
+        nowIso,
+      });
+
+      if (!cas.applied) {
+        if (cas.reason === 'expired') {
+          await this.sweepExpiredPlanApprovals();
+        }
+        const msg =
+          cas.reason === 'expired'
+            ? 'Aprovação de plano expirada (DENY).'
+            : cas.reason === 'spec_hash_mismatch'
+              ? 'Erro de integridade: spec_hash divergente (SEC-002).'
+              : 'Aprovação de plano já processada anteriormente.';
+        await this.api.answerCallbackQuery({
+          callback_query_id: cq.id,
+          text: msg,
+        });
+        return;
+      }
+
+      if (cq.message !== undefined) {
+        const resolved = renderPlanApprovalResolvedMessage({
+          planId: cas.approval.plan_id,
+          specHash: cas.approval.spec_hash,
+          status: 'APPROVED',
+          taskCount: cas.imported?.runs.length,
+        });
+        await this.api.editMessageText({
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          text: resolved.text,
+          reply_markup: resolved.replyMarkup,
+        });
+      }
+
+      await this.api.answerCallbackQuery({
+        callback_query_id: cq.id,
+        text: 'Plano aprovado fora de banda.',
+      });
+      return;
+    }
+
+    if (parsed.kind === 'plan_deny') {
+      const cas = this.repo.denyPlanApprovalChallengeCas({
+        challengeId: parsed.challengeId,
+        cause: 'human_denied',
+        deniedBy: answeredBy,
+        humanMessageId,
+        nowIso,
+      });
+
+      if (!cas.applied) {
+        if (cas.reason === 'expired') {
+          await this.sweepExpiredPlanApprovals();
+        }
+        await this.api.answerCallbackQuery({
+          callback_query_id: cq.id,
+          text:
+            cas.reason === 'expired'
+              ? 'Aprovação de plano já expirada (DENY).'
+              : 'Aprovação de plano já processada anteriormente.',
+        });
+        return;
+      }
+
+      if (cq.message !== undefined) {
+        const denied = renderPlanApprovalResolvedMessage({
+          planId: cas.approval.plan_id,
+          specHash: cas.approval.spec_hash,
+          status: 'DENIED',
+          cause: 'Rejeitado pelo usuário via Telegram (DENY explícito)',
+        });
+        await this.api.editMessageText({
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          text: denied.text,
+          reply_markup: denied.replyMarkup,
+        });
+      }
+
+      await this.api.answerCallbackQuery({
+        callback_query_id: cq.id,
+        text: 'Plano rejeitado (DENY). Nenhuma tarefa enfileirada.',
+      });
+      return;
+    }
 
     if (parsed.kind === 'option') {
       const dec = this.repo.getDecision(parsed.decisionId);
@@ -424,6 +662,7 @@ export class TelegramHitlBot {
    */
   async pollOnce(): Promise<PollOnceReport> {
     const expired = await this.sweepExpiredDecisions();
+    const expiredPlans = await this.sweepExpiredPlanApprovals();
     const currentOffset = this.repo.getTelegramPollOffset();
 
     const updates = await this.api.getUpdates({
@@ -486,6 +725,7 @@ export class TelegramHitlBot {
       ignoredDuplicates,
       nextOffset,
       expiredDecisionIds: expired.map((d) => d.decision_id),
+      expiredPlanChallengeIds: expiredPlans.map((p) => p.challenge_id),
     };
   }
 
@@ -510,13 +750,20 @@ export class TelegramHitlBot {
     if (this.polling) return;
     this.polling = true;
     this.pollLoopPromise = (async () => {
-      await this.onBootResendStaleCards();
+      let boot = true;
       while (this.polling) {
         try {
+          if (boot) {
+            await this.onBootResendStaleCards();
+            await this.onBootResendStalePlanApprovalCards();
+            boot = false;
+          }
           await this.sendPendingDecisionCards();
+          await this.sendPendingPlanApprovalCards();
           await this.pollOnce();
         } catch (err) {
           options?.onError?.(err);
+          await new Promise((resolve) => setTimeout(resolve, 1000));
         }
       }
     })();

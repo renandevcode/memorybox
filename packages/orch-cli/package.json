@@ -25,6 +25,7 @@
     "@memorybox/orch-persistence": "workspace:*",
     "@memorybox/orch-runtime": "workspace:*",
     "@memorybox/orch-telegram": "workspace:*",
-    "yaml": "^2.7.0"
+    "yaml": "^2.7.0",
+    "@memorybox/orch-mcp": "workspace:*"
   }
 }

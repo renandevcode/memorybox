@@ -28,8 +28,26 @@ export interface ShadowValidationResult {
 }
 
 const FACT_ID_REGEX = /^fact:([A-Za-z0-9._:-]{2,128})$/;
-const SELF_CITATION_PREFIX_REGEX = /^(?:shadow|resolver|architect|llm|self):/i;
+const SELF_CITATION_PREFIX_REGEX = /^(?:shadow|resolver|architect|llm|self|l2):/i;
+const SELF_DECISION_CITATION_REGEX = /^decision:(?:llm|shadow|resolver|architect|l2)[_:-]/i;
 const FILE_LINE_REGEX = /^([^:\s]+):(\d+)$/;
+
+/**
+ * Checks whether any recorded citation validation error represents a severe safety/integrity
+ * violation (self-citation or attempted risk downgrade).
+ */
+export function hasSelfOrDowngradeViolation(errors: readonly string[]): boolean {
+  for (const err of errors) {
+    if (
+      /self-citation/i.test(err) ||
+      /downgrade\s+risk_level/i.test(err) ||
+      /forbidden/i.test(err)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Parses a single shadow resolution citation.
@@ -37,7 +55,7 @@ const FILE_LINE_REGEX = /^([^:\s]+):(\d+)$/;
  * - `fact:<id>` (memory fact reference)
  * - `<repo-relative-path>:<line>` (`line` >= 1, safe relative path without `..` or `.git`)
  *
- * Explicitly forbids self-citations (`shadow:*`, `resolver:*`, `architect:*`, `llm:*`, `self:*`).
+ * Explicitly forbids self-citations (`shadow:*`, `resolver:*`, `architect:*`, `llm:*`, `self:*`, `l2:*`, `decision:llm_*`).
  */
 export function parseShadowCitation(
   raw: string,
@@ -49,7 +67,7 @@ export function parseShadowCitation(
     return { ok: false, error: 'Empty citation is not allowed' };
   }
 
-  if (SELF_CITATION_PREFIX_REGEX.test(trimmed)) {
+  if (SELF_CITATION_PREFIX_REGEX.test(trimmed) || SELF_DECISION_CITATION_REGEX.test(trimmed)) {
     return {
       ok: false,
       error: `Self-citation "${trimmed}" is forbidden (ORCHESTRATOR_SPEC §6)`,
@@ -59,7 +77,7 @@ export function parseShadowCitation(
   const factMatch = FACT_ID_REGEX.exec(trimmed);
   if (factMatch !== null) {
     const factId = factMatch[1]!;
-    if (SELF_CITATION_PREFIX_REGEX.test(factId)) {
+    if (SELF_CITATION_PREFIX_REGEX.test(factId) || SELF_DECISION_CITATION_REGEX.test(factId)) {
       return {
         ok: false,
         error: `Self-citation "${trimmed}" is forbidden (ORCHESTRATOR_SPEC §6)`,

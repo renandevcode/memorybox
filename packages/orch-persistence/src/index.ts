@@ -29,6 +29,7 @@ export {
   type AttemptRole,
   type AttemptStatus,
   type DecisionRecord,
+  type DenyPlanChallengeCasResult,
   type DigestSnapshot,
   type EventRecord,
   type ExecutionRecord,

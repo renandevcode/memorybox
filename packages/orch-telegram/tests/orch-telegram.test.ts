@@ -621,4 +621,179 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       handle.close();
     }
   });
+
+  it('delivers redacted out-of-band plan approval cards (<= 64B callbacks), enforces CAS approve/deny/expire, blocks unauthorized senders, and resends after 24h (P3B SEC-002/007/008)', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-plan-'));
+    tempDirs.push(root);
+    const handle = openOrchestratorDb({ dbPath: path.join(root, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      let clockMs = Date.parse('2026-12-21T10:00:00.000Z');
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 9001,
+        allowedPrivateChatId: 9001,
+        now: () => clockMs,
+      });
+
+      const baseSha = 'a'.repeat(40);
+      const plan1 = makeSimplePlan('/tmp/repo-p1', baseSha, 'plan-tg-approve');
+      // Inject a secret & fenced code block into task title to verify SEC-008 redaction
+      const secretTitlePlan = {
+        ...plan1,
+        tasks: [
+          {
+            ...plan1.tasks[0]!,
+            title: 'Deploy ```ts\nconst x = 1;\n``` token ghp_1234567890abcdef1234567890abcdef1234',
+          },
+          plan1.tasks[1]!,
+        ],
+      };
+      const lint1 = lintPlanSpec(secretTitlePlan);
+      expect(lint1.valid).toBe(true);
+
+      const challenge1 = repo.createPlanApprovalChallenge({
+        planId: lint1.plan!.plan_id,
+        specHash: lint1.spec_hash!,
+        requiredChannel: 'telegram',
+        specJson: JSON.stringify(lint1.plan!),
+        taskRisksJson: JSON.stringify(lint1.task_risks),
+        expiresAt: new Date(clockMs + 72 * 60 * 60 * 1000).toISOString(),
+        nowIso: new Date(clockMs).toISOString(),
+      });
+
+      // Before approval, zero plans or task_runs exist in SQLite
+      expect(repo.listPlans()).toHaveLength(0);
+      expect(repo.listTaskRuns()).toHaveLength(0);
+
+      const sent1 = await bot.sendPendingPlanApprovalCards();
+      expect(sent1.sentChallengeIds).toEqual([challenge1.challenge_id]);
+      expect(api.sentMessages).toHaveLength(1);
+
+      const cardMsg = api.sentMessages[0]!;
+      expect(cardMsg.text).toContain('[Orquestrador] Aprovação de Plano');
+      expect(cardMsg.text).not.toContain('ghp_1234567890');
+      expect(cardMsg.text).not.toContain('```');
+      for (const row of cardMsg.reply_markup?.inline_keyboard ?? []) {
+        for (const btn of row) {
+          expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+        }
+      }
+
+      // Unauthorized user / group chat attempting to approve MUST be ignored
+      api.enqueueUpdates({
+        update_id: 10,
+        callback_query: {
+          id: 'cq-unauth',
+          from: { id: 999999 },
+          message: {
+            message_id: cardMsg.message_id,
+            date: 1,
+            chat: { id: 9001, type: 'private' },
+          },
+          data: `p:${challenge1.challenge_id}:ok`,
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getPlanApprovalChallenge(challenge1.challenge_id)?.status).toBe('OPEN');
+      expect(repo.listPlans()).toHaveLength(0);
+
+      // Authorized user taps Approve -> atomic CAS approves & imports plan + runs; duplicate tap is no-op
+      api.enqueueUpdates(
+        {
+          update_id: 11,
+          callback_query: {
+            id: 'cq-ok-1',
+            from: { id: 9001 },
+            message: {
+              message_id: cardMsg.message_id,
+              date: 2,
+              chat: { id: 9001, type: 'private' },
+            },
+            data: `p:${challenge1.challenge_id}:ok`,
+          },
+        },
+        {
+          update_id: 12,
+          callback_query: {
+            id: 'cq-ok-dup',
+            from: { id: 9001 },
+            message: {
+              message_id: cardMsg.message_id,
+              date: 3,
+              chat: { id: 9001, type: 'private' },
+            },
+            data: `p:${challenge1.challenge_id}:ok`,
+          },
+        },
+      );
+      await bot.pollOnce();
+      expect(repo.getPlanApprovalChallenge(challenge1.challenge_id)?.status).toBe('APPROVED');
+      expect(repo.getPlan('plan-tg-approve')?.status).toBe('APPROVED');
+      expect(repo.listTaskRuns('plan-tg-approve')).toHaveLength(2);
+      expect(api.editedMessages.length).toBe(1);
+      expect(api.editedMessages[0]!.reply_markup?.inline_keyboard).toEqual([]);
+
+      // Plan 2: explicit Deny -> DENIED, zero plans/runs created
+      const plan2 = makeSimplePlan('/tmp/repo-p2', baseSha, 'plan-tg-deny');
+      const lint2 = lintPlanSpec(plan2);
+      const challenge2 = repo.createPlanApprovalChallenge({
+        planId: lint2.plan!.plan_id,
+        specHash: lint2.spec_hash!,
+        requiredChannel: 'telegram',
+        specJson: JSON.stringify(lint2.plan!),
+        taskRisksJson: JSON.stringify(lint2.task_risks),
+        expiresAt: new Date(clockMs + 72 * 60 * 60 * 1000).toISOString(),
+        nowIso: new Date(clockMs).toISOString(),
+      });
+      await bot.sendPendingPlanApprovalCards();
+      api.enqueueUpdates({
+        update_id: 13,
+        callback_query: {
+          id: 'cq-deny',
+          from: { id: 9001 },
+          message: {
+            message_id: api.sentMessages[1]!.message_id,
+            date: 4,
+            chat: { id: 9001, type: 'private' },
+          },
+          data: `p:${challenge2.challenge_id}:no`,
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getPlanApprovalChallenge(challenge2.challenge_id)?.status).toBe('DENIED');
+      expect(repo.getPlan('plan-tg-deny')).toBeNull();
+
+      // Plan 3: boot resend after 25h, then expiry after 72h = explicit DENY (SEC-007)
+      const plan3 = makeSimplePlan('/tmp/repo-p3', baseSha, 'plan-tg-expire');
+      const lint3 = lintPlanSpec(plan3);
+      const challenge3 = repo.createPlanApprovalChallenge({
+        planId: lint3.plan!.plan_id,
+        specHash: lint3.spec_hash!,
+        requiredChannel: 'telegram',
+        specJson: JSON.stringify(lint3.plan!),
+        taskRisksJson: JSON.stringify(lint3.task_risks),
+        expiresAt: new Date(clockMs + 72 * 60 * 60 * 1000).toISOString(),
+        nowIso: new Date(clockMs).toISOString(),
+      });
+      await bot.sendPendingPlanApprovalCards();
+      clockMs += 25 * 60 * 60 * 1000;
+      const resend = await bot.onBootResendStalePlanApprovalCards();
+      expect(resend.resentChallengeIds).toEqual([challenge3.challenge_id]);
+
+      clockMs += 50 * 60 * 60 * 1000;
+      const expired = await bot.sweepExpiredPlanApprovals();
+      expect(expired.map((e) => e.challenge_id)).toEqual([challenge3.challenge_id]);
+      expect(repo.getPlanApprovalChallenge(challenge3.challenge_id)?.status).toBe('EXPIRED');
+      expect(repo.getPlanApprovalChallenge(challenge3.challenge_id)?.last_deny_cause).toBe(
+        'timeout_expired_deny',
+      );
+      expect(repo.getPlan('plan-tg-expire')).toBeNull();
+    } finally {
+      handle.close();
+    }
+  });
 });

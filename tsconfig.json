@@ -42,6 +42,9 @@
     },
     {
       "path": "./packages/orch-cli"
+    },
+    {
+      "path": "./packages/orch-mcp"
     }
   ]
 }

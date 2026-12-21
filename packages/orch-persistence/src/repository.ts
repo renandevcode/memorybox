@@ -5,6 +5,7 @@ import {
   CheckerResultSchema,
   MemoryExposureSchema,
   OutboxEventEnvelopeSchema,
+  PlanSpecSchema,
   VerifiedOutcomeSchema,
   type ApprovalChannel,
   type ApprovalStatus,
@@ -25,8 +26,13 @@ import {
 } from '@memorybox/contracts';
 import {
   assertValidTaskRunTransition,
+  computeCanonicalSpecHash,
+  evaluateLevel2ActivationGate,
+  MAX_ACTIVE_L2_RESOLUTIONS_PER_WORK_ITEM,
+  validatePlan,
   generateEntityId,
   generateUlid,
+  type ResolutionMode,
   type StateTransitionOptions,
   type TaskRiskAssessment,
   type TaskRunState,
@@ -356,6 +362,7 @@ export interface ShadowResolutionRecord {
   readonly question_id: string;
   readonly provider: string;
   readonly model: string;
+  readonly resolution_mode: ResolutionMode;
   readonly recommended_option_id: string | null;
   readonly recommended_risk_level: RiskLevel | null;
   readonly abstained: number;
@@ -366,6 +373,10 @@ export interface ShadowResolutionRecord {
   readonly latency_ms: number;
   readonly human_chosen_option_id: string | null;
   readonly agreed_with_human: number | null;
+  readonly severe_error: number;
+  readonly severe_error_reason: string | null;
+  readonly work_item_id: string | null;
+  readonly plan_id: string | null;
   readonly created_at: string;
   readonly audited_at: string | null;
 }
@@ -379,12 +390,32 @@ export interface PlanApprovalRecord {
   readonly status: ApprovalStatus;
   readonly approved_by: string | null;
   readonly human_message_id: string | null;
+  readonly spec_json: string | null;
+  readonly task_risks_json: string | null;
+  readonly last_deny_cause: string | null;
+  readonly telegram_chat_id: string | null;
+  readonly telegram_message_id: number | null;
+  readonly card_sent_at: string | null;
+  readonly card_send_count: number;
   readonly expires_at: string;
   readonly created_at: string;
   readonly resolved_at: string | null;
 }
 
 export type ApprovePlanChallengeCasResult =
+  | {
+      readonly applied: true;
+      readonly approval: PlanApprovalRecord;
+      readonly imported?: ImportPlanResult;
+    }
+  | {
+      readonly applied: false;
+      readonly reason:
+        'not_found' | 'already_resolved' | 'expired' | 'wrong_channel' | 'spec_hash_mismatch';
+      readonly approval: PlanApprovalRecord | null;
+    };
+
+export type DenyPlanChallengeCasResult =
   | { readonly applied: true; readonly approval: PlanApprovalRecord }
   | {
       readonly applied: false;
@@ -1877,6 +1908,10 @@ export class OrchestratorRepository {
     readonly requiredChannel?: ApprovalChannel;
     readonly expiresAt: string;
     readonly blockedReason: string;
+    readonly activeFallbackAudit?: Omit<
+      Parameters<OrchestratorRepository['recordShadowResolution']>[0],
+      'decisionId' | 'runId' | 'questionId' | 'resolutionMode'
+    >;
     readonly sourceId?: string;
   }): { readonly decision: DecisionRecord; readonly run: TaskRunRecord } {
     const tx = this.db.transaction(() => {
@@ -1993,6 +2028,15 @@ export class OrchestratorRepository {
         },
       };
       this.appendOutboxInternal(outboxEnvelope, now);
+      if (input.activeFallbackAudit) {
+        this.recordShadowResolution({
+          ...input.activeFallbackAudit,
+          decisionId,
+          runId: input.runId,
+          questionId: input.question.question_id,
+          resolutionMode: 'active',
+        });
+      }
 
       return {
         decision: this.getDecision(decisionId)!,
@@ -2756,6 +2800,7 @@ export class OrchestratorRepository {
     readonly questionId: string;
     readonly provider: string;
     readonly model: string;
+    readonly resolutionMode?: ResolutionMode;
     readonly recommendedOptionId: string | null;
     readonly recommendedRiskLevel: RiskLevel | null;
     readonly abstained: boolean;
@@ -2764,17 +2809,28 @@ export class OrchestratorRepository {
     readonly citationsValid: boolean;
     readonly citationErrors: readonly string[];
     readonly latencyMs: number;
+    readonly severeError?: boolean;
+    readonly severeErrorReason?: string | null;
+    readonly workItemId?: string | null;
+    readonly planId?: string | null;
     readonly createdAt?: string;
   }): ShadowResolutionRecord {
     const tx = this.db.transaction((): ShadowResolutionRecord => {
       const shadowId = generateEntityId('shd');
       const createdAt = input.createdAt ?? new Date().toISOString();
+      const mode: ResolutionMode = input.resolutionMode ?? 'shadow';
 
       // If the human already resolved this decision while the non-blocking shadow call was in flight,
-      // backfill human agreement immediately.
+      // backfill human agreement immediately (only for shadow mode).
       const decision = this.getDecision(input.decisionId);
+      const run = this.getTaskRun(input.runId);
       const humanOption =
-        decision !== null && decision.status === 'APPROVED' ? decision.chosen_option_id : null;
+        mode === 'shadow' &&
+        decision !== null &&
+        decision.status === 'APPROVED' &&
+        decision.human_message_id !== null
+          ? decision.chosen_option_id
+          : null;
       const agreedWithHuman =
         humanOption === null
           ? null
@@ -2782,15 +2838,19 @@ export class OrchestratorRepository {
             ? 1
             : 0;
       const auditedAt = humanOption === null ? null : createdAt;
+      const workItemId =
+        input.workItemId !== undefined ? input.workItemId : (run?.work_item_id ?? null);
+      const planId = input.planId !== undefined ? input.planId : (run?.plan_id ?? null);
 
       this.db
         .prepare(
           `INSERT INTO shadow_resolutions (
-            shadow_id, decision_id, run_id, question_id, provider, model,
+            shadow_id, decision_id, run_id, question_id, provider, model, resolution_mode,
             recommended_option_id, recommended_risk_level, abstained, rationale_redacted,
             citations_json, citations_valid, citation_errors_json, latency_ms,
-            human_chosen_option_id, agreed_with_human, created_at, audited_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            human_chosen_option_id, agreed_with_human, severe_error, severe_error_reason,
+            work_item_id, plan_id, created_at, audited_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           shadowId,
@@ -2799,6 +2859,7 @@ export class OrchestratorRepository {
           input.questionId,
           input.provider,
           input.model,
+          mode,
           input.recommendedOptionId,
           input.recommendedRiskLevel,
           input.abstained ? 1 : 0,
@@ -2809,6 +2870,10 @@ export class OrchestratorRepository {
           Math.max(0, Math.floor(input.latencyMs)),
           humanOption,
           agreedWithHuman,
+          input.severeError === true ? 1 : 0,
+          input.severeErrorReason ?? null,
+          workItemId,
+          planId,
           createdAt,
           auditedAt,
         );
@@ -2818,6 +2883,234 @@ export class OrchestratorRepository {
         .get(shadowId) as ShadowResolutionRecord;
     });
     return tx();
+  }
+
+  flagShadowSevereError(input: {
+    readonly shadowId: string;
+    readonly reason: string;
+  }): ShadowResolutionRecord {
+    const res = this.db
+      .prepare(
+        `UPDATE shadow_resolutions
+         SET severe_error = 1,
+             severe_error_reason = ?
+         WHERE shadow_id = ?`,
+      )
+      .run(input.reason, input.shadowId);
+    if (res.changes === 0) {
+      throw new EntityNotFoundError('ShadowResolution', input.shadowId);
+    }
+    return this.db
+      .prepare('SELECT * FROM shadow_resolutions WHERE shadow_id = ?')
+      .get(input.shadowId) as ShadowResolutionRecord;
+  }
+
+  /**
+   * Counts active Level 2 LLM resolutions already granted for a WorkItem (or Plan when
+   * `work_item_id` is absent) to enforce the cap of max 2 per WorkItem (`ORCHESTRATOR_SPEC §6`).
+   */
+  countActiveLevel2ResolutionsForScope(input: {
+    readonly workItemId?: string | null;
+    readonly planId: string;
+  }): number {
+    if (input.workItemId !== undefined && input.workItemId !== null) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM shadow_resolutions
+           WHERE resolution_mode = 'active'
+             AND abstained = 0
+             AND citations_valid = 1
+             AND (work_item_id = ? OR plan_id = ?)`,
+        )
+        .get(input.workItemId, input.planId) as { readonly cnt: number };
+      return row.cnt;
+    }
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM shadow_resolutions
+         WHERE resolution_mode = 'active'
+           AND abstained = 0
+           AND citations_valid = 1
+           AND plan_id = ?`,
+      )
+      .get(input.planId) as { readonly cnt: number };
+    return row.cnt;
+  }
+
+  /**
+   * Atomically persists a conditionally-activated Level 2 LLM resolution (never `origin: 'human'`),
+   * records its full audit row in `shadow_resolutions` (`resolution_mode = 'active'`), transitions
+   * the TaskRun `BLOCKED_ON_DECISION -> RETRY_QUEUED` without consuming `repair_budget`, releases
+   * the execution lease, and appends `decision.resolved_llm_level2` to `events`.
+   */
+  recordActiveLevel2Decision(input: {
+    readonly runId: string;
+    readonly executionId: string | null;
+    readonly expectedFencingToken: number;
+    readonly question: WorkerQuestion;
+    readonly riskLevel: RiskLevel;
+    readonly chosenOptionId: string;
+    readonly chosenOptionLabel: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly rationaleRedacted: string;
+    readonly citations: readonly string[];
+    readonly latencyMs: number;
+    readonly workItemId?: string | null;
+    readonly planId: string;
+    readonly gateSummary: string;
+    readonly maxActivePerWorkItem?: number;
+    readonly minShadowDecisions?: number;
+  }): null | {
+    readonly decision: DecisionRecord;
+    readonly audit: ShadowResolutionRecord;
+    readonly run: TaskRunRecord;
+  } {
+    if (input.riskLevel !== 2) {
+      throw new Error(
+        `Active LLM resolver is strictly limited to Level 2 decisions (got Level ${input.riskLevel})`,
+      );
+    }
+
+    const tx = this.db.transaction(() => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      if (current.fencing_token !== input.expectedFencingToken) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+      if (
+        current.state !== 'BLOCKED_ON_DECISION' ||
+        !input.citations.length ||
+        !input.question.options.some((o) => o.id === input.chosenOptionId)
+      ) {
+        throw new Error('Invalid active Level 2 decision');
+      }
+      assertValidTaskRunTransition(current.state, 'RETRY_QUEUED');
+      // Recheck under the SQLite write lock after the asynchronous consultation.
+      const gate = evaluateLevel2ActivationGate(this.listShadowResolutions(), {
+        minAuditedShadowDecisions: input.minShadowDecisions,
+      });
+      const cap = Math.min(
+        MAX_ACTIVE_L2_RESOLUTIONS_PER_WORK_ITEM,
+        input.maxActivePerWorkItem ?? MAX_ACTIVE_L2_RESOLUTIONS_PER_WORK_ITEM,
+      );
+      if (
+        !gate.eligible ||
+        !(
+          this.countActiveLevel2ResolutionsForScope({
+            workItemId: current.work_item_id,
+            planId: current.plan_id,
+          }) < cap
+        )
+      )
+        return null;
+
+      const now = new Date().toISOString();
+      const decisionId = generateEntityId('dec');
+      const challengeId = generateEntityId('chl');
+
+      const contentHash = `sha256:${createHash('sha256')
+        .update(JSON.stringify({ run_id: input.runId, question: input.question }), 'utf8')
+        .digest('hex')}`;
+      const nonce = randomBytes(16).toString('hex');
+
+      this.db
+        .prepare(
+          `INSERT INTO decisions (
+            decision_id, run_id, execution_id, challenge_id, target_type, content_hash,
+            nonce, required_channel, risk_level, is_security_critical, status, question_json,
+            chosen_option_id, answered_by, human_message_id, scope, reusable,
+            expires_at, created_at, resolved_at
+          ) VALUES (?, ?, ?, ?, 'decision', ?, ?, 'interactive_verified', 2, 0, 'APPROVED', ?, ?, 'llm_architect_l2', NULL, 'work_item', 0, ?, ?, ?)`,
+        )
+        .run(
+          decisionId,
+          input.runId,
+          input.executionId,
+          challengeId,
+          contentHash,
+          nonce,
+          JSON.stringify(input.question),
+          input.chosenOptionId,
+          now,
+          now,
+          now,
+        );
+
+      const audit = this.recordShadowResolution({
+        decisionId,
+        runId: input.runId,
+        questionId: input.question.question_id,
+        provider: input.provider,
+        model: input.model,
+        resolutionMode: 'active',
+        recommendedOptionId: input.chosenOptionId,
+        recommendedRiskLevel: 2,
+        abstained: false,
+        rationaleRedacted: input.rationaleRedacted,
+        citations: input.citations,
+        citationsValid: true,
+        citationErrors: [],
+        latencyMs: input.latencyMs,
+        createdAt: now,
+      });
+
+      const feedback = [
+        `Decision ${decisionId} resolved by conditional Level 2 LLM Architect (${input.provider}/${input.model}):`,
+        `Question: ${input.question.question}`,
+        `Chosen option: ${input.chosenOptionId} — ${input.chosenOptionLabel}`,
+        `Rationale: ${input.rationaleRedacted}`,
+        `Verified citations: ${input.citations.join(', ')}`,
+      ].join('\n');
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'RETRY_QUEUED',
+               last_decision_feedback = ?,
+               blocked_reason = NULL,
+               last_deny_cause = NULL,
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(feedback, now, input.runId);
+
+      this.releaseLease(input.runId, input.expectedFencingToken);
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'decision.resolved_llm_level2',
+        fencingToken: current.fencing_token,
+        payload: {
+          from_state: current.state,
+          to_state: 'RETRY_QUEUED',
+          decision_id: decisionId,
+          shadow_id: audit.shadow_id,
+          chosen_option_id: input.chosenOptionId,
+          provider: input.provider,
+          model: input.model,
+          citations: input.citations,
+          gate_summary: input.gateSummary,
+        },
+        createdAt: now,
+      });
+
+      return {
+        decision: this.getDecision(decisionId)!,
+        audit,
+        run: this.getTaskRun(input.runId)!,
+      };
+    });
+    return tx.immediate();
   }
 
   listShadowResolutions(filter?: {
@@ -2903,11 +3196,38 @@ export class OrchestratorRepository {
     };
   }
 
+  getOrCreateTelegramPlanApproval(input: {
+    readonly planId: string;
+    readonly specHash: ContentHash;
+    readonly specJson: string;
+    readonly taskRisksJson: string;
+    readonly nowIso: string;
+    readonly expiresAt: string;
+  }): { approval: PlanApprovalRecord; reused: boolean } {
+    // Serialize concurrent submissions from independent MCP clients.
+    return this.db
+      .transaction(() => {
+        const pending = this.listPlanApprovalChallenges({
+          specHash: input.specHash,
+          requiredChannel: 'telegram',
+          status: 'OPEN',
+        }).find((c) => c.expires_at > input.nowIso && c.spec_json !== null);
+        if (pending) return { approval: pending, reused: true };
+        return {
+          approval: this.createPlanApprovalChallenge({ ...input, requiredChannel: 'telegram' }),
+          reused: false,
+        };
+      })
+      .immediate();
+  }
+
   createPlanApprovalChallenge(input: {
     readonly planId: string;
     readonly specHash: ContentHash;
     readonly requiredChannel?: ApprovalChannel;
     readonly expiresAt: string;
+    readonly specJson?: string | null;
+    readonly taskRisksJson?: string | null;
     readonly nowIso?: string;
   }): PlanApprovalRecord {
     const now = input.nowIso ?? new Date().toISOString();
@@ -2929,10 +3249,20 @@ export class OrchestratorRepository {
       .prepare(
         `INSERT INTO plan_approvals (
           challenge_id, plan_id, spec_hash, nonce, required_channel, status,
-          expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?)`,
+          spec_json, task_risks_json, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)`,
       )
-      .run(challengeId, input.planId, input.specHash, nonce, requiredChannel, input.expiresAt, now);
+      .run(
+        challengeId,
+        input.planId,
+        input.specHash,
+        nonce,
+        requiredChannel,
+        input.specJson ?? null,
+        input.taskRisksJson ?? null,
+        input.expiresAt,
+        now,
+      );
 
     return this.getPlanApprovalChallenge(challengeId)!;
   }
@@ -2944,15 +3274,73 @@ export class OrchestratorRepository {
     return row ?? null;
   }
 
-  listPlanApprovalChallenges(specHash?: ContentHash): PlanApprovalRecord[] {
-    if (specHash !== undefined) {
+  listPlanApprovalChallenges(
+    filterOrSpecHash?:
+      | ContentHash
+      | {
+          readonly specHash?: ContentHash;
+          readonly planId?: string;
+          readonly status?: ApprovalStatus;
+          readonly requiredChannel?: ApprovalChannel;
+        },
+  ): PlanApprovalRecord[] {
+    if (typeof filterOrSpecHash === 'string') {
       return this.db
         .prepare('SELECT * FROM plan_approvals WHERE spec_hash = ? ORDER BY created_at DESC')
-        .all(specHash) as PlanApprovalRecord[];
+        .all(filterOrSpecHash) as PlanApprovalRecord[];
     }
+    if (filterOrSpecHash === undefined) {
+      return this.db
+        .prepare('SELECT * FROM plan_approvals ORDER BY created_at DESC')
+        .all() as PlanApprovalRecord[];
+    }
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filterOrSpecHash.specHash !== undefined) {
+      clauses.push('spec_hash = ?');
+      params.push(filterOrSpecHash.specHash);
+    }
+    if (filterOrSpecHash.planId !== undefined) {
+      clauses.push('plan_id = ?');
+      params.push(filterOrSpecHash.planId);
+    }
+    if (filterOrSpecHash.status !== undefined) {
+      clauses.push('status = ?');
+      params.push(filterOrSpecHash.status);
+    }
+    if (filterOrSpecHash.requiredChannel !== undefined) {
+      clauses.push('required_channel = ?');
+      params.push(filterOrSpecHash.requiredChannel);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     return this.db
-      .prepare('SELECT * FROM plan_approvals ORDER BY created_at DESC')
-      .all() as PlanApprovalRecord[];
+      .prepare(`SELECT * FROM plan_approvals ${where} ORDER BY created_at DESC, rowid DESC`)
+      .all(...params) as PlanApprovalRecord[];
+  }
+
+  recordPlanApprovalCardSent(input: {
+    readonly challengeId: string;
+    readonly chatId: string;
+    readonly messageId: number;
+    readonly sentAt?: string;
+  }): PlanApprovalRecord {
+    const sentAt = input.sentAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE plan_approvals
+         SET telegram_chat_id = ?,
+             telegram_message_id = ?,
+             card_sent_at = ?,
+             card_send_count = card_send_count + 1
+         WHERE challenge_id = ?`,
+      )
+      .run(input.chatId, input.messageId, sentAt, input.challengeId);
+    if (res.changes === 0) {
+      throw new EntityNotFoundError('PlanApprovalChallenge', input.challengeId);
+    }
+    return this.getPlanApprovalChallenge(input.challengeId)!;
   }
 
   approvePlanApprovalChallengeCas(input: {
@@ -2968,12 +3356,16 @@ export class OrchestratorRepository {
         return { applied: false, reason: 'not_found', approval: null };
       }
 
+      if (existing.required_channel !== 'interactive_verified') {
+        return { applied: false, reason: 'wrong_channel', approval: existing };
+      }
       const res = this.db
         .prepare(
           `UPDATE plan_approvals
            SET status = 'APPROVED',
                approved_by = ?,
                human_message_id = ?,
+               last_deny_cause = NULL,
                resolved_at = ?
            WHERE challenge_id = ?
              AND status = 'OPEN'
@@ -2996,6 +3388,240 @@ export class OrchestratorRepository {
         applied: true,
         approval: this.getPlanApprovalChallenge(input.challengeId)!,
       };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomic CAS approving an out-of-band Telegram `plan_approvals` challenge (`SEC-002`):
+   * re-verifies `computeCanonicalSpecHash(spec) === approval.spec_hash`, marks the challenge
+   * `APPROVED`, imports `plans` (`status = 'APPROVED'`) + `tasks` + `task_runs` (`QUEUED`) when
+   * `spec_json` is persisted, and appends `plan.approved` to `events` in ONE transaction.
+   */
+  approveAndActivatePlanChallengeCas(input: {
+    readonly challengeId: string;
+    readonly approvedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): ApprovePlanChallengeCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): ApprovePlanChallengeCasResult => {
+      const existing = this.getPlanApprovalChallenge(input.challengeId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found', approval: null };
+      }
+      if (
+        existing.required_channel !== 'telegram' ||
+        existing.telegram_message_id === null ||
+        String(existing.telegram_message_id) !== input.humanMessageId
+      ) {
+        return { applied: false, reason: 'wrong_channel', approval: existing };
+      }
+      if (existing.status !== 'OPEN') {
+        return { applied: false, reason: 'already_resolved', approval: existing };
+      }
+      if (existing.expires_at <= now) {
+        return { applied: false, reason: 'expired', approval: existing };
+      }
+
+      let parsedPlan: PlanSpec | null = null;
+      let parsedRisks: readonly TaskRiskAssessment[] = [];
+      if (existing.spec_json !== null) {
+        const validated = PlanSpecSchema.parse(JSON.parse(existing.spec_json));
+        const recomputedHash = computeCanonicalSpecHash(validated);
+        const lint = validatePlan(validated);
+        const prior = this.getPlan(existing.plan_id);
+        if (
+          !lint.valid ||
+          validated.plan_id !== existing.plan_id ||
+          recomputedHash !== existing.spec_hash ||
+          (prior !== null && prior.spec_hash !== existing.spec_hash)
+        ) {
+          return { applied: false, reason: 'spec_hash_mismatch', approval: existing };
+        }
+        parsedPlan = validated;
+        parsedRisks = lint.task_risks;
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE plan_approvals
+           SET status = 'APPROVED',
+               approved_by = ?,
+               human_message_id = ?,
+               last_deny_cause = NULL,
+               resolved_at = ?
+           WHERE challenge_id = ?
+             AND status = 'OPEN'
+             AND expires_at > ?`,
+        )
+        .run(input.approvedBy, input.humanMessageId, now, input.challengeId, now);
+
+      if (res.changes === 0) {
+        const refreshed = this.getPlanApprovalChallenge(input.challengeId);
+        return {
+          applied: false,
+          reason: refreshed === null ? 'not_found' : 'already_resolved',
+          approval: refreshed,
+        };
+      }
+
+      let imported: ImportPlanResult | undefined;
+      if (parsedPlan !== null) {
+        imported = this.importPlan(parsedPlan, existing.spec_hash as ContentHash, parsedRisks);
+        if (imported.plan.status === 'IMPORTED') {
+          this.db
+            .prepare(`UPDATE plans SET status = 'APPROVED', updated_at = ? WHERE plan_id = ?`)
+            .run(now, imported.plan.plan_id);
+          imported = {
+            ...imported,
+            plan: this.getPlan(imported.plan.plan_id)!,
+          };
+        }
+      }
+
+      this.appendEventInternal({
+        stream: `plan:${existing.plan_id}`,
+        runId: null,
+        eventType: 'plan.approved',
+        fencingToken: null,
+        payload: {
+          challenge_id: existing.challenge_id,
+          plan_id: existing.plan_id,
+          spec_hash: existing.spec_hash,
+          approved_by: input.approvedBy,
+          human_message_id: input.humanMessageId,
+          imported: imported !== undefined,
+        },
+        createdAt: now,
+      });
+
+      return {
+        applied: true,
+        approval: this.getPlanApprovalChallenge(input.challengeId)!,
+        ...(imported !== undefined ? { imported } : {}),
+      };
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Atomic CAS denying an OPEN plan approval challenge (`SEC-002`/`SEC-007`).
+   * Never creates `plans` or `task_runs`.
+   */
+  denyPlanApprovalChallengeCas(input: {
+    readonly challengeId: string;
+    readonly cause: 'human_denied' | 'human_deferred';
+    readonly deniedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): DenyPlanChallengeCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): DenyPlanChallengeCasResult => {
+      const existing = this.getPlanApprovalChallenge(input.challengeId);
+      if (existing === null) {
+        return { applied: false, reason: 'not_found', approval: null };
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE plan_approvals
+           SET status = 'DENIED',
+               approved_by = ?,
+               human_message_id = ?,
+               last_deny_cause = ?,
+               resolved_at = ?
+           WHERE challenge_id = ?
+             AND status = 'OPEN'
+             AND expires_at > ?`,
+        )
+        .run(input.deniedBy, input.humanMessageId, input.cause, now, input.challengeId, now);
+
+      if (res.changes === 0) {
+        const refreshed = this.getPlanApprovalChallenge(input.challengeId);
+        const reason =
+          refreshed === null
+            ? 'not_found'
+            : refreshed.status === 'OPEN' && refreshed.expires_at <= now
+              ? 'expired'
+              : 'already_resolved';
+        return { applied: false, reason, approval: refreshed };
+      }
+
+      this.appendEventInternal({
+        stream: `plan:${existing.plan_id}`,
+        runId: null,
+        eventType: 'plan.denied',
+        fencingToken: null,
+        payload: {
+          challenge_id: existing.challenge_id,
+          plan_id: existing.plan_id,
+          spec_hash: existing.spec_hash,
+          cause: input.cause,
+          denied_by: input.deniedBy,
+          human_message_id: input.humanMessageId,
+        },
+        createdAt: now,
+      });
+
+      return {
+        applied: true,
+        approval: this.getPlanApprovalChallenge(input.challengeId)!,
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Explicit timeout = DENY sweep for OPEN plan approval challenges (`SEC-002`/`SEC-007`).
+   */
+  expireOpenPlanApprovals(
+    nowIso: string = new Date().toISOString(),
+  ): readonly PlanApprovalRecord[] {
+    const tx = this.db.transaction((): readonly PlanApprovalRecord[] => {
+      const candidates = this.db
+        .prepare(
+          `SELECT * FROM plan_approvals
+           WHERE status = 'OPEN' AND expires_at <= ?
+           ORDER BY expires_at ASC, rowid ASC`,
+        )
+        .all(nowIso) as PlanApprovalRecord[];
+
+      const expired: PlanApprovalRecord[] = [];
+      for (const approval of candidates) {
+        const res = this.db
+          .prepare(
+            `UPDATE plan_approvals
+             SET status = 'EXPIRED',
+                 last_deny_cause = 'timeout_expired_deny',
+                 resolved_at = ?
+             WHERE challenge_id = ?
+               AND status = 'OPEN'
+               AND expires_at <= ?`,
+          )
+          .run(nowIso, approval.challenge_id, nowIso);
+        if (res.changes === 0) {
+          continue;
+        }
+
+        this.appendEventInternal({
+          stream: `plan:${approval.plan_id}`,
+          runId: null,
+          eventType: 'plan.approval_expired_denied',
+          fencingToken: null,
+          payload: {
+            challenge_id: approval.challenge_id,
+            plan_id: approval.plan_id,
+            spec_hash: approval.spec_hash,
+            last_deny_cause: 'timeout_expired_deny',
+          },
+          createdAt: nowIso,
+        });
+
+        expired.push(this.getPlanApprovalChallenge(approval.challenge_id)!);
+      }
+
+      return expired;
     });
     return tx();
   }
