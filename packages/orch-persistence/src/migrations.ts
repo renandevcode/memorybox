@@ -1,0 +1,308 @@
+import type BetterSqlite3 from 'better-sqlite3';
+
+export interface Migration {
+  readonly version: number;
+  readonly name: string;
+  readonly sql: string;
+}
+
+const MIGRATION_001_SQL = `
+CREATE TABLE IF NOT EXISTS fencing_sequences (
+  seq_name TEXT PRIMARY KEY,
+  current_value INTEGER NOT NULL CHECK (current_value >= 0)
+);
+
+INSERT OR IGNORE INTO fencing_sequences (seq_name, current_value)
+VALUES ('global_fencing_token', 0);
+
+CREATE TABLE IF NOT EXISTS plans (
+  plan_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  work_item_id TEXT,
+  repo_path TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  spec_hash TEXT NOT NULL UNIQUE,
+  spec_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('IMPORTED', 'APPROVED', 'RUNNING', 'COMPLETED', 'CANCELLED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  plan_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL,
+  touches_paths_json TEXT NOT NULL,
+  forbidden_paths_json TEXT NOT NULL,
+  acceptance_json TEXT NOT NULL,
+  authorized_effects_json TEXT NOT NULL,
+  derived_risk_level INTEGER NOT NULL CHECK (derived_risk_level BETWEEN 0 AND 3),
+  effective_risk_level INTEGER NOT NULL CHECK (effective_risk_level BETWEEN 0 AND 3),
+  max_repair_attempts INTEGER NOT NULL CHECK (max_repair_attempts >= 0),
+  max_wall_minutes INTEGER NOT NULL CHECK (max_wall_minutes > 0),
+  max_idle_minutes INTEGER NOT NULL CHECK (max_idle_minutes > 0),
+  max_model_calls INTEGER NOT NULL CHECK (max_model_calls > 0),
+  task_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, task_id),
+  FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS task_runs (
+  run_id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  work_item_id TEXT,
+  base_sha TEXT NOT NULL,
+  target_ref TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN (
+    'QUEUED', 'CLAIMED', 'PREPARING', 'EXECUTING', 'GATE_RUNNING',
+    'REVIEWING', 'INTEGRATING', 'RETRY_QUEUED', 'BLOCKED_ON_DECISION',
+    'BLOCKED_ON_HUMAN', 'WAITING_QUOTA', 'RECOVERING', 'APPROVED',
+    'FAILED_TERMINAL', 'CANCELLED'
+  )),
+  fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+  repair_attempts_used INTEGER NOT NULL DEFAULT 0 CHECK (repair_attempts_used >= 0),
+  model_calls_used INTEGER NOT NULL DEFAULT 0 CHECK (model_calls_used >= 0),
+  estimated_cost_usd REAL NOT NULL DEFAULT 0 CHECK (estimated_cost_usd >= 0),
+  last_diff_hash TEXT,
+  last_failure_fingerprint TEXT,
+  last_gate_feedback TEXT,
+  snapshot_id TEXT,
+  briefing_hash TEXT,
+  worktree_path TEXT,
+  blocked_reason TEXT,
+  integrated_commit TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY (plan_id, task_id) REFERENCES tasks (plan_id, task_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_runs_state ON task_runs (state);
+CREATE INDEX IF NOT EXISTS idx_task_runs_plan_task ON task_runs (plan_id, task_id);
+
+CREATE TABLE IF NOT EXISTS leases (
+  run_id TEXT PRIMARY KEY,
+  holder_id TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+  acquired_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  attempt_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+  role TEXT NOT NULL CHECK (role IN ('maker', 'checker', 'architect')),
+  status TEXT NOT NULL CHECK (status IN ('RUNNING', 'COMPLETED', 'FAILED', 'NEEDS_DECISION', 'RECOVERED', 'CANCELLED')),
+  diff_hash TEXT,
+  failure_fingerprint TEXT,
+  counted_against_repair INTEGER NOT NULL DEFAULT 0 CHECK (counted_against_repair IN (0, 1)),
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts (run_id, attempt_number);
+
+CREATE TABLE IF NOT EXISTS executions (
+  execution_id TEXT PRIMARY KEY,
+  attempt_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT,
+  cli_version TEXT,
+  billing_mode TEXT NOT NULL DEFAULT 'subscription',
+  status TEXT NOT NULL CHECK (status IN ('SPAWNED', 'EXITED', 'TIMED_OUT', 'KILLED', 'INFRA_FAILURE', 'RECOVERED')),
+  pid INTEGER,
+  pgid INTEGER,
+  proc_start_time TEXT,
+  exit_code INTEGER,
+  signal TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+  output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+  cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
+  duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+  stdout_path TEXT,
+  stderr_path TEXT,
+  summary TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  FOREIGN KEY (attempt_id) REFERENCES attempts (attempt_id) ON DELETE CASCADE,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_executions_status ON executions (status);
+CREATE INDEX IF NOT EXISTS idx_executions_run ON executions (run_id);
+
+CREATE TABLE IF NOT EXISTS gate_runs (
+  gate_run_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  execution_id TEXT,
+  gate_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'errored', 'skipped')),
+  exit_code INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+  config_sha TEXT,
+  failure_fingerprint TEXT,
+  output_redacted TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE,
+  FOREIGN KEY (attempt_id) REFERENCES attempts (attempt_id) ON DELETE CASCADE,
+  FOREIGN KEY (execution_id) REFERENCES executions (execution_id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gate_runs_run ON gate_runs (run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reviews (
+  review_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  execution_id TEXT,
+  checker_provider TEXT NOT NULL,
+  checker_model TEXT,
+  verdict TEXT NOT NULL CHECK (verdict IN ('APPROVED', 'REJECTED_WITH_EVIDENCE', 'CONCERNS', 'UNAVAILABLE')),
+  scope_compliant INTEGER NOT NULL CHECK (scope_compliant IN (0, 1)),
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  concerns_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE,
+  FOREIGN KEY (attempt_id) REFERENCES attempts (attempt_id) ON DELETE CASCADE,
+  FOREIGN KEY (execution_id) REFERENCES executions (execution_id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  decision_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  execution_id TEXT,
+  challenge_id TEXT NOT NULL UNIQUE,
+  target_type TEXT NOT NULL CHECK (target_type IN ('plan', 'decision', 'quarantine')),
+  content_hash TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  required_channel TEXT NOT NULL CHECK (required_channel IN ('telegram', 'interactive_verified')),
+  risk_level INTEGER NOT NULL CHECK (risk_level BETWEEN 0 AND 3),
+  status TEXT NOT NULL CHECK (status IN ('OPEN', 'APPROVED', 'DENIED', 'EXPIRED')),
+  question_json TEXT NOT NULL,
+  chosen_option_id TEXT,
+  answered_by TEXT,
+  human_message_id TEXT,
+  scope TEXT NOT NULL DEFAULT 'work_item' CHECK (scope IN ('work_item', 'project', 'org')),
+  reusable INTEGER NOT NULL DEFAULT 0 CHECK (reusable IN (0, 1)),
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS integration_intents (
+  integration_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+  target_ref TEXT NOT NULL,
+  expected_head TEXT NOT NULL,
+  ref_existed INTEGER NOT NULL DEFAULT 0 CHECK (ref_existed IN (0, 1)),
+  candidate_commit TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING', 'COMMITTED', 'ABORTED', 'CONFLICT')),
+  error_detail TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE,
+  FOREIGN KEY (attempt_id) REFERENCES attempts (attempt_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_intents_status ON integration_intents (status);
+CREATE INDEX IF NOT EXISTS idx_integration_intents_run ON integration_intents (run_id);
+
+CREATE TABLE IF NOT EXISTS provider_health (
+  provider TEXT PRIMARY KEY,
+  status TEXT NOT NULL CHECK (status IN ('HEALTHY', 'COOLDOWN', 'DISABLED')),
+  consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+  last_error_kind TEXT,
+  last_error_at TEXT,
+  resume_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  stream TEXT NOT NULL,
+  stream_seq INTEGER NOT NULL CHECK (stream_seq >= 1),
+  run_id TEXT,
+  event_type TEXT NOT NULL,
+  fencing_token INTEGER,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (stream, stream_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_run ON events (run_id, seq);
+
+CREATE TABLE IF NOT EXISTS outbox (
+  outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  stream TEXT NOT NULL,
+  stream_seq INTEGER NOT NULL CHECK (stream_seq >= 1),
+  event_type TEXT NOT NULL,
+  envelope_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'DELIVERED', 'FAILED')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_retry_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox (status, next_retry_at);
+`;
+
+export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    name: '001_initial_schema',
+    sql: MIGRATION_001_SQL,
+  },
+];
+
+export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const appliedRows = db
+    .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
+    .all() as Array<{ readonly version: number }>;
+  const applied = new Set(appliedRows.map((row) => row.version));
+
+  const newlyApplied: number[] = [];
+  const insertMigration = db.prepare(
+    'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+  );
+
+  for (const migration of ORCHESTRATOR_MIGRATIONS) {
+    if (applied.has(migration.version)) {
+      continue;
+    }
+    const applyTx = db.transaction(() => {
+      db.exec(migration.sql);
+      insertMigration.run(migration.version, migration.name, new Date().toISOString());
+    });
+    applyTx();
+    newlyApplied.push(migration.version);
+  }
+
+  return newlyApplied;
+}

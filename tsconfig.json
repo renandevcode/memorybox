@@ -24,6 +24,21 @@
     },
     {
       "path": "./packages/sync-hub"
+    },
+    {
+      "path": "./packages/orch-core"
+    },
+    {
+      "path": "./packages/orch-persistence"
+    },
+    {
+      "path": "./packages/orch-runtime"
+    },
+    {
+      "path": "./packages/orch-adapters"
+    },
+    {
+      "path": "./packages/orch-cli"
     }
   ]
 }

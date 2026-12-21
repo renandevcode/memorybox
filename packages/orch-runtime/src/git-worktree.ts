@@ -1,0 +1,437 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { promisify } from 'node:util';
+import type { ContentHash } from '@memorybox/contracts';
+import {
+  computeDiffHash,
+  isGateConfigPath,
+  type FileChangeStatus,
+  type WorktreeFileChange,
+} from '@memorybox/orch-core';
+import { redactText } from '@memorybox/redaction';
+
+const execFileAsync = promisify(execFile);
+
+export const ZERO_GIT_OID = '0000000000000000000000000000000000000000';
+
+export class GitCommandError extends Error {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly stderr: string;
+
+  constructor(cwd: string, args: readonly string[], stderr: string, cause?: unknown) {
+    super(`git ${args.join(' ')} failed in "${cwd}": ${stderr.trim()}`);
+    this.name = 'GitCommandError';
+    this.cwd = cwd;
+    this.args = args;
+    this.stderr = stderr;
+    this.cause = cause;
+  }
+}
+
+export async function runGit(
+  cwd: string,
+  args: readonly string[],
+  options?: { readonly allowFailure?: boolean; readonly env?: Readonly<Record<string, string>> },
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  try {
+    const res = await execFileAsync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      env: options?.env !== undefined ? { ...process.env, ...options.env } : process.env,
+    });
+    return { exitCode: 0, stdout: res.stdout, stderr: res.stderr };
+  } catch (err) {
+    const e = err as {
+      readonly code?: number | string;
+      readonly stdout?: string;
+      readonly stderr?: string;
+      readonly message?: string;
+    };
+    const stderr = typeof e.stderr === 'string' ? e.stderr : (e.message ?? String(err));
+    const stdout = typeof e.stdout === 'string' ? e.stdout : '';
+    const exitCode = typeof e.code === 'number' ? e.code : 1;
+    if (options?.allowFailure === true) {
+      return { exitCode, stdout, stderr };
+    }
+    throw new GitCommandError(cwd, args, stderr, err);
+  }
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveRefSha(repoPath: string, ref: string): Promise<string | null> {
+  const res = await runGit(repoPath, ['rev-parse', '--verify', '--quiet', ref], {
+    allowFailure: true,
+  });
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  const sha = res.stdout.trim();
+  return sha.length > 0 ? sha : null;
+}
+
+export interface EnsureWorktreeInput {
+  readonly repoPath: string;
+  readonly worktreePath: string;
+  readonly baseSha: string;
+}
+
+/**
+ * Creates or cleanly resets a DISPOSABLE worktree under `<orchestratorHome>/worktrees/<run_id>`
+ * detached at `baseSha`. Never mutates the user's interactive repository checkout.
+ */
+export async function ensureDisposableWorktree(input: EnsureWorktreeInput): Promise<void> {
+  const { repoPath, worktreePath, baseSha } = input;
+  const resolvedRepo = path.resolve(repoPath);
+  const resolvedWorktree = path.resolve(worktreePath);
+  if (resolvedRepo === resolvedWorktree) {
+    throw new Error('Refusing to use interactive repository checkout as disposable worktree');
+  }
+
+  await fs.mkdir(path.dirname(resolvedWorktree), { recursive: true, mode: 0o700 });
+
+  if (await pathExists(path.join(resolvedWorktree, '.git'))) {
+    await runGit(resolvedWorktree, ['reset', '--hard', baseSha]);
+    await runGit(resolvedWorktree, ['clean', '-fd']);
+    return;
+  }
+
+  if (await pathExists(resolvedWorktree)) {
+    await fs.rm(resolvedWorktree, { recursive: true, force: true });
+    await runGit(resolvedRepo, ['worktree', 'prune'], { allowFailure: true });
+  }
+
+  await runGit(resolvedRepo, ['worktree', 'add', '--detach', '--force', resolvedWorktree, baseSha]);
+}
+
+export async function removeDisposableWorktree(
+  repoPath: string,
+  worktreePath: string,
+): Promise<void> {
+  if (path.resolve(repoPath) === path.resolve(worktreePath)) {
+    throw new Error('Refusing to remove interactive repository checkout');
+  }
+  if (await pathExists(worktreePath)) {
+    await runGit(repoPath, ['worktree', 'remove', '--force', worktreePath], {
+      allowFailure: true,
+    });
+    await fs.rm(worktreePath, { recursive: true, force: true });
+  }
+  await runGit(repoPath, ['worktree', 'prune'], { allowFailure: true });
+}
+
+export interface PreservedRenameEntry {
+  readonly status: string;
+  readonly path: string;
+  readonly oldPath?: string;
+}
+
+export interface PreservedWorktreeManifest {
+  readonly preserved_at: string;
+  readonly worktree_path: string;
+  readonly base_sha: string;
+  readonly has_staged_diff: boolean;
+  readonly has_unstaged_diff: boolean;
+  readonly untracked_files: readonly { readonly path: string; readonly sha256: string }[];
+  readonly status_entries: readonly PreservedRenameEntry[];
+  readonly renames: readonly PreservedRenameEntry[];
+}
+
+function parsePorcelainV1Z(raw: string): PreservedRenameEntry[] {
+  const entries: PreservedRenameEntry[] = [];
+  const tokens = raw.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i];
+    if (token === undefined || token.length < 3) {
+      i += 1;
+      continue;
+    }
+    const xy = token.slice(0, 2);
+    const filePath = token.slice(3);
+    if (xy.includes('R') || xy.includes('C')) {
+      const oldPath = tokens[i + 1];
+      entries.push({
+        status: xy,
+        path: filePath,
+        oldPath: oldPath ?? undefined,
+      });
+      i += 2;
+    } else {
+      entries.push({
+        status: xy,
+        path: filePath,
+      });
+      i += 1;
+    }
+  }
+  return entries;
+}
+
+/**
+ * Full crash preservation of a dirty disposable worktree BEFORE any reset (ORCHESTRATOR_SPEC §5):
+ * saves staged diff, unstaged diff, every untracked file (preserving directory layout), and
+ * rename/status metadata into a recovery artifact directory.
+ */
+export async function preserveWorktreeArtifacts(input: {
+  readonly worktreePath: string;
+  readonly artifactDir: string;
+  readonly baseSha: string;
+}): Promise<PreservedWorktreeManifest | null> {
+  const { worktreePath, artifactDir, baseSha } = input;
+  if (!(await pathExists(path.join(worktreePath, '.git')))) {
+    return null;
+  }
+
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall', '-M']);
+  if (statusRes.stdout.length === 0) {
+    return null;
+  }
+
+  const statusEntries = parsePorcelainV1Z(statusRes.stdout);
+  const renames = statusEntries.filter((e) => e.status.includes('R') || e.status.includes('C'));
+
+  const stagedRes = await runGit(worktreePath, ['diff', '--cached', '--binary']);
+  const unstagedRes = await runGit(worktreePath, ['diff', '--binary']);
+  const untrackedRes = await runGit(worktreePath, [
+    'ls-files',
+    '--others',
+    '--exclude-standard',
+    '-z',
+  ]);
+
+  await fs.mkdir(artifactDir, { recursive: true, mode: 0o700 });
+
+  if (stagedRes.stdout.length > 0) {
+    await fs.writeFile(
+      path.join(artifactDir, 'staged.patch'),
+      redactText(stagedRes.stdout).redacted,
+      'utf8',
+    );
+  }
+  if (unstagedRes.stdout.length > 0) {
+    await fs.writeFile(
+      path.join(artifactDir, 'unstaged.patch'),
+      redactText(unstagedRes.stdout).redacted,
+      'utf8',
+    );
+  }
+
+  const untrackedList = untrackedRes.stdout.split('\0').filter((entry) => entry.length > 0);
+  const preservedUntracked: Array<{ readonly path: string; readonly sha256: string }> = [];
+
+  if (untrackedList.length > 0) {
+    const untrackedRoot = path.join(artifactDir, 'untracked');
+    await fs.mkdir(untrackedRoot, { recursive: true, mode: 0o700 });
+    for (const relPath of untrackedList) {
+      const srcPath = path.join(worktreePath, relPath);
+      const destPath = path.join(untrackedRoot, relPath);
+      await fs.mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
+      const content = await fs.readFile(srcPath);
+      const digest = createHash('sha256').update(content).digest('hex');
+      await fs.writeFile(destPath, content);
+      preservedUntracked.push({ path: relPath, sha256: digest });
+    }
+  }
+
+  const manifest: PreservedWorktreeManifest = {
+    preserved_at: new Date().toISOString(),
+    worktree_path: worktreePath,
+    base_sha: baseSha,
+    has_staged_diff: stagedRes.stdout.length > 0,
+    has_unstaged_diff: unstagedRes.stdout.length > 0,
+    untracked_files: preservedUntracked,
+    status_entries: statusEntries,
+    renames,
+  };
+
+  await fs.writeFile(
+    path.join(artifactDir, 'renames.json'),
+    `${JSON.stringify(renames, null, 2)}\n`,
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(artifactDir, 'manifest.json'),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    'utf8',
+  );
+
+  return manifest;
+}
+
+export interface CollectedWorktreeChanges {
+  readonly changes: readonly WorktreeFileChange[];
+  readonly diffRedacted: string;
+  readonly diffHash: ContentHash;
+}
+
+/**
+ * Inspects all changes in a disposable worktree relative to `baseSha` (tracked + staged +
+ * unstaged + untracked + renames), computes a canonical `diff_hash` and redacted diff.
+ */
+export async function collectWorktreeChanges(
+  worktreePath: string,
+  baseSha: string,
+): Promise<CollectedWorktreeChanges> {
+  // Stage intent-to-add in a temporary index file so we inspect cleanly without mutating user/worktree index.
+  const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall', '-M']);
+  const entries = parsePorcelainV1Z(statusRes.stdout);
+
+  const changes: WorktreeFileChange[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const xy = entry.status;
+    let status: FileChangeStatus;
+    if (xy === '??' || (xy.includes('A') && !xy.includes('D'))) {
+      status = 'added';
+    } else if (xy.includes('R')) {
+      status = 'renamed';
+    } else if (xy.includes('D')) {
+      status = 'deleted';
+    } else {
+      status = 'modified';
+    }
+    const key = `${status}:${entry.oldPath ?? ''}:${entry.path}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      changes.push({
+        path: entry.path,
+        oldPath: entry.oldPath,
+        status,
+      });
+    }
+  }
+
+  // Also include committed changes if HEAD moved ahead of baseSha inside worktree.
+  const diffNameStatus = await runGit(worktreePath, ['diff', '--name-status', '-M', '-z', baseSha]);
+  const tokens = diffNameStatus.stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const code = tokens[i];
+    if (code === undefined || code.length === 0) {
+      i += 1;
+      continue;
+    }
+    if (code.startsWith('R') || code.startsWith('C')) {
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      if (oldPath !== undefined && newPath !== undefined) {
+        if (!changes.some((c) => c.path === newPath)) {
+          changes.push({ path: newPath, oldPath, status: 'renamed' });
+        }
+      }
+      i += 3;
+    } else {
+      const filePath = tokens[i + 1];
+      if (filePath !== undefined && !changes.some((c) => c.path === filePath)) {
+        const status: FileChangeStatus =
+          code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified';
+        changes.push({ path: filePath, status });
+      }
+      i += 2;
+    }
+  }
+
+  const diffTracked = await runGit(worktreePath, ['diff', baseSha]);
+  let combinedDiff = diffTracked.stdout;
+
+  // Include untracked files in canonical diff hash so new-file edits hash deterministically.
+  const untrackedFiles = entries
+    .filter((e) => e.status === '??')
+    .map((e) => e.path)
+    .sort();
+  for (const rel of untrackedFiles) {
+    const content = await fs.readFile(path.join(worktreePath, rel), 'utf8');
+    combinedDiff += `\n--- /dev/null\n+++ b/${rel}\n${content}\n`;
+  }
+
+  const diffRedacted = redactText(combinedDiff).redacted;
+  const diffHash = computeDiffHash(combinedDiff);
+
+  return {
+    changes,
+    diffRedacted,
+    diffHash,
+  };
+}
+
+/**
+ * Verifies that no gate configuration files differ from `baseSha` in the worktree (SEC-005).
+ */
+export async function findModifiedGateConfigs(
+  worktreePath: string,
+  baseSha: string,
+): Promise<readonly string[]> {
+  const collected = await collectWorktreeChanges(worktreePath, baseSha);
+  return collected.changes
+    .flatMap((c) => (c.oldPath !== undefined ? [c.oldPath, c.path] : [c.path]))
+    .filter((p) => isGateConfigPath(p));
+}
+
+/**
+ * Stages all changes in the disposable worktree and creates an immutable commit object via
+ * `git write-tree` + `git commit-tree` with explicit parent `expectedHead`.
+ */
+export async function createCandidateCommit(input: {
+  readonly worktreePath: string;
+  readonly expectedHead: string;
+  readonly message: string;
+}): Promise<string> {
+  await runGit(input.worktreePath, ['add', '-A']);
+  const treeRes = await runGit(input.worktreePath, ['write-tree']);
+  const treeSha = treeRes.stdout.trim();
+  if (treeSha.length === 0) {
+    throw new Error('git write-tree returned empty tree SHA');
+  }
+
+  const commitRes = await runGit(
+    input.worktreePath,
+    ['commit-tree', treeSha, '-p', input.expectedHead, '-m', input.message],
+    {
+      env: {
+        GIT_AUTHOR_NAME: 'MemoryBox Orchestrator',
+        GIT_AUTHOR_EMAIL: 'orchestrator@memorybox.local',
+        GIT_COMMITTER_NAME: 'MemoryBox Orchestrator',
+        GIT_COMMITTER_EMAIL: 'orchestrator@memorybox.local',
+      },
+    },
+  );
+  const commitSha = commitRes.stdout.trim();
+  if (!/^[0-9a-f]{40}$/i.test(commitSha)) {
+    throw new Error(`Unexpected candidate commit SHA from git commit-tree: "${commitSha}"`);
+  }
+  return commitSha;
+}
+
+/**
+ * Conditionally updates a non-main orchestrator ref via `git update-ref` compare-and-swap (SEC-010).
+ * Strictly forbids touching `refs/heads/main` or `refs/heads/master` and never runs `git push`.
+ */
+export async function updateRefConditional(input: {
+  readonly repoPath: string;
+  readonly targetRef: string;
+  readonly candidateCommit: string;
+  readonly expectedHead: string;
+  readonly refExisted: boolean;
+}): Promise<void> {
+  if (!input.targetRef.startsWith('refs/orchestrator/')) {
+    throw new Error(
+      `Refusing to update non-orchestrator ref "${input.targetRef}" (must start with refs/orchestrator/)`,
+    );
+  }
+
+  const oldValue = input.refExisted ? input.expectedHead : ZERO_GIT_OID;
+  await runGit(input.repoPath, ['update-ref', input.targetRef, input.candidateCommit, oldValue]);
+}

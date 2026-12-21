@@ -1,0 +1,29 @@
+{
+  "name": "@memorybox/orch-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "orch": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit"
+  },
+  "dependencies": {
+    "@memorybox/contracts": "workspace:*",
+    "@memorybox/orch-adapters": "workspace:*",
+    "@memorybox/orch-core": "workspace:*",
+    "@memorybox/orch-persistence": "workspace:*",
+    "@memorybox/orch-runtime": "workspace:*",
+    "yaml": "^2.7.0"
+  }
+}

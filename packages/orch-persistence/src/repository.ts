@@ -1,0 +1,1367 @@
+import type BetterSqlite3 from 'better-sqlite3';
+import {
+  OutboxEventEnvelopeSchema,
+  type ContentHash,
+  type GateStatus,
+  type OutboxEventEnvelope,
+  type PlanSpec,
+  type PlanTask,
+} from '@memorybox/contracts';
+import {
+  assertValidTaskRunTransition,
+  generateEntityId,
+  generateUlid,
+  type StateTransitionOptions,
+  type TaskRiskAssessment,
+  type TaskRunState,
+} from '@memorybox/orch-core';
+
+export class StaleFencingTokenError extends Error {
+  readonly runId: string;
+  readonly expectedToken: number;
+  readonly actualToken: number;
+
+  constructor(runId: string, expectedToken: number, actualToken: number) {
+    super(
+      `Stale fencing_token for run "${runId}": expected ${expectedToken}, current is ${actualToken} (SEC-010)`,
+    );
+    this.name = 'StaleFencingTokenError';
+    this.runId = runId;
+    this.expectedToken = expectedToken;
+    this.actualToken = actualToken;
+  }
+}
+
+export class EntityNotFoundError extends Error {
+  constructor(entity: string, id: string) {
+    super(`${entity} not found: "${id}"`);
+    this.name = 'EntityNotFoundError';
+  }
+}
+
+export interface PlanRecord {
+  readonly plan_id: string;
+  readonly version: number;
+  readonly work_item_id: string | null;
+  readonly repo_path: string;
+  readonly base_ref: string;
+  readonly base_sha: string;
+  readonly spec_hash: string;
+  readonly spec_json: string;
+  readonly status: 'IMPORTED' | 'APPROVED' | 'RUNNING' | 'COMPLETED' | 'CANCELLED';
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface TaskRecord {
+  readonly plan_id: string;
+  readonly task_id: string;
+  readonly title: string;
+  readonly objective: string;
+  readonly depends_on_json: string;
+  readonly touches_paths_json: string;
+  readonly forbidden_paths_json: string;
+  readonly acceptance_json: string;
+  readonly authorized_effects_json: string;
+  readonly derived_risk_level: number;
+  readonly effective_risk_level: number;
+  readonly max_repair_attempts: number;
+  readonly max_wall_minutes: number;
+  readonly max_idle_minutes: number;
+  readonly max_model_calls: number;
+  readonly task_json: string;
+  readonly created_at: string;
+}
+
+export interface TaskRunRecord {
+  readonly run_id: string;
+  readonly plan_id: string;
+  readonly task_id: string;
+  readonly work_item_id: string | null;
+  readonly base_sha: string;
+  readonly target_ref: string;
+  readonly state: TaskRunState;
+  readonly fencing_token: number;
+  readonly repair_attempts_used: number;
+  readonly model_calls_used: number;
+  readonly estimated_cost_usd: number;
+  readonly last_diff_hash: string | null;
+  readonly last_failure_fingerprint: string | null;
+  readonly last_gate_feedback: string | null;
+  readonly snapshot_id: string | null;
+  readonly briefing_hash: string | null;
+  readonly worktree_path: string | null;
+  readonly blocked_reason: string | null;
+  readonly integrated_commit: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly completed_at: string | null;
+}
+
+export interface LeaseRecord {
+  readonly run_id: string;
+  readonly holder_id: string;
+  readonly fencing_token: number;
+  readonly acquired_at: string;
+  readonly heartbeat_at: string;
+  readonly expires_at: string;
+}
+
+export type AttemptRole = 'maker' | 'checker' | 'architect';
+export type AttemptStatus =
+  'RUNNING' | 'COMPLETED' | 'FAILED' | 'NEEDS_DECISION' | 'RECOVERED' | 'CANCELLED';
+
+export interface AttemptRecord {
+  readonly attempt_id: string;
+  readonly run_id: string;
+  readonly attempt_number: number;
+  readonly role: AttemptRole;
+  readonly status: AttemptStatus;
+  readonly diff_hash: string | null;
+  readonly failure_fingerprint: string | null;
+  readonly counted_against_repair: number;
+  readonly started_at: string;
+  readonly finished_at: string | null;
+}
+
+export type ExecutionStatus =
+  'SPAWNED' | 'EXITED' | 'TIMED_OUT' | 'KILLED' | 'INFRA_FAILURE' | 'RECOVERED';
+
+export interface ExecutionRecord {
+  readonly execution_id: string;
+  readonly attempt_id: string;
+  readonly run_id: string;
+  readonly provider: string;
+  readonly model: string | null;
+  readonly cli_version: string | null;
+  readonly billing_mode: string;
+  readonly status: ExecutionStatus;
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly proc_start_time: string | null;
+  readonly exit_code: number | null;
+  readonly signal: string | null;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cost_usd: number;
+  readonly duration_ms: number;
+  readonly stdout_path: string | null;
+  readonly stderr_path: string | null;
+  readonly summary: string | null;
+  readonly started_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface GateRunRecord {
+  readonly gate_run_id: string;
+  readonly run_id: string;
+  readonly attempt_id: string;
+  readonly execution_id: string | null;
+  readonly gate_id: string;
+  readonly status: GateStatus;
+  readonly exit_code: number;
+  readonly duration_ms: number;
+  readonly config_sha: string | null;
+  readonly failure_fingerprint: string | null;
+  readonly output_redacted: string;
+  readonly created_at: string;
+}
+
+export type IntegrationIntentStatus = 'PENDING' | 'COMMITTED' | 'ABORTED' | 'CONFLICT';
+
+export interface IntegrationIntentRecord {
+  readonly integration_id: string;
+  readonly run_id: string;
+  readonly attempt_id: string;
+  readonly fencing_token: number;
+  readonly target_ref: string;
+  readonly expected_head: string;
+  readonly ref_existed: number;
+  readonly candidate_commit: string;
+  readonly status: IntegrationIntentStatus;
+  readonly error_detail: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface ProviderHealthRecord {
+  readonly provider: string;
+  readonly status: 'HEALTHY' | 'COOLDOWN' | 'DISABLED';
+  readonly consecutive_failures: number;
+  readonly last_error_kind: string | null;
+  readonly last_error_at: string | null;
+  readonly resume_at: string | null;
+  readonly updated_at: string;
+}
+
+export interface EventRecord {
+  readonly seq: number;
+  readonly event_id: string;
+  readonly stream: string;
+  readonly stream_seq: number;
+  readonly run_id: string | null;
+  readonly event_type: string;
+  readonly fencing_token: number | null;
+  readonly payload_json: string;
+  readonly created_at: string;
+}
+
+export interface OutboxRecord {
+  readonly outbox_id: number;
+  readonly event_id: string;
+  readonly stream: string;
+  readonly stream_seq: number;
+  readonly event_type: string;
+  readonly envelope_json: string;
+  readonly status: 'PENDING' | 'DELIVERED' | 'FAILED';
+  readonly attempts: number;
+  readonly next_retry_at: string | null;
+  readonly last_error: string | null;
+  readonly created_at: string;
+  readonly delivered_at: string | null;
+}
+
+export interface ImportPlanResult {
+  readonly plan: PlanRecord;
+  readonly runs: readonly TaskRunRecord[];
+  readonly alreadyImported: boolean;
+}
+
+export interface TransitionTaskRunInput {
+  readonly runId: string;
+  readonly toState: TaskRunState;
+  readonly expectedFencingToken?: number;
+  readonly transitionOptions?: StateTransitionOptions;
+  readonly eventType: string;
+  readonly eventPayload?: Readonly<Record<string, unknown>>;
+  readonly outboxEnvelope?: OutboxEventEnvelope;
+  readonly updates?: {
+    readonly base_sha?: string;
+    readonly repair_attempts_used?: number;
+    readonly model_calls_used?: number;
+    readonly estimated_cost_usd?: number;
+    readonly last_diff_hash?: string | null;
+    readonly last_failure_fingerprint?: string | null;
+    readonly last_gate_feedback?: string | null;
+    readonly snapshot_id?: string | null;
+    readonly briefing_hash?: string | null;
+    readonly worktree_path?: string | null;
+    readonly blocked_reason?: string | null;
+    readonly integrated_commit?: string | null;
+    readonly completed_at?: string | null;
+  };
+}
+
+export function buildTargetRef(planId: string, taskId: string): string {
+  const safePlan = planId.replace(/[^A-Za-z0-9._-]/g, '_');
+  const safeTask = taskId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return `refs/orchestrator/plans/${safePlan}/${safeTask}`;
+}
+
+export class OrchestratorRepository {
+  readonly db: BetterSqlite3.Database;
+
+  constructor(db: BetterSqlite3.Database) {
+    this.db = db;
+  }
+
+  private nextStreamSeq(stream: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(stream_seq), 0) AS max_seq FROM events WHERE stream = ?')
+      .get(stream) as { readonly max_seq: number };
+    return row.max_seq + 1;
+  }
+
+  private allocateFencingToken(): number {
+    this.db
+      .prepare(
+        `UPDATE fencing_sequences
+         SET current_value = current_value + 1
+         WHERE seq_name = 'global_fencing_token'`,
+      )
+      .run();
+    const row = this.db
+      .prepare(
+        `SELECT current_value FROM fencing_sequences WHERE seq_name = 'global_fencing_token'`,
+      )
+      .get() as { readonly current_value: number };
+    return row.current_value;
+  }
+
+  private appendEventInternal(input: {
+    readonly eventId?: string;
+    readonly stream: string;
+    readonly runId: string | null;
+    readonly eventType: string;
+    readonly fencingToken: number | null;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly createdAt: string;
+  }): { readonly eventId: string; readonly streamSeq: number } {
+    const eventId = input.eventId ?? generateUlid();
+    const streamSeq = this.nextStreamSeq(input.stream);
+    this.db
+      .prepare(
+        `INSERT INTO events (
+          event_id, stream, stream_seq, run_id, event_type, fencing_token, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        eventId,
+        input.stream,
+        streamSeq,
+        input.runId,
+        input.eventType,
+        input.fencingToken,
+        JSON.stringify(input.payload),
+        input.createdAt,
+      );
+    return { eventId, streamSeq };
+  }
+
+  private appendOutboxInternal(envelope: OutboxEventEnvelope, createdAt: string): void {
+    const validated = OutboxEventEnvelopeSchema.parse(envelope);
+    this.db
+      .prepare(
+        `INSERT INTO outbox (
+          event_id, stream, stream_seq, event_type, envelope_json, status, attempts, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?)`,
+      )
+      .run(
+        validated.event_id,
+        validated.stream,
+        validated.seq,
+        validated.event_type,
+        JSON.stringify(validated),
+        createdAt,
+      );
+  }
+
+  /**
+   * Computes the next valid `seq` for a stream so callers constructing an `OutboxEventEnvelope`
+   * can align it with the stream's monotonic sequence.
+   */
+  peekNextStreamSeq(stream: string): number {
+    return this.nextStreamSeq(stream);
+  }
+
+  importPlan(
+    plan: PlanSpec,
+    specHash: ContentHash,
+    taskRisks: readonly TaskRiskAssessment[],
+  ): ImportPlanResult {
+    const tx = this.db.transaction((): ImportPlanResult => {
+      const existingByHash = this.db
+        .prepare('SELECT * FROM plans WHERE spec_hash = ?')
+        .get(specHash) as PlanRecord | undefined;
+
+      if (existingByHash !== undefined) {
+        const existingRuns = this.listTaskRuns(existingByHash.plan_id);
+        return {
+          plan: existingByHash,
+          runs: existingRuns,
+          alreadyImported: true,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const riskMap = new Map(taskRisks.map((r) => [r.task_id, r]));
+
+      this.db
+        .prepare(
+          `INSERT INTO plans (
+            plan_id, version, work_item_id, repo_path, base_ref, base_sha,
+            spec_hash, spec_json, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IMPORTED', ?, ?)`,
+        )
+        .run(
+          plan.plan_id,
+          plan.version,
+          plan.work_item_id ?? null,
+          plan.repo_path,
+          plan.base_ref,
+          plan.base_sha,
+          specHash,
+          JSON.stringify(plan),
+          now,
+          now,
+        );
+
+      const insertTask = this.db.prepare(
+        `INSERT INTO tasks (
+          plan_id, task_id, title, objective, depends_on_json, touches_paths_json,
+          forbidden_paths_json, acceptance_json, authorized_effects_json,
+          derived_risk_level, effective_risk_level, max_repair_attempts,
+          max_wall_minutes, max_idle_minutes, max_model_calls, task_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      const insertRun = this.db.prepare(
+        `INSERT INTO task_runs (
+          run_id, plan_id, task_id, work_item_id, base_sha, target_ref, state,
+          fencing_token, repair_attempts_used, model_calls_used, estimated_cost_usd,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', 0, 0, 0, 0, ?, ?)`,
+      );
+
+      const createdRunIds: string[] = [];
+      for (const task of plan.tasks) {
+        const risk = riskMap.get(task.id);
+        insertTask.run(
+          plan.plan_id,
+          task.id,
+          task.title,
+          task.objective,
+          JSON.stringify(task.depends_on),
+          JSON.stringify(task.touches_paths),
+          JSON.stringify(task.forbidden_paths),
+          JSON.stringify(task.acceptance),
+          JSON.stringify(task.authorized_effects),
+          risk?.derived_risk_level ?? 1,
+          risk?.effective_risk_level ?? 1,
+          task.max_repair_attempts,
+          task.max_wall_minutes,
+          task.max_idle_minutes,
+          task.max_model_calls,
+          JSON.stringify(task),
+          now,
+        );
+
+        const runId = generateEntityId('run');
+        const targetRef = buildTargetRef(plan.plan_id, task.id);
+        insertRun.run(
+          runId,
+          plan.plan_id,
+          task.id,
+          plan.work_item_id ?? null,
+          plan.base_sha,
+          targetRef,
+          now,
+          now,
+        );
+        createdRunIds.push(runId);
+
+        this.appendEventInternal({
+          stream: `run:${runId}`,
+          runId,
+          eventType: 'run.queued',
+          fencingToken: 0,
+          payload: {
+            plan_id: plan.plan_id,
+            task_id: task.id,
+            base_sha: plan.base_sha,
+            target_ref: targetRef,
+          },
+          createdAt: now,
+        });
+      }
+
+      const planRow = this.getPlan(plan.plan_id);
+      if (planRow === null) {
+        throw new EntityNotFoundError('Plan', plan.plan_id);
+      }
+      const runs = createdRunIds.map((id) => {
+        const run = this.getTaskRun(id);
+        if (run === null) throw new EntityNotFoundError('TaskRun', id);
+        return run;
+      });
+
+      return {
+        plan: planRow,
+        runs,
+        alreadyImported: false,
+      };
+    });
+
+    return tx();
+  }
+
+  getPlan(planId: string): PlanRecord | null {
+    const row = this.db.prepare('SELECT * FROM plans WHERE plan_id = ?').get(planId) as
+      PlanRecord | undefined;
+    return row ?? null;
+  }
+
+  listPlans(): PlanRecord[] {
+    return this.db.prepare('SELECT * FROM plans ORDER BY created_at DESC').all() as PlanRecord[];
+  }
+
+  getPlanSpec(planId: string): PlanSpec {
+    const row = this.getPlan(planId);
+    if (row === null) {
+      throw new EntityNotFoundError('Plan', planId);
+    }
+    return JSON.parse(row.spec_json) as PlanSpec;
+  }
+
+  getTask(planId: string, taskId: string): TaskRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM tasks WHERE plan_id = ? AND task_id = ?')
+      .get(planId, taskId) as TaskRecord | undefined;
+    return row ?? null;
+  }
+
+  getPlanTask(planId: string, taskId: string): PlanTask {
+    const row = this.getTask(planId, taskId);
+    if (row === null) {
+      throw new EntityNotFoundError('Task', `${planId}:${taskId}`);
+    }
+    return JSON.parse(row.task_json) as PlanTask;
+  }
+
+  getTaskRun(runId: string): TaskRunRecord | null {
+    const row = this.db.prepare('SELECT * FROM task_runs WHERE run_id = ?').get(runId) as
+      TaskRunRecord | undefined;
+    return row ?? null;
+  }
+
+  listTaskRuns(planId?: string): TaskRunRecord[] {
+    if (planId !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM task_runs WHERE plan_id = ? ORDER BY created_at ASC, rowid ASC')
+        .all(planId) as TaskRunRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM task_runs ORDER BY created_at ASC, rowid ASC')
+      .all() as TaskRunRecord[];
+  }
+
+  listActiveTaskRuns(planId?: string): TaskRunRecord[] {
+    const statesSql = `'CLAIMED', 'PREPARING', 'EXECUTING', 'GATE_RUNNING', 'REVIEWING', 'INTEGRATING', 'RECOVERING'`;
+    if (planId !== undefined) {
+      return this.db
+        .prepare(
+          `SELECT * FROM task_runs WHERE plan_id = ? AND state IN (${statesSql}) ORDER BY rowid ASC`,
+        )
+        .all(planId) as TaskRunRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM task_runs WHERE state IN (${statesSql}) ORDER BY rowid ASC`)
+      .all() as TaskRunRecord[];
+  }
+
+  /**
+   * Acquires an exclusive execution lease on a `QUEUED` or `RETRY_QUEUED` TaskRun, allocating
+   * a strictly monotonic `fencing_token` and transitioning the run to `CLAIMED` atomically.
+   */
+  acquireLease(input: {
+    readonly runId: string;
+    readonly holderId: string;
+    readonly ttlMs?: number;
+    readonly outboxEnvelope?: OutboxEventEnvelope;
+  }): { readonly run: TaskRunRecord; readonly lease: LeaseRecord } {
+    const ttlMs = input.ttlMs ?? 60_000;
+    const tx = this.db.transaction(() => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      assertValidTaskRunTransition(current.state, 'CLAIMED');
+
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + ttlMs).toISOString();
+      const token = this.allocateFencingToken();
+
+      this.db
+        .prepare(
+          `INSERT INTO leases (run_id, holder_id, fencing_token, acquired_at, heartbeat_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET
+             holder_id = excluded.holder_id,
+             fencing_token = excluded.fencing_token,
+             acquired_at = excluded.acquired_at,
+             heartbeat_at = excluded.heartbeat_at,
+             expires_at = excluded.expires_at`,
+        )
+        .run(input.runId, input.holderId, token, now, now, expiresAt);
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'CLAIMED', fencing_token = ?, updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(token, now, input.runId);
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'run.claimed',
+        fencingToken: token,
+        payload: {
+          from_state: current.state,
+          to_state: 'CLAIMED',
+          holder_id: input.holderId,
+          fencing_token: token,
+        },
+        createdAt: now,
+      });
+
+      if (input.outboxEnvelope !== undefined) {
+        this.appendOutboxInternal(input.outboxEnvelope, now);
+      }
+
+      const run = this.getTaskRun(input.runId);
+      const lease = this.getLease(input.runId);
+      if (run === null || lease === null) {
+        throw new Error(`Failed to read back claimed TaskRun "${input.runId}"`);
+      }
+      return { run, lease };
+    });
+
+    return tx();
+  }
+
+  getLease(runId: string): LeaseRecord | null {
+    const row = this.db.prepare('SELECT * FROM leases WHERE run_id = ?').get(runId) as
+      LeaseRecord | undefined;
+    return row ?? null;
+  }
+
+  renewLease(runId: string, fencingToken: number, ttlMs: number = 60_000): void {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const result = this.db
+      .prepare(
+        `UPDATE leases
+         SET heartbeat_at = ?, expires_at = ?
+         WHERE run_id = ? AND fencing_token = ?`,
+      )
+      .run(now, expiresAt, runId, fencingToken);
+    if (result.changes === 0) {
+      const current = this.getTaskRun(runId);
+      throw new StaleFencingTokenError(runId, fencingToken, current?.fencing_token ?? -1);
+    }
+  }
+
+  releaseLease(runId: string, fencingToken?: number): void {
+    if (fencingToken !== undefined) {
+      this.db
+        .prepare('DELETE FROM leases WHERE run_id = ? AND fencing_token = ?')
+        .run(runId, fencingToken);
+    } else {
+      this.db.prepare('DELETE FROM leases WHERE run_id = ?').run(runId);
+    }
+  }
+
+  verifyFencingToken(runId: string, expectedFencingToken: number): void {
+    const current = this.getTaskRun(runId);
+    if (current === null) {
+      throw new EntityNotFoundError('TaskRun', runId);
+    }
+    if (current.fencing_token !== expectedFencingToken) {
+      throw new StaleFencingTokenError(runId, expectedFencingToken, current.fencing_token);
+    }
+  }
+
+  /**
+   * Atomically transitions a TaskRun state, persists an append-only event in `events`, and
+   * optionally enqueues a validated `OutboxEventEnvelope` in `outbox` in ONE SQLite transaction
+   * (AGENTS.md §3 / SEC-010).
+   */
+  transitionTaskRun(input: TransitionTaskRunInput): TaskRunRecord {
+    const tx = this.db.transaction((): TaskRunRecord => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+
+      if (
+        input.expectedFencingToken !== undefined &&
+        current.fencing_token !== input.expectedFencingToken
+      ) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+
+      assertValidTaskRunTransition(current.state, input.toState, input.transitionOptions);
+
+      const now = new Date().toISOString();
+      const u = input.updates ?? {};
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = ?,
+               base_sha = ?,
+               repair_attempts_used = ?,
+               model_calls_used = ?,
+               estimated_cost_usd = ?,
+               last_diff_hash = ?,
+               last_failure_fingerprint = ?,
+               last_gate_feedback = ?,
+               snapshot_id = ?,
+               briefing_hash = ?,
+               worktree_path = ?,
+               blocked_reason = ?,
+               integrated_commit = ?,
+               updated_at = ?,
+               completed_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(
+          input.toState,
+          u.base_sha !== undefined ? u.base_sha : current.base_sha,
+          u.repair_attempts_used !== undefined
+            ? u.repair_attempts_used
+            : current.repair_attempts_used,
+          u.model_calls_used !== undefined ? u.model_calls_used : current.model_calls_used,
+          u.estimated_cost_usd !== undefined ? u.estimated_cost_usd : current.estimated_cost_usd,
+          u.last_diff_hash !== undefined ? u.last_diff_hash : current.last_diff_hash,
+          u.last_failure_fingerprint !== undefined
+            ? u.last_failure_fingerprint
+            : current.last_failure_fingerprint,
+          u.last_gate_feedback !== undefined ? u.last_gate_feedback : current.last_gate_feedback,
+          u.snapshot_id !== undefined ? u.snapshot_id : current.snapshot_id,
+          u.briefing_hash !== undefined ? u.briefing_hash : current.briefing_hash,
+          u.worktree_path !== undefined ? u.worktree_path : current.worktree_path,
+          u.blocked_reason !== undefined ? u.blocked_reason : current.blocked_reason,
+          u.integrated_commit !== undefined ? u.integrated_commit : current.integrated_commit,
+          now,
+          u.completed_at !== undefined ? u.completed_at : current.completed_at,
+          input.runId,
+        );
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: input.eventType,
+        fencingToken: current.fencing_token,
+        payload: {
+          from_state: current.state,
+          to_state: input.toState,
+          ...(input.eventPayload ?? {}),
+        },
+        createdAt: now,
+      });
+
+      if (input.outboxEnvelope !== undefined) {
+        this.appendOutboxInternal(input.outboxEnvelope, now);
+      }
+
+      const updated = this.getTaskRun(input.runId);
+      if (updated === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      return updated;
+    });
+
+    return tx();
+  }
+
+  /**
+   * Transitions an active TaskRun into `RECOVERING` and releases any stale lease atomically.
+   * Idempotent if the run is already in `RECOVERING`.
+   */
+  markRunRecovering(runId: string, reason: string): TaskRunRecord {
+    const tx = this.db.transaction((): TaskRunRecord => {
+      const current = this.getTaskRun(runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', runId);
+      }
+      this.releaseLease(runId);
+      if (current.state === 'RECOVERING') {
+        return current;
+      }
+      assertValidTaskRunTransition(current.state, 'RECOVERING');
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'RECOVERING', updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(now, runId);
+
+      this.appendEventInternal({
+        stream: `run:${runId}`,
+        runId,
+        eventType: 'run.recovering',
+        fencingToken: current.fencing_token,
+        payload: {
+          from_state: current.state,
+          to_state: 'RECOVERING',
+          reason,
+        },
+        createdAt: now,
+      });
+
+      const updated = this.getTaskRun(runId);
+      if (updated === null) {
+        throw new EntityNotFoundError('TaskRun', runId);
+      }
+      return updated;
+    });
+
+    return tx();
+  }
+
+  updateTaskRunBudgetCounters(input: {
+    readonly runId: string;
+    readonly expectedFencingToken: number;
+    readonly modelCallsDelta?: number;
+    readonly costUsdDelta?: number;
+    readonly worktreePath?: string;
+  }): TaskRunRecord {
+    const tx = this.db.transaction((): TaskRunRecord => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      if (current.fencing_token !== input.expectedFencingToken) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET model_calls_used = model_calls_used + ?,
+               estimated_cost_usd = estimated_cost_usd + ?,
+               worktree_path = COALESCE(?, worktree_path),
+               updated_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(
+          input.modelCallsDelta ?? 0,
+          input.costUsdDelta ?? 0,
+          input.worktreePath ?? null,
+          now,
+          input.runId,
+        );
+      const updated = this.getTaskRun(input.runId);
+      if (updated === null) throw new EntityNotFoundError('TaskRun', input.runId);
+      return updated;
+    });
+    return tx();
+  }
+
+  createAttempt(input: {
+    readonly runId: string;
+    readonly role: AttemptRole;
+    readonly expectedFencingToken: number;
+  }): AttemptRecord {
+    const tx = this.db.transaction((): AttemptRecord => {
+      this.verifyFencingToken(input.runId, input.expectedFencingToken);
+      const maxRow = this.db
+        .prepare(
+          'SELECT COALESCE(MAX(attempt_number), 0) AS max_num FROM attempts WHERE run_id = ?',
+        )
+        .get(input.runId) as { readonly max_num: number };
+      const attemptId = generateEntityId('att');
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO attempts (
+            attempt_id, run_id, attempt_number, role, status, counted_against_repair, started_at
+          ) VALUES (?, ?, ?, ?, 'RUNNING', 0, ?)`,
+        )
+        .run(attemptId, input.runId, maxRow.max_num + 1, input.role, now);
+
+      return this.db
+        .prepare('SELECT * FROM attempts WHERE attempt_id = ?')
+        .get(attemptId) as AttemptRecord;
+    });
+    return tx();
+  }
+
+  finishAttempt(input: {
+    readonly attemptId: string;
+    readonly status: AttemptStatus;
+    readonly diffHash?: string | null;
+    readonly failureFingerprint?: string | null;
+    readonly countedAgainstRepair?: boolean;
+  }): AttemptRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE attempts
+         SET status = ?,
+             diff_hash = COALESCE(?, diff_hash),
+             failure_fingerprint = COALESCE(?, failure_fingerprint),
+             counted_against_repair = CASE WHEN ? THEN 1 ELSE counted_against_repair END,
+             finished_at = ?
+         WHERE attempt_id = ?`,
+      )
+      .run(
+        input.status,
+        input.diffHash ?? null,
+        input.failureFingerprint ?? null,
+        input.countedAgainstRepair === true ? 1 : 0,
+        now,
+        input.attemptId,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM attempts WHERE attempt_id = ?')
+      .get(input.attemptId) as AttemptRecord | undefined;
+    if (row === undefined) {
+      throw new EntityNotFoundError('Attempt', input.attemptId);
+    }
+    return row;
+  }
+
+  listAttempts(runId: string): AttemptRecord[] {
+    return this.db
+      .prepare('SELECT * FROM attempts WHERE run_id = ? ORDER BY attempt_number ASC')
+      .all(runId) as AttemptRecord[];
+  }
+
+  recordExecutionSpawned(input: {
+    readonly executionId?: string;
+    readonly attemptId: string;
+    readonly runId: string;
+    readonly provider: string;
+    readonly model?: string | null;
+    readonly cliVersion?: string | null;
+    readonly billingMode?: string;
+    readonly pid: number | null;
+    readonly pgid: number | null;
+    readonly procStartTime: string | null;
+    readonly stdoutPath?: string | null;
+    readonly stderrPath?: string | null;
+  }): ExecutionRecord {
+    const executionId = input.executionId ?? generateEntityId('exec');
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO executions (
+          execution_id, attempt_id, run_id, provider, model, cli_version, billing_mode,
+          status, pid, pgid, proc_start_time, stdout_path, stderr_path, started_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SPAWNED', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        executionId,
+        input.attemptId,
+        input.runId,
+        input.provider,
+        input.model ?? null,
+        input.cliVersion ?? null,
+        input.billingMode ?? 'subscription',
+        input.pid,
+        input.pgid,
+        input.procStartTime,
+        input.stdoutPath ?? null,
+        input.stderrPath ?? null,
+        now,
+      );
+    return this.db
+      .prepare('SELECT * FROM executions WHERE execution_id = ?')
+      .get(executionId) as ExecutionRecord;
+  }
+
+  recordExecutionFinished(input: {
+    readonly executionId: string;
+    readonly status: Exclude<ExecutionStatus, 'SPAWNED'>;
+    readonly exitCode?: number | null;
+    readonly signal?: string | null;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly costUsd?: number;
+    readonly durationMs?: number;
+    readonly stdoutPath?: string | null;
+    readonly stderrPath?: string | null;
+    readonly summary?: string | null;
+  }): ExecutionRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE executions
+         SET status = ?,
+             exit_code = COALESCE(?, exit_code),
+             signal = COALESCE(?, signal),
+             input_tokens = COALESCE(?, input_tokens),
+             output_tokens = COALESCE(?, output_tokens),
+             cost_usd = COALESCE(?, cost_usd),
+             duration_ms = COALESCE(?, duration_ms),
+             stdout_path = COALESCE(?, stdout_path),
+             stderr_path = COALESCE(?, stderr_path),
+             summary = COALESCE(?, summary),
+             finished_at = ?
+         WHERE execution_id = ?`,
+      )
+      .run(
+        input.status,
+        input.exitCode ?? null,
+        input.signal ?? null,
+        input.inputTokens ?? null,
+        input.outputTokens ?? null,
+        input.costUsd ?? null,
+        input.durationMs ?? null,
+        input.stdoutPath ?? null,
+        input.stderrPath ?? null,
+        input.summary ?? null,
+        now,
+        input.executionId,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM executions WHERE execution_id = ?')
+      .get(input.executionId) as ExecutionRecord | undefined;
+    if (row === undefined) {
+      throw new EntityNotFoundError('Execution', input.executionId);
+    }
+    return row;
+  }
+
+  listSpawnedExecutions(runId?: string): ExecutionRecord[] {
+    if (runId !== undefined) {
+      return this.db
+        .prepare(
+          `SELECT * FROM executions WHERE run_id = ? AND status = 'SPAWNED' ORDER BY started_at ASC`,
+        )
+        .all(runId) as ExecutionRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM executions WHERE status = 'SPAWNED' ORDER BY started_at ASC`)
+      .all() as ExecutionRecord[];
+  }
+
+  listExecutions(runId: string): ExecutionRecord[] {
+    return this.db
+      .prepare('SELECT * FROM executions WHERE run_id = ? ORDER BY started_at ASC')
+      .all(runId) as ExecutionRecord[];
+  }
+
+  recordGateRun(input: {
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly executionId?: string | null;
+    readonly gateId: string;
+    readonly status: GateStatus;
+    readonly exitCode: number;
+    readonly durationMs: number;
+    readonly configSha?: string | null;
+    readonly failureFingerprint?: string | null;
+    readonly outputRedacted: string;
+    readonly outboxEnvelope?: OutboxEventEnvelope;
+  }): GateRunRecord {
+    const tx = this.db.transaction((): GateRunRecord => {
+      const gateRunId = generateEntityId('gate');
+      const now = new Date().toISOString();
+      const run = this.getTaskRun(input.runId);
+
+      this.db
+        .prepare(
+          `INSERT INTO gate_runs (
+            gate_run_id, run_id, attempt_id, execution_id, gate_id, status,
+            exit_code, duration_ms, config_sha, failure_fingerprint, output_redacted, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          gateRunId,
+          input.runId,
+          input.attemptId,
+          input.executionId ?? null,
+          input.gateId,
+          input.status,
+          input.exitCode,
+          input.durationMs,
+          input.configSha ?? null,
+          input.failureFingerprint ?? null,
+          input.outputRedacted,
+          now,
+        );
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'gate.finished',
+        fencingToken: run?.fencing_token ?? null,
+        payload: {
+          gate_run_id: gateRunId,
+          gate_id: input.gateId,
+          status: input.status,
+          exit_code: input.exitCode,
+          duration_ms: input.durationMs,
+          failure_fingerprint: input.failureFingerprint ?? null,
+        },
+        createdAt: now,
+      });
+
+      if (input.outboxEnvelope !== undefined) {
+        this.appendOutboxInternal(input.outboxEnvelope, now);
+      }
+
+      return this.db
+        .prepare('SELECT * FROM gate_runs WHERE gate_run_id = ?')
+        .get(gateRunId) as GateRunRecord;
+    });
+
+    return tx();
+  }
+
+  listGateRuns(runId: string): GateRunRecord[] {
+    return this.db
+      .prepare('SELECT * FROM gate_runs WHERE run_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(runId) as GateRunRecord[];
+  }
+
+  /**
+   * Persists a durable `integration_intent` BEFORE calling `git update-ref`, verifying
+   * `fencing_token` in the same transaction (SEC-010).
+   */
+  createIntegrationIntent(input: {
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly fencingToken: number;
+    readonly targetRef: string;
+    readonly expectedHead: string;
+    readonly refExisted: boolean;
+    readonly candidateCommit: string;
+  }): IntegrationIntentRecord {
+    const tx = this.db.transaction((): IntegrationIntentRecord => {
+      this.verifyFencingToken(input.runId, input.fencingToken);
+      const integrationId = generateEntityId('int');
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO integration_intents (
+            integration_id, run_id, attempt_id, fencing_token, target_ref,
+            expected_head, ref_existed, candidate_commit, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+        )
+        .run(
+          integrationId,
+          input.runId,
+          input.attemptId,
+          input.fencingToken,
+          input.targetRef,
+          input.expectedHead,
+          input.refExisted ? 1 : 0,
+          input.candidateCommit,
+          now,
+          now,
+        );
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'integration.intent_created',
+        fencingToken: input.fencingToken,
+        payload: {
+          integration_id: integrationId,
+          target_ref: input.targetRef,
+          expected_head: input.expectedHead,
+          candidate_commit: input.candidateCommit,
+        },
+        createdAt: now,
+      });
+
+      return this.db
+        .prepare('SELECT * FROM integration_intents WHERE integration_id = ?')
+        .get(integrationId) as IntegrationIntentRecord;
+    });
+    return tx();
+  }
+
+  updateIntegrationIntentStatus(input: {
+    readonly integrationId: string;
+    readonly status: Exclude<IntegrationIntentStatus, 'PENDING'>;
+    readonly errorDetail?: string | null;
+  }): IntegrationIntentRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE integration_intents
+         SET status = ?, error_detail = COALESCE(?, error_detail), updated_at = ?
+         WHERE integration_id = ?`,
+      )
+      .run(input.status, input.errorDetail ?? null, now, input.integrationId);
+    const row = this.db
+      .prepare('SELECT * FROM integration_intents WHERE integration_id = ?')
+      .get(input.integrationId) as IntegrationIntentRecord | undefined;
+    if (row === undefined) {
+      throw new EntityNotFoundError('IntegrationIntent', input.integrationId);
+    }
+    return row;
+  }
+
+  /**
+   * Atomically marks an integration_intent COMMITTED, transitions the TaskRun to `APPROVED`,
+   * releases the lease, appends `integration.finished` to `events`, and enqueues the
+   * `OutboxEventEnvelope` in `outbox`.
+   */
+  commitIntegrationAndApprove(input: {
+    readonly integrationId: string;
+    readonly runId: string;
+    readonly expectedFencingToken?: number;
+    readonly candidateCommit: string;
+    readonly outboxEnvelope: OutboxEventEnvelope;
+  }): TaskRunRecord {
+    const tx = this.db.transaction((): TaskRunRecord => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        throw new EntityNotFoundError('TaskRun', input.runId);
+      }
+      if (
+        input.expectedFencingToken !== undefined &&
+        current.fencing_token !== input.expectedFencingToken
+      ) {
+        throw new StaleFencingTokenError(
+          input.runId,
+          input.expectedFencingToken,
+          current.fencing_token,
+        );
+      }
+
+      assertValidTaskRunTransition(current.state, 'APPROVED');
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE integration_intents
+           SET status = 'COMMITTED', updated_at = ?
+           WHERE integration_id = ?`,
+        )
+        .run(now, input.integrationId);
+
+      this.db
+        .prepare(
+          `UPDATE task_runs
+           SET state = 'APPROVED',
+               integrated_commit = ?,
+               blocked_reason = NULL,
+               updated_at = ?,
+               completed_at = ?
+           WHERE run_id = ?`,
+        )
+        .run(input.candidateCommit, now, now, input.runId);
+
+      this.releaseLease(input.runId);
+
+      this.appendEventInternal({
+        stream: `run:${input.runId}`,
+        runId: input.runId,
+        eventType: 'integration.finished',
+        fencingToken: current.fencing_token,
+        payload: {
+          integration_id: input.integrationId,
+          candidate_commit: input.candidateCommit,
+          from_state: current.state,
+          to_state: 'APPROVED',
+        },
+        createdAt: now,
+      });
+
+      this.appendOutboxInternal(input.outboxEnvelope, now);
+
+      const updated = this.getTaskRun(input.runId);
+      if (updated === null) throw new EntityNotFoundError('TaskRun', input.runId);
+      return updated;
+    });
+    return tx();
+  }
+
+  listOpenIntegrationIntents(runId?: string): IntegrationIntentRecord[] {
+    if (runId !== undefined) {
+      return this.db
+        .prepare(
+          `SELECT * FROM integration_intents WHERE run_id = ? AND status = 'PENDING' ORDER BY created_at ASC`,
+        )
+        .all(runId) as IntegrationIntentRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM integration_intents WHERE status = 'PENDING' ORDER BY created_at ASC`)
+      .all() as IntegrationIntentRecord[];
+  }
+
+  listIntegrationIntents(runId: string): IntegrationIntentRecord[] {
+    return this.db
+      .prepare('SELECT * FROM integration_intents WHERE run_id = ? ORDER BY created_at ASC')
+      .all(runId) as IntegrationIntentRecord[];
+  }
+
+  recordProviderSuccess(provider: string): ProviderHealthRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO provider_health (
+          provider, status, consecutive_failures, last_error_kind, last_error_at, resume_at, updated_at
+        ) VALUES (?, 'HEALTHY', 0, NULL, NULL, NULL, ?)
+        ON CONFLICT(provider) DO UPDATE SET
+          status = 'HEALTHY',
+          consecutive_failures = 0,
+          last_error_kind = NULL,
+          last_error_at = NULL,
+          resume_at = NULL,
+          updated_at = excluded.updated_at`,
+      )
+      .run(provider, now);
+    return this.db
+      .prepare('SELECT * FROM provider_health WHERE provider = ?')
+      .get(provider) as ProviderHealthRecord;
+  }
+
+  recordProviderFailure(input: {
+    readonly provider: string;
+    readonly errorKind: string;
+    readonly cooldownMs?: number;
+  }): ProviderHealthRecord {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const existing = this.getProviderHealth(input.provider);
+    const failures = (existing?.consecutive_failures ?? 0) + 1;
+    const status = input.cooldownMs !== undefined && input.cooldownMs > 0 ? 'COOLDOWN' : 'HEALTHY';
+    const resumeAt =
+      input.cooldownMs !== undefined && input.cooldownMs > 0
+        ? new Date(nowMs + input.cooldownMs).toISOString()
+        : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO provider_health (
+          provider, status, consecutive_failures, last_error_kind, last_error_at, resume_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider) DO UPDATE SET
+          status = excluded.status,
+          consecutive_failures = excluded.consecutive_failures,
+          last_error_kind = excluded.last_error_kind,
+          last_error_at = excluded.last_error_at,
+          resume_at = excluded.resume_at,
+          updated_at = excluded.updated_at`,
+      )
+      .run(input.provider, status, failures, input.errorKind, now, resumeAt, now);
+
+    return this.db
+      .prepare('SELECT * FROM provider_health WHERE provider = ?')
+      .get(input.provider) as ProviderHealthRecord;
+  }
+
+  getProviderHealth(provider: string): ProviderHealthRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM provider_health WHERE provider = ?')
+      .get(provider) as ProviderHealthRecord | undefined;
+    return row ?? null;
+  }
+
+  listProviderHealth(): ProviderHealthRecord[] {
+    return this.db
+      .prepare('SELECT * FROM provider_health ORDER BY provider ASC')
+      .all() as ProviderHealthRecord[];
+  }
+
+  listEvents(runId?: string): EventRecord[] {
+    if (runId !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC')
+        .all(runId) as EventRecord[];
+    }
+    return this.db.prepare('SELECT * FROM events ORDER BY seq ASC').all() as EventRecord[];
+  }
+
+  listOutbox(status?: 'PENDING' | 'DELIVERED' | 'FAILED'): OutboxRecord[] {
+    if (status !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM outbox WHERE status = ? ORDER BY outbox_id ASC')
+        .all(status) as OutboxRecord[];
+    }
+    return this.db.prepare('SELECT * FROM outbox ORDER BY outbox_id ASC').all() as OutboxRecord[];
+  }
+}

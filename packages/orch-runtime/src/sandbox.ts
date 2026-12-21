@@ -1,0 +1,198 @@
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+export interface BwrapProbeResult {
+  readonly available: boolean;
+  readonly reason: string | null;
+}
+
+export class SandboxUnavailableError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(
+      `OS sandbox (bwrap) is unavailable and execution is fail-closed (SEC-001/SEC-004): ${reason}`,
+    );
+    this.name = 'SandboxUnavailableError';
+    this.reason = reason;
+  }
+}
+
+export class ForbiddenSandboxEnvError extends Error {
+  readonly envKey: string;
+
+  constructor(envKey: string) {
+    super(`Refusing to pass forbidden environment variable "${envKey}" into executor sandbox`);
+    this.name = 'ForbiddenSandboxEnvError';
+    this.envKey = envKey;
+  }
+}
+
+const FORBIDDEN_EXECUTOR_ENV_KEYS = new Set<string>([
+  'TELEGRAM_BOT_TOKEN',
+  'MEMORYBOX_TOKEN',
+  'MEMORYBOX_WRITE_TOKEN',
+  'MEMORYBOX_ADMIN_TOKEN',
+  'MEMORYBOX_SOCKET_PATH',
+  'ORCHESTRATOR_STATE_DB',
+]);
+
+export function probeBwrapAvailability(bwrapBinary: string = 'bwrap'): BwrapProbeResult {
+  const result = spawnSync(
+    bwrapBinary,
+    [
+      '--ro-bind',
+      '/',
+      '/',
+      '--dev',
+      '/dev',
+      '--proc',
+      '/proc',
+      '--unshare-user',
+      '--unshare-pid',
+      '--die-with-parent',
+      '--',
+      '/bin/true',
+    ],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 5_000,
+    },
+  );
+
+  if (result.error) {
+    return { available: false, reason: result.error.message };
+  }
+  if (result.status !== 0) {
+    const stderr = (result.stderr ?? '').trim();
+    return {
+      available: false,
+      reason: `bwrap exited with status ${String(result.status)}: ${stderr || 'unknown error'}`,
+    };
+  }
+  return { available: true, reason: null };
+}
+
+export interface ExecutorSandboxConfig {
+  readonly worktreeDir: string;
+  readonly command: readonly string[];
+  readonly emptyRoDir: string;
+  readonly homeDir?: string;
+  readonly bwrapBinary?: string;
+  readonly allowlistedEnv?: Readonly<Record<string, string>>;
+  readonly pathEnv?: string;
+}
+
+export interface SandboxCommandSpec {
+  readonly executable: string;
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+function pathExistsSync(targetPath: string): boolean {
+  try {
+    fs.accessSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds the Linux `bwrap` command line validated in P0.2 (`SEC-001`, `SEC-004`):
+ * - `--unshare-user --unshare-pid --die-with-parent`
+ * - `--ro-bind / /`, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`
+ * - Masks `~/.memorybox` and `~/.orchestrator` with an empty read-only directory (blocks both
+ *   reads and writes, plus UDS sockets inside `~/.memorybox/run/daemon.sock`)
+ * - Mounts ONLY the disposable worktree read-write (`--bind <worktree> <worktree>`)
+ * - `--clearenv` with strict env allowlist and `MEMORYBOX_ROLE=executor`
+ */
+export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): SandboxCommandSpec {
+  if (config.command.length === 0) {
+    throw new Error('Executor sandbox command cannot be empty');
+  }
+
+  const bwrapBinary = config.bwrapBinary ?? 'bwrap';
+  const realHome = os.homedir();
+  const effectiveHome = config.homeDir ?? realHome;
+  const safePath = config.pathEnv ?? process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin';
+
+  fs.mkdirSync(config.emptyRoDir, { recursive: true, mode: 0o555 });
+
+  const args: string[] = [
+    '--unshare-user',
+    '--unshare-pid',
+    '--die-with-parent',
+    '--ro-bind',
+    '/',
+    '/',
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+  ];
+
+  // Mount effective HOME read-only if distinct from `/` coverage, then mask sensitive dirs.
+  const homesToMask = new Set<string>([effectiveHome, realHome]);
+  for (const home of homesToMask) {
+    const mbDir = path.join(home, '.memorybox');
+    const orchDir = path.join(home, '.orchestrator');
+    if (pathExistsSync(mbDir)) {
+      args.push('--ro-bind', config.emptyRoDir, mbDir);
+    }
+    if (pathExistsSync(orchDir)) {
+      args.push('--ro-bind', config.emptyRoDir, orchDir);
+    }
+  }
+
+  // Only the disposable worktree is read-write.
+  args.push('--bind', config.worktreeDir, config.worktreeDir, '--chdir', config.worktreeDir);
+
+  // Strict environment allowlist (SEC-004).
+  const envPairs: Array<[string, string]> = [
+    ['PATH', safePath],
+    ['HOME', effectiveHome],
+    ['TMPDIR', '/tmp'],
+    ['LANG', 'C.UTF-8'],
+    ['MEMORYBOX_ROLE', 'executor'],
+  ];
+
+  if (config.allowlistedEnv !== undefined) {
+    for (const [key, value] of Object.entries(config.allowlistedEnv)) {
+      if (FORBIDDEN_EXECUTOR_ENV_KEYS.has(key) || /TELEGRAM/i.test(key)) {
+        throw new ForbiddenSandboxEnvError(key);
+      }
+      if (key === 'MEMORYBOX_ROLE') {
+        continue;
+      }
+      envPairs.push([key, value]);
+    }
+  }
+
+  args.push('--clearenv');
+  for (const [key, value] of envPairs) {
+    args.push('--setenv', key, value);
+  }
+
+  args.push('--', ...config.command);
+
+  // Parent spawn env also stays minimal so even bwrap's own environment never holds secrets.
+  const hostEnv: Record<string, string> = {
+    PATH: safePath,
+    HOME: effectiveHome,
+    LANG: 'C.UTF-8',
+  };
+
+  return {
+    executable: bwrapBinary,
+    argv: args,
+    cwd: config.worktreeDir,
+    env: hostEnv,
+  };
+}

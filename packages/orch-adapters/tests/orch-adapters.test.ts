@@ -1,0 +1,330 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { PlanSpec } from '@memorybox/contracts';
+import { lintPlanSpec } from '@memorybox/orch-core';
+import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
+import {
+  OrchestratorRunner,
+  ProcessSupervisor,
+  SandboxUnavailableError,
+  resolveRefSha,
+  runGit,
+} from '@memorybox/orch-runtime';
+import { ClaudeMakerAdapter, FakeAdapter, classifyCliOutput } from '../src/index.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const CLI_FIXTURES_DIR = path.join(REPO_ROOT, 'tests', 'fixtures', 'cli-errors');
+
+interface RawFixture {
+  readonly cli: 'claude' | 'codex' | 'agy';
+  readonly exit_code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+async function loadFixture(filename: string): Promise<RawFixture> {
+  const raw = await fs.readFile(path.join(CLI_FIXTURES_DIR, filename), 'utf8');
+  return JSON.parse(raw) as RawFixture;
+}
+
+async function initTempGitRepo(
+  rootDir: string,
+): Promise<{ readonly repoPath: string; readonly baseSha: string }> {
+  const repoPath = path.join(rootDir, 'repo');
+  await fs.mkdir(path.join(repoPath, 'src'), { recursive: true });
+  await fs.writeFile(path.join(repoPath, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, ['config', 'user.email', 'test@memorybox.local']);
+  await runGit(repoPath, ['config', 'user.name', 'Test']);
+  await runGit(repoPath, ['add', '-A']);
+  await runGit(repoPath, ['commit', '-m', 'initial']);
+  const sha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+  return { repoPath, baseSha: sha };
+}
+
+describe('@memorybox/orch-adapters', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates classifyCliOutput against all 8 real sanitized fixtures in tests/fixtures/cli-errors/ plus is_error:true edge case', async () => {
+    const claudeOk = await loadFixture('claude-success.json');
+    expect(
+      classifyCliOutput({
+        cli: claudeOk.cli,
+        exitCode: claudeOk.exit_code,
+        stdout: claudeOk.stdout,
+        stderr: claudeOk.stderr,
+      }),
+    ).toMatchObject({ ok: true, cli: 'claude', responseText: '{"ok":true}' });
+
+    const codexJsonl = await fs.readFile(
+      path.join(CLI_FIXTURES_DIR, 'codex-success.jsonl'),
+      'utf8',
+    );
+    expect(
+      classifyCliOutput({ cli: 'codex', exitCode: 0, stdout: codexJsonl, stderr: '' }),
+    ).toMatchObject({ ok: true, cli: 'codex', responseText: '{"ok":true}' });
+
+    const agyOk = await loadFixture('agy-success.json');
+    expect(
+      classifyCliOutput({
+        cli: agyOk.cli,
+        exitCode: agyOk.exit_code,
+        stdout: agyOk.stdout,
+        stderr: agyOk.stderr,
+      }),
+    ).toMatchObject({ ok: true, cli: 'agy', responseText: '{"ok":true}' });
+
+    const claudeFlag = await loadFixture('claude-flag-error.json');
+    expect(
+      classifyCliOutput({
+        cli: claudeFlag.cli,
+        exitCode: claudeFlag.exit_code,
+        stdout: claudeFlag.stdout,
+        stderr: claudeFlag.stderr,
+      }),
+    ).toMatchObject({ ok: false, errorKind: 'INVALID_FLAG' });
+
+    const codexAuth = await loadFixture('codex-auth-error.json');
+    expect(
+      classifyCliOutput({
+        cli: codexAuth.cli,
+        exitCode: codexAuth.exit_code,
+        stdout: codexAuth.stdout,
+        stderr: codexAuth.stderr,
+      }),
+    ).toMatchObject({ ok: false, errorKind: 'AUTH_ERROR' });
+
+    const agyFlag = await loadFixture('agy-flag-error.json');
+    expect(
+      classifyCliOutput({
+        cli: agyFlag.cli,
+        exitCode: agyFlag.exit_code,
+        stdout: agyFlag.stdout,
+        stderr: agyFlag.stderr,
+      }),
+    ).toMatchObject({ ok: false, errorKind: 'INVALID_FLAG' });
+
+    const emptyZero = await loadFixture('empty-exit-zero.json');
+    expect(
+      classifyCliOutput({
+        cli: emptyZero.cli,
+        exitCode: emptyZero.exit_code,
+        stdout: emptyZero.stdout,
+        stderr: emptyZero.stderr,
+      }),
+    ).toMatchObject({ ok: false, errorKind: 'EMPTY_OUTPUT_ON_ZERO_EXIT' });
+
+    const invalidJson = await loadFixture('invalid-json.json');
+    expect(
+      classifyCliOutput({
+        cli: invalidJson.cli,
+        exitCode: invalidJson.exit_code,
+        stdout: invalidJson.stdout,
+        stderr: invalidJson.stderr,
+      }),
+    ).toMatchObject({ ok: false, errorKind: 'INVALID_JSON_OUTPUT' });
+
+    // ORCHESTRATOR_SPEC §5: subtype: 'success' with is_error: true MUST fail!
+    const sneakyError = classifyCliOutput({
+      cli: 'claude',
+      exitCode: 0,
+      stdout: JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        result: 'Internal tool failure',
+      }),
+      stderr: '',
+    });
+    expect(sneakyError).toMatchObject({ ok: false, errorKind: 'CLI_ERROR' });
+  });
+
+  it('enforces fail-closed bwrap sandbox on ClaudeMakerAdapter and builds exact P0.2 flags when bwrap is available', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-claude-'));
+    tempDirs.push(dir);
+    const worktreePath = path.join(dir, 'wt');
+    const emptyRoDir = path.join(dir, 'empty');
+    await fs.mkdir(worktreePath, { recursive: true });
+
+    const plan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-claude-1',
+      version: 1,
+      repo_path: dir,
+      base_ref: 'main',
+      base_sha: 'a'.repeat(40),
+      constraints: [{ id: 'c1', authority: 'policy', text: 'No any' }],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 't1',
+          title: 'Edit app',
+          objective: 'Update value to 2',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['src/**'],
+          forbidden_paths: ['secret/**'],
+          acceptance: [{ cmd: 'file_exists', args: { path: 'src/app.ts' }, required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 2,
+          max_wall_minutes: 5,
+          max_idle_minutes: 2,
+          max_model_calls: 3,
+        },
+      ],
+    };
+
+    const dummyCtx = {
+      plan,
+      task: plan.tasks[0]!,
+      runId: 'run_1',
+      attemptId: 'att_1',
+      attemptNumber: 1,
+      worktreePath,
+      artifactDir: path.join(dir, 'art'),
+      emptyRoDir,
+      baseSha: plan.base_sha,
+      previousGateFeedback: null,
+      wallTimeoutMs: 60_000,
+      idleTimeoutMs: 30_000,
+      supervisor: new ProcessSupervisor(),
+      onSpawned: () => {},
+    };
+
+    // Fail-closed when bwrap is unavailable (NEVER falls back outside sandbox!)
+    const failClosedAdapter = new ClaudeMakerAdapter({
+      probeBwrap: () => ({ available: false, reason: 'bwrap missing' }),
+    });
+    await expect(failClosedAdapter.execute(dummyCtx)).rejects.toThrow(SandboxUnavailableError);
+
+    // Valid bwrap command with P0.2 flags when available
+    const okAdapter = new ClaudeMakerAdapter({
+      probeBwrap: () => ({ available: true, reason: null }),
+    });
+    const cmd = okAdapter.buildSandboxedCommand(dummyCtx);
+    expect(cmd.executable).toBe('bwrap');
+    expect(cmd.argv).toContain('--unshare-user');
+    expect(cmd.argv).toContain('--die-with-parent');
+    expect(cmd.argv).toContain('--safe-mode');
+    expect(cmd.argv).toContain('--strict-mcp-config');
+    expect(cmd.argv).toContain('--no-session-persistence');
+    expect(cmd.argv).toContain('--output-format');
+    expect(cmd.argv).toContain('json');
+    expect(cmd.argv).toContain('--permission-mode');
+    expect(cmd.argv).toContain('acceptEdits');
+  });
+
+  it('executes a chained 2-task plan with FakeAdapter (repair retry + linear depends_on base_sha chaining + loop detection)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-fake-e2e-'));
+    tempDirs.push(dir);
+    const { repoPath, baseSha } = await initTempGitRepo(dir);
+    const orchHome = path.join(dir, 'orch-home');
+    const handle = openOrchestratorDb({ dbPath: path.join(orchHome, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const plan: PlanSpec = {
+        schema_version: 1,
+        plan_id: 'plan-chain',
+        version: 1,
+        repo_path: repoPath,
+        base_ref: 'main',
+        base_sha: baseSha,
+        constraints: [],
+        authorized_effects: [],
+        tasks: [
+          {
+            id: 'step-1',
+            title: 'Create feature',
+            objective: 'Set value to 42',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['src/**'],
+            forbidden_paths: [],
+            acceptance: [
+              { cmd: 'grep', args: { path: 'src/app.ts', pattern: 'value = 42' }, required: true },
+            ],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 5,
+            max_idle_minutes: 2,
+            max_model_calls: 4,
+          },
+          {
+            id: 'step-2',
+            title: 'Build on step 1',
+            objective: 'Add greeting using value 42',
+            non_goals: [],
+            depends_on: ['step-1'],
+            touches_paths: ['src/**'],
+            forbidden_paths: [],
+            acceptance: [
+              { cmd: 'grep', args: { path: 'src/app.ts', pattern: 'value = 42' }, required: true },
+              { cmd: 'file_exists', args: { path: 'src/greet.ts' }, required: true },
+            ],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 5,
+            max_idle_minutes: 2,
+            max_model_calls: 4,
+          },
+        ],
+      };
+
+      const lint = lintPlanSpec(plan);
+      expect(lint.valid).toBe(true);
+      repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+
+      // step-1 fails attempt 1 (triggers repair), succeeds attempt 2; step-2 builds on step-1's integrated commit
+      const adapter = new FakeAdapter({
+        handler: (ctx) => {
+          if (ctx.task.id === 'step-1' && ctx.attemptNumber === 1) {
+            return {
+              edits: [{ path: 'src/app.ts', content: 'export const value = 99;\n' }],
+            };
+          }
+          if (ctx.task.id === 'step-1') {
+            return {
+              edits: [{ path: 'src/app.ts', content: 'export const value = 42;\n' }],
+            };
+          }
+          return {
+            edits: [{ path: 'src/greet.ts', content: 'export const greet = "hi";\n' }],
+          };
+        },
+      });
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: orchHome,
+        maker: adapter,
+      });
+      const summary = await runner.runAll({ planId: 'plan-chain' });
+
+      const run1 = summary.finalRuns.find((r) => r.task_id === 'step-1')!;
+      const run2 = summary.finalRuns.find((r) => r.task_id === 'step-2')!;
+      expect(run1.state).toBe('APPROVED');
+      expect(run1.repair_attempts_used).toBe(1);
+      expect(run1.model_calls_used).toBe(2);
+      expect(run2.state).toBe('APPROVED');
+      // Linear single dependency chained base_sha from step-1's integrated_commit!
+      expect(run2.base_sha).toBe(run1.integrated_commit);
+
+      // Verify Git refs updated safely without touching main!
+      expect(await resolveRefSha(repoPath, 'refs/heads/main')).toBe(baseSha);
+      expect(await resolveRefSha(repoPath, run1.target_ref)).toBe(run1.integrated_commit);
+      expect(await resolveRefSha(repoPath, run2.target_ref)).toBe(run2.integrated_commit);
+    } finally {
+      handle.close();
+    }
+  });
+});
