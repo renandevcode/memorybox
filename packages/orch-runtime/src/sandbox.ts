@@ -112,6 +112,23 @@ function pathExistsSync(targetPath: string): boolean {
 }
 
 /**
+ * bwrap must create the bind-mount target of the worktree. Inside a read-only empty mask that
+ * target does not exist and cannot be created, so bwrap fails with EROFS. Fail closed with a
+ * clear message instead of surfacing that opaque bwrap error at spawn time.
+ */
+function assertWorktreeOutsideReadOnlyMasks(worktreeDir: string, masks: readonly string[]): void {
+  const resolvedWorktree = path.resolve(worktreeDir);
+  for (const mask of masks) {
+    const rel = path.relative(path.resolve(mask), resolvedWorktree);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      throw new Error(
+        `Worktree "${resolvedWorktree}" lies inside read-only sandbox mask "${mask}"; bwrap cannot create its mount point. Place worktrees outside masked directories (see resolveWorktreesRoot).`,
+      );
+    }
+  }
+}
+
+/**
  * Builds the Linux `bwrap` command line validated in P0.2 (`SEC-001`, `SEC-004`):
  * - `--unshare-user --unshare-pid --die-with-parent`
  * - `--ro-bind / /`, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`
@@ -149,8 +166,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
 
   if (config.networkDisabled) args.push('--unshare-net');
   for (const directory of config.hideDirs ?? []) args.push('--tmpfs', directory);
+  const readOnlyMasks: string[] = [];
   for (const directory of config.maskDirs ?? []) {
     args.push('--ro-bind', config.emptyRoDir, directory);
+    readOnlyMasks.push(directory);
   }
 
   // Mount effective HOME read-only if distinct from `/` coverage, then mask sensitive dirs.
@@ -160,11 +179,15 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     const orchDir = path.join(home, '.orchestrator');
     if (pathExistsSync(mbDir)) {
       args.push('--ro-bind', config.emptyRoDir, mbDir);
+      readOnlyMasks.push(mbDir);
     }
     if (pathExistsSync(orchDir)) {
       args.push('--ro-bind', config.emptyRoDir, orchDir);
+      readOnlyMasks.push(orchDir);
     }
   }
+
+  assertWorktreeOutsideReadOnlyMasks(config.worktreeDir, readOnlyMasks);
 
   // Mount the disposable worktree read-write for Makers, or strictly read-only for Checkers.
   args.push(

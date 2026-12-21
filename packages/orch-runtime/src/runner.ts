@@ -47,6 +47,7 @@ import {
   createCandidateCommit,
   ensureDisposableWorktree,
   resolveRefSha,
+  resolveWorktreesRoot,
   updateRefConditional,
 } from './git-worktree.js';
 import type { ProcessIdentity } from './proc-identity.js';
@@ -676,7 +677,7 @@ export class OrchestratorRunner {
 
     const allPlanRuns = this.repo.listTaskRuns(claimedRun.plan_id);
     const effectiveBaseSha = this.resolveEffectiveBaseSha(plan, task, allPlanRuns);
-    const worktreePath = path.join(this.orchestratorHome, 'worktrees', runId);
+    const worktreePath = path.join(resolveWorktreesRoot(this.orchestratorHome), runId);
     const emptyRoDir = path.join(this.orchestratorHome, 'sandbox-empty-ro');
 
     // 2. PREPARING

@@ -6,7 +6,12 @@ import {
   type GateCatalog,
 } from '@memorybox/orch-core';
 import { redactText } from '@memorybox/redaction';
-import { ensureDisposableWorktree, removeDisposableWorktree, runGit } from './git-worktree.js';
+import {
+  ensureDisposableWorktree,
+  removeDisposableWorktree,
+  resolveWorktreesRoot,
+  runGit,
+} from './git-worktree.js';
 import {
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
@@ -237,8 +242,7 @@ export async function runCounterexampleInDisposableWorktree(
   }
 
   const counterexampleWorktree = path.join(
-    input.orchestratorHome,
-    'worktrees',
+    resolveWorktreesRoot(input.orchestratorHome),
     `${input.runId}-counterexample`,
   );
 

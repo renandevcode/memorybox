@@ -37,6 +37,7 @@ export {
   preserveWorktreeArtifacts,
   removeDisposableWorktree,
   resolveRefSha,
+  resolveWorktreesRoot,
   runGit,
   updateRefConditional,
   type CollectedWorktreeChanges,

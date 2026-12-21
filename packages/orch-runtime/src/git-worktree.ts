@@ -88,8 +88,22 @@ export interface EnsureWorktreeInput {
 }
 
 /**
- * Creates or cleanly resets a DISPOSABLE worktree under `<orchestratorHome>/worktrees/<run_id>`
- * detached at `baseSha`. Never mutates the user's interactive repository checkout.
+ * Root directory for DISPOSABLE Maker/Checker worktrees: a SIBLING of `orchestratorHome`
+ * (e.g. `~/.orchestrator` -> `~/.orchestrator-worktrees`), never a child of it.
+ *
+ * Why: the executor sandbox masks `orchestratorHome` with an empty read-only directory
+ * (`SEC-001`). A worktree nested under it has no mount point in the masked view, so bwrap
+ * fails with "Can't mkdir parents ...: Read-only file system". A sibling keeps the worktree
+ * reachable while `state.sqlite`/`.env` stay fully hidden.
+ */
+export function resolveWorktreesRoot(orchestratorHome: string): string {
+  const home = path.resolve(orchestratorHome);
+  return path.join(path.dirname(home), `${path.basename(home)}-worktrees`);
+}
+
+/**
+ * Creates or cleanly resets a DISPOSABLE worktree (see `resolveWorktreesRoot`) detached at
+ * `baseSha`. Never mutates the user's interactive repository checkout.
  */
 export async function ensureDisposableWorktree(input: EnsureWorktreeInput): Promise<void> {
   const { repoPath, worktreePath, baseSha } = input;
