@@ -321,6 +321,71 @@ export interface OutboxRecord {
   readonly sent_at: string | null;
 }
 
+export type LearningFindingKind = 'lint_test' | 'anchored_fact' | 'skill_candidate' | 'review_flag';
+export type LearningFindingStatus = 'shadow' | 'proposed_emitted' | 'dismissed';
+
+export interface LearningFindingRecord {
+  readonly finding_id: string;
+  readonly content_hash: string;
+  readonly kind: LearningFindingKind;
+  readonly status: LearningFindingStatus;
+  readonly fingerprint: string;
+  readonly anchor: string;
+  readonly distinct_work_items: number;
+  readonly occurrences: number;
+  readonly evidence_json: string;
+  readonly proposal_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface LearningRunRow {
+  readonly run_id: string;
+  readonly plan_id: string;
+  readonly task_id: string;
+  readonly work_item_id: string | null;
+  readonly repo_path: string;
+  readonly target_ref: string;
+  readonly integrated_commit: string | null;
+  readonly created_at: string;
+  readonly touches_paths_json: string;
+  readonly execution_id: string | null;
+  readonly gate_status: GateStatus | null;
+  readonly checker_verdict: CheckerVerdict | null;
+  readonly repair_count: number | null;
+  readonly integrated: number | null;
+  readonly first_pass_provisional: number | null;
+  readonly failure_fingerprints_json: string | null;
+}
+
+export interface LearningGateFailureRow {
+  readonly gate_run_id: string;
+  readonly run_id: string;
+  readonly execution_id: string | null;
+  readonly gate_id: string;
+  readonly status: GateStatus;
+  readonly failure_fingerprint: string;
+  readonly output_redacted: string;
+  readonly created_at: string;
+}
+
+export interface LearningRunRecord {
+  readonly learning_run_id: string;
+  readonly mode: 'shadow';
+  readonly window_json: string;
+  readonly thresholds_json: string;
+  readonly report_hash: string;
+  readonly findings_count: number;
+  readonly started_at: string;
+}
+
+export type LearningProposalCasResult =
+  | { readonly applied: true; readonly proposalId: string; readonly finding: LearningFindingRecord }
+  | {
+      readonly applied: false;
+      readonly reason: 'not_found' | 'not_anchored_fact' | 'not_shadow';
+    };
+
 export interface MemoryExposureRecord {
   readonly exposure_id: string;
   readonly run_id: string;
@@ -2624,6 +2689,230 @@ export class OrchestratorRepository {
       .prepare('SELECT COUNT(*) AS cnt FROM telegram_daily_cards WHERE utc_day = ?')
       .get(utcDay) as { readonly cnt: number };
     return row.cnt;
+  }
+
+  // ---------------------------------------------------------------------------
+  // P4: Outcome-Grounded learning (shadow mode). Read-only joins + finding ledger.
+  // ---------------------------------------------------------------------------
+
+  listLearningRuns(sinceIso?: string): LearningRunRow[] {
+    return this.db
+      .prepare(
+        `SELECT r.run_id, r.plan_id, r.task_id, r.work_item_id, p.repo_path, r.target_ref,
+                r.integrated_commit, r.created_at, t.touches_paths_json,
+                o.execution_id, o.gate_status, o.checker_verdict, o.repair_count, o.integrated,
+                o.first_pass_provisional, o.failure_fingerprints_json
+         FROM task_runs r
+         JOIN tasks t ON t.plan_id = r.plan_id AND t.task_id = r.task_id
+         JOIN plans p ON p.plan_id = r.plan_id
+         LEFT JOIN verified_outcomes o ON o.run_id = r.run_id
+         WHERE (? IS NULL OR r.created_at >= ?)
+         ORDER BY r.created_at ASC, r.rowid ASC`,
+      )
+      .all(sinceIso ?? null, sinceIso ?? null) as LearningRunRow[];
+  }
+
+  listLearningGateFailures(sinceIso?: string): LearningGateFailureRow[] {
+    return this.db
+      .prepare(
+        `SELECT gate_run_id, run_id, execution_id, gate_id, status, failure_fingerprint,
+                output_redacted, created_at
+         FROM gate_runs
+         WHERE failure_fingerprint IS NOT NULL AND (? IS NULL OR created_at >= ?)
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(sinceIso ?? null, sinceIso ?? null) as LearningGateFailureRow[];
+  }
+
+  listIntegrationIntentsAll(): IntegrationIntentRecord[] {
+    return this.db
+      .prepare('SELECT * FROM integration_intents ORDER BY created_at ASC, rowid ASC')
+      .all() as IntegrationIntentRecord[];
+  }
+
+  getLearningFinding(findingId: string): LearningFindingRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM learning_findings WHERE finding_id = ?')
+      .get(findingId) as LearningFindingRecord | undefined;
+    return row ?? null;
+  }
+
+  listLearningFindings(filter?: {
+    readonly kind?: LearningFindingKind;
+    readonly status?: LearningFindingStatus;
+  }): LearningFindingRecord[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM learning_findings
+         WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR status = ?)
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(
+        filter?.kind ?? null,
+        filter?.kind ?? null,
+        filter?.status ?? null,
+        filter?.status ?? null,
+      ) as LearningFindingRecord[];
+  }
+
+  /**
+   * Idempotent by `content_hash`: re-running refreshes counters/evidence of an existing finding
+   * but NEVER changes its `status` (a dismissed or already-emitted finding is never reopened).
+   * Callers MUST pass already-redacted `evidenceJson` (SEC-008).
+   */
+  upsertLearningFinding(input: {
+    readonly contentHash: string;
+    readonly kind: LearningFindingKind;
+    readonly fingerprint: string;
+    readonly anchor: string;
+    readonly distinctWorkItems: number;
+    readonly occurrences: number;
+    readonly evidenceJson: string;
+    readonly nowIso?: string;
+  }): LearningFindingRecord {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): LearningFindingRecord => {
+      const existing = this.db
+        .prepare('SELECT * FROM learning_findings WHERE content_hash = ?')
+        .get(input.contentHash) as LearningFindingRecord | undefined;
+      if (existing === undefined) {
+        const id = generateUlid();
+        this.db
+          .prepare(
+            `INSERT INTO learning_findings (
+              finding_id, content_hash, kind, status, fingerprint, anchor,
+              distinct_work_items, occurrences, evidence_json, proposal_id, created_at, updated_at
+            ) VALUES (?, ?, ?, 'shadow', ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          )
+          .run(
+            id,
+            input.contentHash,
+            input.kind,
+            input.fingerprint,
+            input.anchor,
+            input.distinctWorkItems,
+            input.occurrences,
+            input.evidenceJson,
+            now,
+            now,
+          );
+        return this.getLearningFinding(id)!;
+      }
+      if (existing.status === 'shadow') {
+        this.db
+          .prepare(
+            `UPDATE learning_findings
+             SET distinct_work_items = ?, occurrences = ?, evidence_json = ?, updated_at = ?
+             WHERE finding_id = ?`,
+          )
+          .run(
+            input.distinctWorkItems,
+            input.occurrences,
+            input.evidenceJson,
+            now,
+            existing.finding_id,
+          );
+      }
+      return this.getLearningFinding(existing.finding_id)!;
+    });
+    return tx();
+  }
+
+  recordLearningRun(input: {
+    readonly windowJson: string;
+    readonly thresholdsJson: string;
+    readonly reportHash: string;
+    readonly findingsCount: number;
+    readonly nowIso?: string;
+  }): LearningRunRecord {
+    const id = generateUlid();
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO learning_runs (
+          learning_run_id, mode, window_json, thresholds_json, report_hash, findings_count, started_at
+        ) VALUES (?, 'shadow', ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.windowJson, input.thresholdsJson, input.reportHash, input.findingsCount, now);
+    return this.db
+      .prepare('SELECT * FROM learning_runs WHERE learning_run_id = ?')
+      .get(id) as LearningRunRecord;
+  }
+
+  /**
+   * Atomic CAS (SEC-002 / SEC-010): marks a shadow `anchored_fact` finding as emitted and enqueues
+   * exactly ONE `rule.proposed` (`target_state: 'proposed'`, never `'active'`) in `events` + `outbox`
+   * in the same SQLite transaction. `bodyMd` MUST already be redacted by the caller.
+   */
+  emitAnchoredFactProposalCas(input: {
+    readonly findingId: string;
+    readonly title: string;
+    readonly bodyMd: string;
+    readonly relatedPaths: readonly string[];
+    readonly sourceId?: string;
+    readonly nowIso?: string;
+  }): LearningProposalCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): LearningProposalCasResult => {
+      const finding = this.getLearningFinding(input.findingId);
+      if (finding === null) return { applied: false, reason: 'not_found' };
+      if (finding.kind !== 'anchored_fact') return { applied: false, reason: 'not_anchored_fact' };
+      const proposalId = generateUlid();
+      const upd = this.db
+        .prepare(
+          `UPDATE learning_findings
+           SET status = 'proposed_emitted', proposal_id = ?, updated_at = ?
+           WHERE finding_id = ? AND status = 'shadow'`,
+        )
+        .run(proposalId, now, input.findingId);
+      if (upd.changes === 0) return { applied: false, reason: 'not_shadow' };
+
+      const stream = 'learning:shadow';
+      const eventInfo = this.appendEventInternal({
+        stream,
+        runId: null,
+        eventType: 'rule.proposed',
+        fencingToken: null,
+        payload: {
+          proposal_id: proposalId,
+          source_finding_id: finding.finding_id,
+          title: input.title,
+          target_state: 'proposed',
+        },
+        createdAt: now,
+      });
+      this.appendOutboxInternal(
+        {
+          schema_version: 1,
+          event_id: eventInfo.eventId,
+          source_id: input.sourceId ?? 'orchestrator',
+          stream,
+          seq: eventInfo.streamSeq,
+          epoch: null,
+          occurred_at: now,
+          provenance: {
+            origin: 'system',
+            integrity: 'verified',
+            taint: 'clean',
+            review: 'unreviewed',
+            channel: 'orchestrator_learning_shadow',
+          },
+          event_type: 'rule.proposed',
+          payload: {
+            proposal_id: proposalId,
+            title: input.title,
+            body_md: input.bodyMd,
+            scope: 'project',
+            authority: 'convention',
+            related_paths: [...input.relatedPaths],
+            target_state: 'proposed',
+          },
+        },
+        now,
+      );
+      return { applied: true, proposalId, finding: this.getLearningFinding(input.findingId)! };
+    });
+    return tx();
   }
 
   recordMemoryExposure(input: {

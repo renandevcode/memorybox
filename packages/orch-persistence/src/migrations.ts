@@ -463,6 +463,35 @@ CREATE INDEX IF NOT EXISTS idx_shadow_resolutions_mode_scope
   ON shadow_resolutions (resolution_mode, work_item_id, plan_id);
 `;
 
+const MIGRATION_005_SQL = `
+CREATE TABLE IF NOT EXISTS learning_findings (
+  finding_id TEXT PRIMARY KEY,
+  content_hash TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK (kind IN ('lint_test', 'anchored_fact', 'skill_candidate', 'review_flag')),
+  status TEXT NOT NULL CHECK (status IN ('shadow', 'proposed_emitted', 'dismissed')),
+  fingerprint TEXT NOT NULL,
+  anchor TEXT NOT NULL,
+  distinct_work_items INTEGER NOT NULL CHECK (distinct_work_items >= 0),
+  occurrences INTEGER NOT NULL CHECK (occurrences >= 0),
+  evidence_json TEXT NOT NULL,
+  proposal_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_learning_findings_kind ON learning_findings (kind, status);
+
+CREATE TABLE IF NOT EXISTS learning_runs (
+  learning_run_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('shadow')),
+  window_json TEXT NOT NULL,
+  thresholds_json TEXT NOT NULL,
+  report_hash TEXT NOT NULL,
+  findings_count INTEGER NOT NULL CHECK (findings_count >= 0),
+  started_at TEXT NOT NULL
+);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -483,6 +512,11 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     version: 4,
     name: '004_p3b_plan_approvals_and_l2_resolver',
     sql: MIGRATION_004_SQL,
+  },
+  {
+    version: 5,
+    name: '005_p4_learning_shadow',
+    sql: MIGRATION_005_SQL,
   },
 ];
 

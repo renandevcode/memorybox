@@ -57,7 +57,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });

@@ -1241,6 +1241,38 @@ export class LocalDatabase {
     }
   }
 
+  /**
+   * P4: equivalent-rule lookup for idempotent `rule.proposed` deduplication. An item is equivalent
+   * when it is `active`/`proposed` in the same scope+project and shares the content hash or the
+   * (case-insensitive) title. Never matches the proposal itself.
+   */
+  public findEquivalentRuleItem(input: {
+    readonly scope: string;
+    readonly projectId: string | null;
+    readonly contentHash: string;
+    readonly title: string;
+    readonly excludeId: string;
+  }): Result<{ readonly id: string; readonly lifecycle: string } | null, StorageError> {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT id, lifecycle FROM memory_items
+           WHERE lifecycle IN ('active', 'proposed')
+             AND scope = ?
+             AND COALESCE(project_id, '') = COALESCE(?, '')
+             AND id != ?
+             AND (content_hash = ? OR lower(title) = lower(?))
+           ORDER BY (lifecycle = 'active') DESC, updated_at ASC
+           LIMIT 1`,
+        )
+        .get(input.scope, input.projectId, input.excludeId, input.contentHash, input.title) as
+        { id: string; lifecycle: string } | undefined;
+      return ok(row ?? null);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to look up equivalent rule', { cause }));
+    }
+  }
+
   public getMemoryItemById(
     id: string,
     access: ReadAccessFilter,

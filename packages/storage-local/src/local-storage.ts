@@ -330,6 +330,16 @@ export class LocalStorage implements LeaseStateRepository {
     return this.db.getItemsForReceiptAudit(ids, access);
   }
 
+  public findEquivalentRuleItem(input: {
+    readonly scope: string;
+    readonly projectId: string | null;
+    readonly contentHash: string;
+    readonly title: string;
+    readonly excludeId: string;
+  }): Result<{ readonly id: string; readonly lifecycle: string } | null, StorageError> {
+    return this.db.findEquivalentRuleItem(input);
+  }
+
   public getLeaseState(tenantId: string): Result<LeaseStateRecord | null, StorageError> {
     return this.db.getLeaseState(tenantId);
   }

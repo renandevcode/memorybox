@@ -112,6 +112,7 @@ function projectEventWithinTx(options: {
   readonly envelope: OutboxEventEnvelope;
   readonly resolvedWorkItemId: string | null;
   readonly nowIso: string;
+  readonly onDeduplicated?: (equivalentItemId: string) => void;
 }): Result<{ readonly projected: boolean; readonly workItemId?: string | null }, StorageError> {
   const { storage, session, envelope, resolvedWorkItemId, nowIso } = options;
 
@@ -315,6 +316,22 @@ function projectEventWithinTx(options: {
         );
       }
 
+      // P4 idempotent dedup: never propose a rule equivalent to an existing active/proposed one.
+      // The event is still persisted (auditable) and acknowledged as success so the Outbox
+      // Drainer marks it SENT and never retries; only the projection is skipped.
+      const equivalent = storage.findEquivalentRuleItem({
+        scope: validated.data.scope,
+        projectId: validated.data.project_id,
+        contentHash: validated.data.content_hash,
+        title: validated.data.title,
+        excludeId: validated.data.id,
+      });
+      if (!equivalent.ok) return equivalent;
+      if (equivalent.value !== null) {
+        options.onDeduplicated?.(equivalent.value.id);
+        return ok({ projected: false, workItemId: resolvedWorkItemId });
+      }
+
       const upserted = storage.upsertIndexedItem(validated.data, null);
       if (!upserted.ok) return upserted;
       return ok({ projected: true, workItemId: resolvedWorkItemId });
@@ -462,6 +479,7 @@ export function handleEventsAppend(
   // Redact serialized payload before persisting so no secret ever lands in ingested_events (SEC-008)
   const sanitizedPayloadJson = redactText(JSON.stringify(envelope.payload)).redacted;
 
+  const dedup: { equivalentId: string | null } = { equivalentId: null };
   const receiptRes = ctx.storage.ingestOutboxEventTransaction(
     {
       source_id: envelope.source_id,
@@ -484,6 +502,9 @@ export function handleEventsAppend(
         envelope,
         resolvedWorkItemId,
         nowIso: txNow,
+        onDeduplicated: (id) => {
+          dedup.equivalentId = id;
+        },
       }),
   );
 
@@ -506,5 +527,11 @@ export function handleEventsAppend(
     );
   }
 
+  if (dedup.equivalentId !== null && validatedReceipt.data.status === 'accepted') {
+    return ok({
+      ...validatedReceipt.data,
+      reason: `deduplicated_equivalent_rule:${dedup.equivalentId}`,
+    });
+  }
   return ok(validatedReceipt.data);
 }

@@ -63,6 +63,7 @@ const VALUE_FLAGS = new Set([
   '--since',
   '--challenge',
   '--channel',
+  '--output-dir',
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
@@ -195,6 +196,7 @@ function printHelp(io: OrchCliIO): void {
       '',
       'Commands:',
       '  orch pilot (--estimate | --offline | --live) --output-dir <path>',
+      '  orch learn report [--since <iso>] [--output-dir <dir>] [--emit-proposals] [--db <path>] [--home <dir>] [--json]',
       '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
@@ -367,6 +369,21 @@ export async function runOrchCli(
       } finally {
         handle.close();
       }
+    }
+
+    if (command === 'learn') {
+      const { runLearnCommand } = await import('./learn.js');
+      const { dbPath, orchestratorHome } = resolvePaths(parsed.flags);
+      return runLearnCommand({
+        subcommand: parsed.positionals[0],
+        dbPath,
+        orchestratorHome,
+        sinceIso: getStringFlag(parsed.flags, '--since'),
+        outputDir: getStringFlag(parsed.flags, '--output-dir'),
+        emitProposals: getBoolFlag(parsed.flags, '--emit-proposals'),
+        asJson,
+        io,
+      });
     }
 
     if (command === 'digest') {

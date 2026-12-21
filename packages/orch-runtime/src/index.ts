@@ -144,3 +144,5 @@ export {
   type PlanStatusReport,
   type RequestPlanApprovalResult,
 } from './plan-submission.js';
+
+export * from './learning/index.js';
