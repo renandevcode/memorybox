@@ -8,7 +8,7 @@ import {
 } from '@memorybox/orch-runtime';
 import type { Task } from './manifest.js';
 import { persist } from './checkpoint.js';
-import { freezeVerifiers, verifierBindings, type Fixture } from './verifiers.js';
+import { freezeVerifiers, verifierGateSandbox, type Fixture } from './verifiers.js';
 
 export async function command(
   executable: string,
@@ -279,7 +279,7 @@ async function calibrateSide(
   }
   if (setup.code !== 0)
     return { setup: setupReason(setup.stdout + setup.stderr, setup.code), gates: [] };
-  const readonlyFiles = await verifierBindings(output, task.id, dir, fixtures);
+  const verifierSandbox = await verifierGateSandbox(output, task.id, dir, fixtures);
   const sandbox = (args: readonly string[]) =>
     buildExecutorSandboxCommand({
       worktreeDir: dir,
@@ -287,8 +287,13 @@ async function calibrateSide(
       emptyRoDir: empty,
       maskDirs: [source],
       networkDisabled: true,
-      readonlyFiles,
-      allowlistedEnv: { CI: '1', COREPACK_ENABLE_NETWORK: '0', npm_config_offline: 'true' },
+      readonlyFiles: verifierSandbox.readonlyFiles,
+      allowlistedEnv: {
+        CI: '1',
+        COREPACK_ENABLE_NETWORK: '0',
+        npm_config_offline: 'true',
+        ...verifierSandbox.extraEnv,
+      },
     });
   const gates: { id: string; exitCode: number | null }[] = [];
   for (const gate of task.gates) {

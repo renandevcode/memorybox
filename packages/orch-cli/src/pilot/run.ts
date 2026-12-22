@@ -36,7 +36,7 @@ import {
   type PnpmCommand,
 } from './preflight.js';
 import { markdown, report, type Observation } from './report.js';
-import { verifierBindings, type Fixture } from './verifiers.js';
+import { verifierGateSandbox, type Fixture } from './verifiers.js';
 
 type Estimate = Awaited<ReturnType<typeof estimate>>;
 
@@ -138,6 +138,12 @@ class PilotGateSupervisor extends ProcessSupervisor {
     super();
   }
   override async run(spec: SupervisedProcessSpec) {
+    const verifierSandbox = await verifierGateSandbox(
+      this.output,
+      this.taskId,
+      spec.cwd,
+      this.fixtures,
+    );
     const wrapped = buildExecutorSandboxCommand({
       worktreeDir: spec.cwd,
       command: [spec.executable, ...spec.argv],
@@ -145,8 +151,13 @@ class PilotGateSupervisor extends ProcessSupervisor {
       maskDirs: [this.source],
       hideDirs: [this.output],
       networkDisabled: true,
-      readonlyFiles: await verifierBindings(this.output, this.taskId, spec.cwd, this.fixtures),
-      allowlistedEnv: { CI: '1', COREPACK_ENABLE_NETWORK: '0', npm_config_offline: 'true' },
+      readonlyFiles: verifierSandbox.readonlyFiles,
+      allowlistedEnv: {
+        CI: '1',
+        COREPACK_ENABLE_NETWORK: '0',
+        npm_config_offline: 'true',
+        ...verifierSandbox.extraEnv,
+      },
     });
     const result = await super.run({ ...spec, ...wrapped });
     // Keep historical verifier output in controller-only artifacts.
@@ -368,7 +379,7 @@ async function executeSlot(input: {
       checker,
       catalog,
       contextClient,
-      repoId: 'memorybox-p3c',
+      repoId: `memorybox-p3c:${slot.task.id}`,
       processingPolicy: {
         allowed_providers: ['claude-code', 'codex'],
         local_only: offline,

@@ -9,6 +9,12 @@ import {
   hydrateOfflineBetterSqlite3,
   resolvePnpmCommand,
 } from '../src/pilot/preflight.js';
+import {
+  PILOT_17_CLOCK_SANDBOX_PATH,
+  PILOT_17_CLOCK_SHA256,
+  freezeVerifiers,
+  verifierGateSandbox,
+} from '../src/pilot/verifiers.js';
 import { summary } from '../src/pilot/report.js';
 
 const dirs: string[] = [];
@@ -139,5 +145,77 @@ it('hydrates better-sqlite3 native binding from offline prebuilds cache and reje
   await hydrateOfflineBetterSqlite3(work, prebuilds);
   expect(await readFile(path.join(pkgDir, 'build', 'Release', 'better_sqlite3.node'), 'utf8')).toBe(
     'fake-addon',
+  );
+});
+
+it('attaches pilot-06 external regression test and pilot-17 fixed clock only in controller verifiers', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'p3c-verifiers-'));
+  dirs.push(root);
+  const repo = path.join(root, 'repo');
+  const out = path.join(root, 'out');
+  const work = path.join(root, 'work');
+  await mkdir(path.join(repo, 'packages/daemon/tests'), { recursive: true });
+  await mkdir(out, { recursive: true });
+  await mkdir(work, { recursive: true });
+  const git = (args: readonly string[]) => command('git', args, repo);
+  await git(['init', '-b', 'main']);
+  await git(['config', 'user.email', 'pilot@example.test']);
+  await git(['config', 'user.name', 'Pilot']);
+  await writeFile(
+    path.join(repo, 'packages/daemon/tests/context-compiler-delta.test.ts'),
+    'export const baseTest = true;\n',
+  );
+  await writeFile(
+    path.join(repo, 'packages/daemon/tests/golden-eval.test.ts'),
+    'export const evalTest = true;\n',
+  );
+  await git(['add', '.']);
+  await git(['commit', '-m', 'ref']);
+  const refSha = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const p06Fixtures = await freezeVerifiers(repo, out, {
+    id: 'pilot-06',
+    category: 'relevant_prior_memory',
+    base: '0'.repeat(40),
+    reference: refSha,
+    objective: 'Fix clock propagation',
+    paths: ['packages/daemon/src/handoff/passive-engine.ts'],
+    gates: [
+      {
+        id: 'pilot-06-tests',
+        argv: ['test', 'packages/daemon/tests/context-compiler-delta.test.ts'],
+      },
+    ],
+  });
+  expect(p06Fixtures).toHaveLength(1);
+  const frozenP06 = await readFile(
+    path.join(out, 'verifiers', 'pilot-06', p06Fixtures[0]!.sha256),
+    'utf8',
+  );
+  expect(frozenP06).toContain('pilot-06 external verifier');
+  expect(
+    await readFile(path.join(repo, 'packages/daemon/tests/context-compiler-delta.test.ts'), 'utf8'),
+  ).toBe('export const baseTest = true;\n');
+  const p06Sandbox = await verifierGateSandbox(out, 'pilot-06', work, p06Fixtures);
+  expect(p06Sandbox.extraEnv).toEqual({});
+
+  const p17Fixtures = await freezeVerifiers(repo, out, {
+    id: 'pilot-17',
+    category: 'stale_or_noisy_history',
+    base: '0'.repeat(40),
+    reference: refSha,
+    objective: 'Golden eval',
+    paths: ['evals/golden-30.json'],
+    gates: [{ id: 'pilot-17-tests', argv: ['test', 'packages/daemon/tests/golden-eval.test.ts'] }],
+  });
+  const p17Sandbox = await verifierGateSandbox(out, 'pilot-17', work, p17Fixtures);
+  expect(p17Sandbox.extraEnv).toEqual({
+    NODE_OPTIONS: `--require ${PILOT_17_CLOCK_SANDBOX_PATH}`,
+  });
+  expect(p17Sandbox.readonlyFiles.some((f) => f.target === PILOT_17_CLOCK_SANDBOX_PATH)).toBe(true);
+
+  await writeFile(path.join(out, 'verifiers', 'pilot-17', PILOT_17_CLOCK_SHA256), 'tampered');
+  await expect(verifierGateSandbox(out, 'pilot-17', work, p17Fixtures)).rejects.toThrow(
+    'clock preload changed',
   );
 });
