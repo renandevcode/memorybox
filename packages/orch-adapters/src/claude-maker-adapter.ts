@@ -86,7 +86,11 @@ export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
 
 export function buildClaudeMakerArgv(
   prompt: string,
-  options?: Pick<ClaudeMakerAdapterOptions, 'model' | 'permissionMode' | 'allowedTools'>,
+  options?: Pick<ClaudeMakerAdapterOptions, 'model' | 'permissionMode' | 'allowedTools'> & {
+    /** Extra flags emitted BEFORE the `--` separator (never after the positional prompt). */
+    readonly extraFlags?: readonly string[];
+    readonly outputFormat?: string;
+  },
 ): readonly string[] {
   const argv: string[] = [
     '-p',
@@ -94,7 +98,7 @@ export function buildClaudeMakerArgv(
     '--strict-mcp-config',
     '--no-session-persistence',
     '--output-format',
-    'json',
+    options?.outputFormat ?? 'json',
     '--permission-mode',
     options?.permissionMode ?? 'acceptEdits',
   ];
@@ -107,7 +111,11 @@ export function buildClaudeMakerArgv(
     argv.push('--allowedTools', options.allowedTools.join(','));
   }
 
-  argv.push(prompt);
+  argv.push(...(options?.extraFlags ?? []));
+
+  // `--allowedTools` is variadic in Claude Code >= 2.1.354: the `--` separator is mandatory so the
+  // prompt is never consumed as a tool name.
+  argv.push('--', prompt);
   return argv;
 }
 
@@ -160,6 +168,16 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       model: this.model,
       permissionMode: this.permissionMode,
       allowedTools: this.allowedTools,
+      ...(this.onExploration
+        ? {
+            outputFormat: 'stream-json',
+            extraFlags: [
+              '--verbose',
+              '--tools',
+              (this.allowedTools ?? ['Read', 'Glob', 'Grep', 'Edit', 'Write']).join(','),
+            ],
+          }
+        : {}),
     });
 
     return buildExecutorSandboxCommand({
@@ -170,19 +188,7 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       allowlistedEnv: this.allowlistedEnv,
       maskDirs: this.maskDirs,
       hideDirs: this.hideDirs,
-      command: [
-        this.claudeBinary,
-        ...claudeArgv.map((arg, index) =>
-          this.onExploration && claudeArgv[index - 1] === '--output-format' ? 'stream-json' : arg,
-        ),
-        ...(this.onExploration
-          ? [
-              '--verbose',
-              '--tools',
-              (this.allowedTools ?? ['Read', 'Glob', 'Grep', 'Edit', 'Write']).join(','),
-            ]
-          : []),
-      ],
+      command: [this.claudeBinary, ...claudeArgv],
     });
   }
 

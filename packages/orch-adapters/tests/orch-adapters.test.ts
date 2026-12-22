@@ -13,7 +13,12 @@ import {
   resolveRefSha,
   runGit,
 } from '@memorybox/orch-runtime';
-import { ClaudeMakerAdapter, FakeAdapter, classifyCliOutput } from '../src/index.js';
+import {
+  ClaudeMakerAdapter,
+  FakeAdapter,
+  buildClaudeMakerArgv,
+  classifyCliOutput,
+} from '../src/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const CLI_FIXTURES_DIR = path.join(REPO_ROOT, 'tests', 'fixtures', 'cli-errors');
@@ -328,5 +333,26 @@ describe('@memorybox/orch-adapters', () => {
     } finally {
       handle.close();
     }
+  });
+
+  it('places `--` immediately before the prompt so variadic --allowedTools never swallows it', () => {
+    const prompt = '# Task: pilot-08 (Update value)';
+    const argv = buildClaudeMakerArgv(prompt, {
+      model: 'claude-sonnet-4-6',
+      allowedTools: ['Read', 'Glob', 'Grep', 'Edit', 'Write'],
+      extraFlags: ['--verbose', '--tools', 'Read,Glob'],
+      outputFormat: 'stream-json',
+    });
+    expect(argv.slice(-2)).toEqual(['--', prompt]);
+    expect(argv.filter((a) => a === '--')).toHaveLength(1);
+    expect(argv[argv.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write');
+    expect(argv[argv.indexOf('--output-format') + 1]).toBe('stream-json');
+    expect(argv.indexOf('--tools')).toBeLessThan(argv.indexOf('--'));
+    expect(argv.indexOf('--verbose')).toBeLessThan(argv.indexOf('--'));
+    expect(argv.indexOf('--allowedTools')).toBeLessThan(argv.indexOf('--'));
+
+    const plain = buildClaudeMakerArgv(prompt);
+    expect(plain.slice(-2)).toEqual(['--', prompt]);
+    expect(plain[plain.indexOf('--output-format') + 1]).toBe('json');
   });
 });
