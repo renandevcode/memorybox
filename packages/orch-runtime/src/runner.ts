@@ -43,6 +43,7 @@ import {
 } from './counterexample-runner.js';
 import type { ContextCompilerPort } from './context-client.js';
 import { runDeterministicGates, type GateCheckOutcome } from './gate-runner.js';
+import { resolveSandboxEmptyDir } from './sandbox.js';
 import {
   createCandidateCommit,
   ensureDisposableWorktree,
@@ -239,6 +240,17 @@ export interface OrchestratorRunnerOptions {
   readonly counterexampleExecutor?: CounterexampleExecutor;
   readonly catalog?: GateCatalog;
   readonly supervisor?: ProcessSupervisor;
+  /**
+   * Optional supervisor used EXCLUSIVELY for deterministic gates (`runDeterministicGates`).
+   * Keeps Maker/Checker executors on the primary `supervisor` so gate-only bwrap wrappers
+   * never nest `bwrap` inside `bwrap` or strip executor output.
+   */
+  readonly gateSupervisor?: ProcessSupervisor;
+  /**
+   * Optional empty read-only directory used as `--ro-bind` mask source. Defaults to
+   * `resolveSandboxEmptyDir(orchestratorHome)` (a sibling outside `orchestratorHome`).
+   */
+  readonly emptyRoDir?: string;
   readonly holderId?: string;
   readonly sourceId?: string;
   readonly allowEmptyDiff?: boolean;
@@ -303,6 +315,8 @@ export class OrchestratorRunner {
   private readonly counterexampleExecutor: CounterexampleExecutor;
   private readonly catalog?: GateCatalog;
   private readonly supervisor: ProcessSupervisor;
+  private readonly gateSupervisor: ProcessSupervisor;
+  private readonly emptyRoDirOverride?: string;
   private readonly holderId: string;
   private readonly sourceId: string;
   private readonly allowEmptyDiff: boolean;
@@ -334,6 +348,8 @@ export class OrchestratorRunner {
       options.counterexampleExecutor ?? new DefaultCounterexampleExecutor();
     this.catalog = options.catalog;
     this.supervisor = options.supervisor ?? new ProcessSupervisor();
+    this.gateSupervisor = options.gateSupervisor ?? this.supervisor;
+    this.emptyRoDirOverride = options.emptyRoDir;
     this.holderId = options.holderId ?? `orch-${process.pid}`;
     this.sourceId = options.sourceId ?? 'orchestrator';
     this.allowEmptyDiff = options.allowEmptyDiff ?? false;
@@ -678,7 +694,7 @@ export class OrchestratorRunner {
     const allPlanRuns = this.repo.listTaskRuns(claimedRun.plan_id);
     const effectiveBaseSha = this.resolveEffectiveBaseSha(plan, task, allPlanRuns);
     const worktreePath = path.join(resolveWorktreesRoot(this.orchestratorHome), runId);
-    const emptyRoDir = path.join(this.orchestratorHome, 'sandbox-empty-ro');
+    const emptyRoDir = this.emptyRoDirOverride ?? resolveSandboxEmptyDir(this.orchestratorHome);
 
     // 2. PREPARING
     const runStartStream = `run:${runId}`;
@@ -1273,7 +1289,7 @@ export class OrchestratorRunner {
 
     const gateResult = await runDeterministicGates({
       repo: this.repo,
-      supervisor: this.supervisor,
+      supervisor: this.gateSupervisor,
       plan,
       task,
       runId,

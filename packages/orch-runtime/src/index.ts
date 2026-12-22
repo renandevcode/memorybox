@@ -3,6 +3,7 @@ export {
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
+  resolveSandboxEmptyDir,
   type BwrapProbeResult,
   type ExecutorSandboxConfig,
   type SandboxCommandSpec,

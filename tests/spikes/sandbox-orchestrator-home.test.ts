@@ -7,6 +7,7 @@ import {
   buildExecutorSandboxCommand,
   ensureDisposableWorktree,
   probeBwrapAvailability,
+  resolveSandboxEmptyDir,
   resolveWorktreesRoot,
   runGit,
 } from '../../packages/orch-runtime/src/index.js';
@@ -67,12 +68,28 @@ describe('orch-runtime sandbox: worktree outside masked orchestratorHome', () =>
     }
   });
 
-  it('places the worktree outside orchestratorHome so the sandbox mount succeeds', () => {
+  it('places the worktree and sandbox empty dir outside orchestratorHome so the sandbox mount succeeds', () => {
     const orchestratorHome = path.join('/home/example', '.orchestrator');
     const root = resolveWorktreesRoot(orchestratorHome);
     expect(path.relative(orchestratorHome, path.join(root, 'run_x')).startsWith('..')).toBe(true);
     expect(root).not.toContain(`${path.sep}.orchestrator${path.sep}`);
     expect(path.dirname(root)).toBe(path.dirname(orchestratorHome));
+
+    const emptyRoot = resolveSandboxEmptyDir(orchestratorHome);
+    expect(path.relative(orchestratorHome, emptyRoot).startsWith('..')).toBe(true);
+    expect(path.dirname(emptyRoot)).toBe(path.dirname(orchestratorHome));
+  });
+
+  it('refuses to nest bwrap inside another executor sandbox', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-bwrap-nest-'));
+    tempDirs.push(root);
+    expect(() =>
+      buildExecutorSandboxCommand({
+        worktreeDir: path.join(root, 'work'),
+        emptyRoDir: resolveSandboxEmptyDir(root),
+        command: ['bwrap', '--', 'true'],
+      }),
+    ).toThrow(/Refusing to nest/);
   });
 
   it('fails closed with a clear error if a worktree sits inside a read-only masked dir', async () => {
@@ -168,6 +185,98 @@ describe('orch-runtime sandbox: worktree outside masked orchestratorHome', () =>
       expect(await fs.readFile(stateDbPath, 'utf8')).toBe(`${STATE_CANARY}\n`);
       expect(await fs.readFile(envPath, 'utf8')).toBe(`${ENV_CANARY}\n`);
       await expect(fs.access(path.join(orchestratorHome, 'pwned.txt'))).rejects.toThrow();
+    });
+
+    it('lets the pilot Maker run when orchestratorHome lives under a hidden outputDir while keeping corpus/verifiers/daemons/state invisible', async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-pilot-sandbox-'));
+      tempDirs.push(root);
+
+      const fakeHome = path.join(root, 'home');
+      const sourceDir = path.join(root, 'source');
+      const outputDir = path.join(root, 'p3c-pilot-live');
+      const slotHome = path.join(outputDir, 'runs', 'pilot-08.with_briefing.1');
+      const emptyRoDir = resolveSandboxEmptyDir(outputDir);
+      tempDirs.push(emptyRoDir);
+
+      await fs.mkdir(path.join(fakeHome, '.orchestrator'), { recursive: true });
+      await fs.writeFile(path.join(fakeHome, '.orchestrator', '.env'), `${ENV_CANARY}\n`, 'utf8');
+      await fs.mkdir(sourceDir, { recursive: true });
+      await fs.writeFile(path.join(sourceDir, 'future-spoiler.txt'), 'SPOILER\n', 'utf8');
+      await fs.mkdir(path.join(outputDir, 'repos', 'pilot-08'), { recursive: true });
+      await fs.mkdir(path.join(outputDir, 'verifiers', 'pilot-08'), { recursive: true });
+      await fs.mkdir(path.join(outputDir, 'd'), { recursive: true });
+      await fs.mkdir(slotHome, { recursive: true });
+      await fs.writeFile(path.join(outputDir, 'corpus.json'), '{"secret":"corpus"}\n', 'utf8');
+      await fs.writeFile(
+        path.join(outputDir, 'verifiers', 'pilot-08', 'frozen.test.ts'),
+        'VERIFIER_SECRET\n',
+        'utf8',
+      );
+      await fs.writeFile(path.join(outputDir, 'd', 'context.token'), 'mb_tok_secret\n', 'utf8');
+      await fs.writeFile(path.join(slotHome, 'state.sqlite'), `${STATE_CANARY}\n`, 'utf8');
+
+      const repoPath = path.join(outputDir, 'repos', 'pilot-08');
+      await fs.writeFile(path.join(repoPath, 'seed.txt'), 'PILOT_BASE_OK\n', 'utf8');
+      await runGit(repoPath, ['init', '-b', 'main']);
+      await runGit(repoPath, ['config', 'user.email', 'test@memorybox.local']);
+      await runGit(repoPath, ['config', 'user.name', 'Test']);
+      await runGit(repoPath, ['add', '-A']);
+      await runGit(repoPath, ['commit', '-m', 'base']);
+      const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+      const worktreeDir = path.join(resolveWorktreesRoot(slotHome), 'run_pilot08');
+      await ensureDisposableWorktree({ repoPath, worktreePath: worktreeDir, baseSha });
+
+      const pilotProbe = `
+        'use strict';
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const [outputDir, slotHome, sourceDir, worktreeDir] = process.argv.slice(1);
+        const attempt = (fn) => { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, code: e.code || 'ERR' }; } };
+        process.stdout.write(JSON.stringify({
+          corpus: attempt(() => fs.readFileSync(path.join(outputDir, 'corpus.json'), 'utf8')),
+          verifier: attempt(() => fs.readFileSync(path.join(outputDir, 'verifiers/pilot-08/frozen.test.ts'), 'utf8')),
+          token: attempt(() => fs.readFileSync(path.join(outputDir, 'd/context.token'), 'utf8')),
+          state: attempt(() => fs.readFileSync(path.join(slotHome, 'state.sqlite'), 'utf8')),
+          source: attempt(() => fs.readFileSync(path.join(sourceDir, 'future-spoiler.txt'), 'utf8')),
+          wtRead: attempt(() => fs.readFileSync(path.join(worktreeDir, 'seed.txt'), 'utf8').trim()),
+          wtWrite: attempt(() => fs.writeFileSync(path.join(worktreeDir, 'edit.ts'), 'export const x = 1;\\n')),
+        }) + '\\n');
+      `;
+
+      const spec = buildExecutorSandboxCommand({
+        worktreeDir,
+        emptyRoDir,
+        homeDir: fakeHome,
+        maskDirs: [sourceDir],
+        hideDirs: [outputDir],
+        command: [process.execPath, '-e', pilotProbe, outputDir, slotHome, sourceDir, worktreeDir],
+      });
+
+      const run = spawnSync(spec.executable, spec.argv, {
+        cwd: spec.cwd,
+        env: spec.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+
+      expect(run.stderr).toBe('');
+      expect(run.status).toBe(0);
+      const report = JSON.parse(run.stdout.trim()) as Record<
+        string,
+        { ok: boolean; code?: string; value?: string }
+      >;
+      expect(report['corpus']?.ok).toBe(false);
+      expect(report['verifier']?.ok).toBe(false);
+      expect(report['token']?.ok).toBe(false);
+      expect(report['state']?.ok).toBe(false);
+      expect(report['source']?.ok).toBe(false);
+      expect(report['wtRead']).toEqual({ ok: true, value: 'PILOT_BASE_OK' });
+      expect(report['wtWrite']?.ok).toBe(true);
+      expect(await fs.readFile(path.join(worktreeDir, 'edit.ts'), 'utf8')).toBe(
+        'export const x = 1;\n',
+      );
     });
   });
 });

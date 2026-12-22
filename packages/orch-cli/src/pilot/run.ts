@@ -17,6 +17,7 @@ import {
   OrchestratorRunner,
   ProcessSupervisor,
   probeBwrapAvailability,
+  resolveSandboxEmptyDir,
   runGit,
   type ContextCompilerPort,
   type MakerExecutor,
@@ -372,9 +373,11 @@ async function executeSlot(input: {
           maskDirs: [source],
           hideDirs: [output],
         });
+    const emptyRoDir = resolveSandboxEmptyDir(output);
     const runner = new OrchestratorRunner({
       repo: repository,
       orchestratorHome: home,
+      emptyRoDir,
       maker,
       checker,
       catalog,
@@ -385,15 +388,9 @@ async function executeSlot(input: {
         local_only: offline,
         external_transmission_allowed: !offline,
       },
-      supervisor: offline
+      gateSupervisor: offline
         ? undefined
-        : new PilotGateSupervisor(
-            source,
-            output,
-            path.join(home, 'gate-empty'),
-            slot.task.id,
-            input.fixtures ?? [],
-          ),
+        : new PilotGateSupervisor(source, output, emptyRoDir, slot.task.id, input.fixtures ?? []),
     });
     const started = performance.now();
     await runner.runAll({ planId: slot.key });

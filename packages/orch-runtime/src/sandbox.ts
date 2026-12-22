@@ -129,6 +129,16 @@ function assertWorktreeOutsideReadOnlyMasks(worktreeDir: string, masks: readonly
 }
 
 /**
+ * Read-only empty directory used as `--ro-bind` mask source: placed as a SIBLING of `baseDir`
+ * (e.g. `~/.orchestrator` -> `~/.orchestrator-sandbox-empty`, `/tmp/pilot` -> `/tmp/pilot-sandbox-empty`)
+ * so it never lives inside a masked `orchestratorHome` or a pilot `hideDirs` output directory.
+ */
+export function resolveSandboxEmptyDir(baseDir: string): string {
+  const resolved = path.resolve(baseDir);
+  return path.join(path.dirname(resolved), `${path.basename(resolved)}-sandbox-empty`);
+}
+
+/**
  * Builds the Linux `bwrap` command line validated in P0.2 (`SEC-001`, `SEC-004`):
  * - `--unshare-user --unshare-pid --die-with-parent`
  * - `--ro-bind / /`, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`
@@ -143,6 +153,11 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   }
 
   const bwrapBinary = config.bwrapBinary ?? 'bwrap';
+  if (path.basename(config.command[0]!) === path.basename(bwrapBinary)) {
+    throw new Error(
+      `Refusing to nest "${bwrapBinary}" inside another executor sandbox (use gateSupervisor for gate-only sandboxing)`,
+    );
+  }
   const realHome = os.homedir();
   const effectiveHome = config.homeDir ?? realHome;
   const safePath = config.pathEnv ?? process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin';
