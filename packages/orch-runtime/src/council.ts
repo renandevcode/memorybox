@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   CouncilReviewSchema,
+  DecisionBriefSchema,
   anonymizeAndShuffleReviews,
   freezeDecisionBrief,
   needsCouncilCrossReview,
@@ -26,6 +27,7 @@ export interface CouncilModel {
     }[];
     readonly maxOutputTokens: 1_200;
     readonly deadlineAt: string;
+    readonly signal: AbortSignal;
   }): Promise<unknown>;
 }
 
@@ -36,15 +38,22 @@ export interface CouncilRunResult {
   readonly warning?: string;
 }
 
-async function beforeDeadline<T>(deadlineAt: string, task: Promise<T>): Promise<T> {
+async function beforeDeadline<T>(
+  deadlineAt: string,
+  task: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const remaining = Date.parse(deadlineAt) - Date.now();
   if (remaining <= 0) throw new Error('Council deadline exceeded');
   let timer: NodeJS.Timeout | undefined;
+  const controller = new AbortController();
   try {
     return await Promise.race([
-      task,
+      task(controller.signal),
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('Council deadline exceeded')), remaining);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Council deadline exceeded'));
+        }, remaining);
       }),
     ]);
   } finally {
@@ -56,7 +65,8 @@ export class CouncilService {
   constructor(
     private readonly repo: OrchestratorRepository,
     private readonly models: readonly CouncilModel[],
-    private readonly checkerCapacityReserved: () => boolean = () => false,
+    private readonly checkerCapacityReserved: () => boolean = () =>
+      repo.hasCheckerCapacityReserved(),
   ) {}
 
   async convene(input: {
@@ -68,7 +78,10 @@ export class CouncilService {
     readonly preferredOrder: readonly string[];
     readonly timeoutMs?: number;
   }): Promise<CouncilRunResult> {
-    const { brief, digest } = freezeDecisionBrief(input.brief);
+    const sanitizedBrief = redactText(
+      JSON.stringify(DecisionBriefSchema.parse(input.brief)),
+    ).redacted;
+    const { brief, digest } = freezeDecisionBrief(JSON.parse(sanitizedBrief) as unknown);
     const sessionId = `council_${randomUUID()}`;
     const startedAt = Date.now();
     const deadlineAt = new Date(
@@ -113,10 +126,11 @@ export class CouncilService {
     const eligible: CouncilModel[] = [];
     const selectedProviders = new Set<string>();
     for (const candidate of candidates) {
+      if (this.checkerCapacityReserved()) break;
       if (selectedProviders.has(candidate.provider)) continue;
       if (Date.now() >= Date.parse(deadlineAt)) break;
       try {
-        if (await beforeDeadline(deadlineAt, candidate.available())) {
+        if (await beforeDeadline(deadlineAt, () => candidate.available())) {
           eligible.push(candidate);
           selectedProviders.add(candidate.provider);
         }
@@ -149,16 +163,16 @@ export class CouncilService {
         : null;
 
     const call = async (model: CouncilModel): Promise<CouncilReview | null> => {
-      if (Date.now() >= Date.parse(deadlineAt)) return null;
+      if (Date.now() >= Date.parse(deadlineAt) || this.checkerCapacityReserved()) return null;
       try {
-        const raw = await beforeDeadline(
-          deadlineAt,
+        const raw = await beforeDeadline(deadlineAt, (signal) =>
           model.review({
             round: 1,
-            brief,
+            brief: structuredClone(brief),
             contextSnapshot: JSON.parse(contextSnapshotJson) as unknown,
             maxOutputTokens: 1_200,
             deadlineAt,
+            signal,
           }),
         );
         const review = CouncilReviewSchema.parse(raw);
@@ -204,17 +218,17 @@ export class CouncilService {
       );
       const cross = await Promise.all(
         reviewers.map(async (reviewer, index) => {
-          if (Date.now() >= Date.parse(deadlineAt)) return null;
+          if (Date.now() >= Date.parse(deadlineAt) || this.checkerCapacityReserved()) return null;
           try {
-            const raw = await beforeDeadline(
-              deadlineAt,
+            const raw = await beforeDeadline(deadlineAt, (signal) =>
               reviewer.model.review({
                 round: 2,
-                brief,
+                brief: structuredClone(brief),
                 contextSnapshot: JSON.parse(contextSnapshotJson) as unknown,
-                otherReviews: anonymous,
+                otherReviews: structuredClone(anonymous),
                 maxOutputTokens: 1_200,
                 deadlineAt,
+                signal,
               }),
             );
             const parsed = CouncilReviewSchema.parse(raw);
@@ -256,10 +270,39 @@ export class CouncilService {
   status(sessionId: string): {
     readonly session: ReturnType<OrchestratorRepository['getCouncilSession']>;
     readonly reviews: ReturnType<OrchestratorRepository['listCouncilReviews']>;
+    readonly resolution?: NonNullable<ReturnType<OrchestratorRepository['getCouncilResolution']>>;
   } {
+    const resolution = this.repo.getCouncilResolution(sessionId);
     return {
+      ...(resolution ? { resolution } : {}),
       session: this.repo.getCouncilSession(sessionId),
       reviews: this.repo.listCouncilReviews(sessionId),
     };
+  }
+
+  resolve(input: {
+    readonly sessionId: string;
+    readonly choice: string;
+    readonly justification: string;
+    readonly memoryBoxRule?: {
+      readonly title: string;
+      readonly bodyMd: string;
+      readonly relatedPaths: readonly string[];
+    };
+  }) {
+    return this.repo.resolveCouncil({
+      sessionId: input.sessionId,
+      choice: redactText(input.choice).redacted,
+      justification: redactText(input.justification).redacted,
+      memoryBoxRule: input.memoryBoxRule
+        ? {
+            title: redactText(input.memoryBoxRule.title).redacted,
+            bodyMd: redactText(input.memoryBoxRule.bodyMd).redacted,
+            relatedPaths: input.memoryBoxRule.relatedPaths.map(
+              (value) => redactText(value).redacted,
+            ),
+          }
+        : undefined,
+    });
   }
 }

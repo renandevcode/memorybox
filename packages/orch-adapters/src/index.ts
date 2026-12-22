@@ -58,3 +58,4 @@ export {
 } from './fake-shadow-architect.js';
 
 export * from './agy-checker-adapter.js';
+export { CouncilCliAdapter, type CouncilCliAdapterOptions } from './council-cli-adapter.js';

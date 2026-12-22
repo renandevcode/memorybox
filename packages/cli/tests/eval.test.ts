@@ -89,4 +89,61 @@ describe('mb eval replay', () => {
     expect(result.delta.tokens).toBe(20);
     expect(errors).toEqual([]);
   });
+
+  it('records a fresh Checker result for each frozen historical run', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-eval-live-'));
+    roots.push(dir);
+    const source = path.join(dir, 'historical.json');
+    const outputPath = path.join(dir, 'candidate.json');
+    const historical = {
+      run_id: 'run-frozen',
+      base_commit: 'a'.repeat(40),
+      context_snapshot: { snapshot_id: 'before-discussion', briefing: 'frozen' },
+      policy_version: 'p1',
+      skill_version: 's1',
+      acceptance: [],
+      repo_path: dir,
+      task_id: 'task',
+      plan: {},
+      diff: 'diff',
+      tokens: 0,
+    };
+    await fs.writeFile(
+      source,
+      JSON.stringify({
+        format: 'memorybox-replay-v1',
+        source_digest: '0'.repeat(64),
+        runs: [historical],
+      }),
+    );
+    const output: string[] = [];
+    const errors: string[] = [];
+    let receivedSnapshot = '';
+    await runEvalCommand(
+      ['replay', '--input', source, '--output', outputPath, '--checker', 'agy'],
+      io(dir, output, errors),
+      {
+        checkerReplay: async (artifact, checker) => {
+          receivedSnapshot = String(
+            artifact.runs[0]?.context_snapshot &&
+              (artifact.runs[0].context_snapshot as { snapshot_id: string }).snapshot_id,
+          );
+          expect(checker).toBe('agy');
+          return {
+            ...artifact,
+            runs: artifact.runs.map((run) => ({
+              ...run,
+              checker_results: [{ provider: 'google', result: { verdict: 'ACCEPTED' } }],
+            })),
+          };
+        },
+      },
+    );
+    expect(receivedSnapshot).toBe('before-discussion');
+    const recorded = JSON.parse(await fs.readFile(outputPath, 'utf8')) as {
+      runs: Array<{ checker_results?: unknown[] }>;
+    };
+    expect(recorded.runs[0]?.checker_results).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
 });

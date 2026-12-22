@@ -37,6 +37,7 @@ import {
   type TelegramBotApiClient,
 } from '@memorybox/orch-telegram';
 import { runDaemonCommand } from './daemon.js';
+import { runOrchEvalCommand } from './eval.js';
 import { loadPlanInputFile } from './plan-loader.js';
 
 export interface OrchCliIO {
@@ -205,6 +206,7 @@ function printHelp(io: OrchCliIO): void {
       '',
       'Commands:',
       '  orch pilot (--estimate | --offline | --live) --output-dir <path>',
+      '  orch eval replay --input <artifact.json> --output <candidate.json> [--checker auto|codex|agy]',
       '  orch learn report [--since <iso>] [--output-dir <dir>] [--emit-proposals] [--db <path>] [--home <dir>] [--json]',
       '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
@@ -247,6 +249,11 @@ export async function runOrchCli(
     if (process.env.MEMORYBOX_ROLE === 'executor') return 1;
     const { runOrchMcp } = await import('@memorybox/orch-mcp');
     return runOrchMcp(argv.slice(1));
+  }
+  if (command === 'eval') {
+    if (process.env['MEMORYBOX_ROLE'] === 'executor') return 1;
+    const checker = options.checkerOverride;
+    return runOrchEvalCommand(argv.slice(1), io, checker ? () => checker : undefined);
   }
   let parsed: ParsedFlags;
   try {

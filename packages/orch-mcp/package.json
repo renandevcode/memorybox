@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@memorybox/contracts": "workspace:*",
+    "@memorybox/orch-adapters": "workspace:*",
     "@memorybox/orch-core": "workspace:*",
     "@memorybox/orch-persistence": "workspace:*",
     "@memorybox/orch-runtime": "workspace:*",

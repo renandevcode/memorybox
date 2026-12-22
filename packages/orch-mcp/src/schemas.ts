@@ -101,3 +101,20 @@ export const CouncilConveneInputSchema = z
   .strict();
 
 export const CouncilStatusInputSchema = z.object({ session_id: id }).strict();
+
+export const CouncilResolveInputSchema = z
+  .object({
+    explicit_user_choice: z.literal(true),
+    session_id: id,
+    choice: z.string().trim().min(1).max(1_000),
+    justification: z.string().trim().min(1).max(2_000),
+    memorybox_rule: z
+      .object({
+        title: z.string().trim().min(1).max(200),
+        body_md: z.string().trim().min(1).max(2_000),
+        related_paths: z.array(z.string().min(1).max(300)).max(50).default([]),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();

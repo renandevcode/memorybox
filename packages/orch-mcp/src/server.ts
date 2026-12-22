@@ -22,6 +22,7 @@ import {
   CouncilConveneInputSchema,
   CouncilStatusInputSchema,
   CouncilTriggerInputSchema,
+  CouncilResolveInputSchema,
 } from './schemas.js';
 
 function safeJson(value: unknown): string {
@@ -294,6 +295,41 @@ export function createOrchMcpServer({
       council
         ? result(council.status(input.session_id))
         : result({ message: 'O Conselho não está disponível nesta sessão.' }, true),
+  );
+  server.registerTool(
+    'council_resolve',
+    {
+      description:
+        'Record the user-selected Council conclusion after an explicit human choice. It does not approve or execute any Orchestrator plan.',
+      inputSchema: CouncilResolveInputSchema,
+    },
+    (input) => {
+      if (!council)
+        return result({ message: 'O Conselho não está disponível nesta sessão.' }, true);
+      try {
+        const resolution = council.resolve({
+          sessionId: input.session_id,
+          choice: input.choice,
+          justification: input.justification,
+          memoryBoxRule: input.memorybox_rule
+            ? {
+                title: input.memorybox_rule.title,
+                bodyMd: input.memorybox_rule.body_md,
+                relatedPaths: input.memorybox_rule.related_paths,
+              }
+            : undefined,
+        });
+        return result(resolution);
+      } catch (error) {
+        return result(
+          {
+            message:
+              error instanceof Error ? error.message : 'Não foi possível registrar a decisão.',
+          },
+          true,
+        );
+      }
+    },
   );
   return server;
 }

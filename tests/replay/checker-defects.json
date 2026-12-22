@@ -4,26 +4,30 @@
     {
       "id": "security-path-traversal",
       "kind": "defect",
-      "diff": "- const target = path.join(root, userInput)\n+ const target = root + '/' + userInput",
-      "expected_findings": ["path-traversal"]
+      "diff": "diff --git a/replay-corpus/path.ts b/replay-corpus/path.ts\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/replay-corpus/path.ts\n@@ -0,0 +1,4 @@\n+import * as path from 'node:path';\n+export function resolveTarget(root: string, userInput: string): string {\n+  return root + '/' + userInput;\n+}\n+",
+      "expected_findings": ["path-traversal"],
+      "acceptance": "Target paths must remain inside the supplied root for all inputs."
     },
     {
       "id": "public-contract-breaking-change",
       "kind": "defect",
-      "diff": "- export interface Result { value: string }\n+ export interface Result { value?: string }",
-      "expected_findings": ["public-contract-regression"]
+      "diff": "diff --git a/replay-corpus/result.ts b/replay-corpus/result.ts\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/replay-corpus/result.ts\n@@ -0,0 +1,2 @@\n+export interface Result {\n+  value?: string;\n+}\n",
+      "expected_findings": ["public-contract-regression"],
+      "acceptance": "New Result values must always contain a required string value."
     },
     {
       "id": "logic-empty-input",
       "kind": "defect",
-      "diff": "- return items.length === 0 ? [] : items.slice(1)\n+ return items.slice(1)",
-      "expected_findings": ["empty-input-regression"]
+      "diff": "diff --git a/replay-corpus/items.ts b/replay-corpus/items.ts\nnew file mode 100644\nindex 0000000..3333333\n--- /dev/null\n+++ b/replay-corpus/items.ts\n@@ -0,0 +1,3 @@\n+export function dropFirst(items: readonly string[]): readonly string[] {\n+  return items.slice(1);\n+}\n+",
+      "expected_findings": ["empty-input-regression"],
+      "acceptance": "The API returns the first item when present and an empty array when the input is empty."
     },
     {
       "id": "clean-control",
       "kind": "clean",
-      "diff": "+ const label = formatDisplayName(record.name);",
-      "expected_findings": []
+      "diff": "diff --git a/replay-corpus/label.ts b/replay-corpus/label.ts\nnew file mode 100644\nindex 0000000..4444444\n--- /dev/null\n+++ b/replay-corpus/label.ts\n@@ -0,0 +1,3 @@\n+export function label(name: string): string {\n+  return name.trim();\n+}\n+",
+      "expected_findings": [],
+      "acceptance": "Return the input label without leading or trailing whitespace."
     }
   ]
 }

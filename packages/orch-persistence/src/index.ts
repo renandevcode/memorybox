@@ -30,6 +30,7 @@ export {
   type AttemptStatus,
   type AcceptanceEvidenceRecord,
   type CouncilReviewRecord,
+  type CouncilResolutionRecord,
   type CouncilSessionRecord,
   type ApprovedPlanSnapshotRecord,
   type DecisionRecord,

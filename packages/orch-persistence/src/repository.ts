@@ -533,6 +533,14 @@ export interface CouncilReviewRecord {
   readonly created_at: string;
 }
 
+export interface CouncilResolutionRecord {
+  readonly session_id: string;
+  readonly choice: string;
+  readonly justification: string;
+  readonly memorybox_proposal_id: string | null;
+  readonly resolved_at: string;
+}
+
 export type ApprovePlanChallengeCasResult =
   | {
       readonly applied: true;
@@ -657,10 +665,125 @@ export class OrchestratorRepository {
     );
   }
 
+  hasCheckerCapacityReserved(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS active FROM task_runs
+      WHERE state IN ('QUEUED','CLAIMED','PREPARING','EXECUTING','GATE_RUNNING','REVIEWING','INTEGRATING','RETRY_QUEUED','WAITING_QUOTA','RECOVERING')
+      LIMIT 1`,
+      )
+      .get() as { readonly active: number } | undefined;
+    return row !== undefined;
+  }
+
   listCouncilReviews(sessionId: string): readonly CouncilReviewRecord[] {
     return this.db
       .prepare('SELECT * FROM council_reviews WHERE session_id=? ORDER BY round, reviewer_label')
       .all(sessionId) as CouncilReviewRecord[];
+  }
+
+  getCouncilResolution(sessionId: string): CouncilResolutionRecord | null {
+    return (
+      (this.db.prepare('SELECT * FROM council_resolutions WHERE session_id=?').get(sessionId) as
+        CouncilResolutionRecord | undefined) ?? null
+    );
+  }
+
+  resolveCouncil(input: {
+    readonly sessionId: string;
+    readonly choice: string;
+    readonly justification: string;
+    readonly memoryBoxRule?: {
+      readonly title: string;
+      readonly bodyMd: string;
+      readonly relatedPaths: readonly string[];
+    };
+  }): CouncilResolutionRecord {
+    if (!input.choice.trim() || !input.justification.trim())
+      throw new Error('A Council choice and justification are required');
+    const now = new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      const session = this.getCouncilSession(input.sessionId);
+      if (!session) throw new Error('Council session not found');
+      if (session.state !== 'SYNTHESIZED')
+        throw new Error('Only a synthesized Council session can be resolved');
+      const proposalId = input.memoryBoxRule ? generateUlid() : null;
+      const record: CouncilResolutionRecord = {
+        session_id: input.sessionId,
+        choice: input.choice,
+        justification: input.justification,
+        memorybox_proposal_id: proposalId,
+        resolved_at: now,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO council_resolutions(session_id,choice,justification,memorybox_proposal_id,resolved_at) VALUES (?,?,?,?,?)`,
+        )
+        .run(
+          record.session_id,
+          record.choice,
+          record.justification,
+          record.memorybox_proposal_id,
+          record.resolved_at,
+        );
+      this.transitionCouncil({
+        sessionId: input.sessionId,
+        toState: 'RESOLVED',
+        payload: {
+          choice: input.choice,
+          justification: input.justification,
+          resolved_by: 'council_resolve',
+        },
+      });
+      if (input.memoryBoxRule && proposalId) {
+        const stream = `council:${input.sessionId}`;
+        const event = this.appendEventInternal({
+          stream,
+          runId: null,
+          eventType: 'rule.proposed',
+          fencingToken: null,
+          payload: {
+            proposal_id: proposalId,
+            source_decision_id: input.sessionId,
+            title: input.memoryBoxRule.title,
+            target_state: 'proposed',
+          },
+          createdAt: now,
+        });
+        this.appendOutboxInternal(
+          {
+            schema_version: 1,
+            event_id: event.eventId,
+            source_id: 'orchestrator',
+            stream,
+            seq: event.streamSeq,
+            epoch: null,
+            occurred_at: now,
+            provenance: {
+              origin: 'agent',
+              integrity: 'unverified',
+              taint: 'unknown',
+              review: 'unreviewed',
+              channel: 'agent_runtime',
+            },
+            event_type: 'rule.proposed',
+            payload: {
+              proposal_id: proposalId,
+              source_decision_id: input.sessionId,
+              title: input.memoryBoxRule.title,
+              body_md: input.memoryBoxRule.bodyMd,
+              scope: 'project',
+              authority: 'convention',
+              related_paths: [...input.memoryBoxRule.relatedPaths],
+              target_state: 'proposed',
+            },
+          },
+          now,
+        );
+      }
+      return record;
+    });
+    return tx();
   }
 
   transitionCouncil(input: {

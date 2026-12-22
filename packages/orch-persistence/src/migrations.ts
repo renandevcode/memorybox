@@ -615,6 +615,16 @@ CREATE TABLE council_events (
 CREATE INDEX idx_council_events_session ON council_events(session_id, seq);
 `;
 
+const MIGRATION_011_SQL = `
+CREATE TABLE council_resolutions (
+  session_id TEXT PRIMARY KEY REFERENCES council_sessions(session_id) ON DELETE CASCADE,
+  choice TEXT NOT NULL,
+  justification TEXT NOT NULL,
+  memorybox_proposal_id TEXT,
+  resolved_at TEXT NOT NULL
+);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -651,6 +661,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   { version: 8, name: '008_provider_policy', sql: MIGRATION_008_SQL },
   { version: 9, name: '009_blackboard_snapshots_and_acceptance', sql: MIGRATION_009_SQL },
   { version: 10, name: '010_council_sessions', sql: MIGRATION_010_SQL },
+  { version: 11, name: '011_council_resolutions', sql: MIGRATION_011_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

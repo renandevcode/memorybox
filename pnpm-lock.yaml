@@ -221,6 +221,9 @@ importers:
       '@memorybox/mcp-shim':
         specifier: workspace:*
         version: link:../mcp-shim
+      '@memorybox/redaction':
+        specifier: workspace:*
+        version: link:../redaction
       '@memorybox/storage-local':
         specifier: workspace:*
         version: link:../storage-local
@@ -326,6 +329,9 @@ importers:
       '@memorybox/orch-telegram':
         specifier: workspace:*
         version: link:../orch-telegram
+      '@memorybox/redaction':
+        specifier: workspace:*
+        version: link:../redaction
       yaml:
         specifier: ^2.7.0
         version: 2.9.1
@@ -347,6 +353,9 @@ importers:
       '@memorybox/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@memorybox/orch-adapters':
+        specifier: workspace:*
+        version: link:../orch-adapters
       '@memorybox/orch-core':
         specifier: workspace:*
         version: link:../orch-core

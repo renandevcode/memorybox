@@ -1,8 +1,10 @@
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { generateUlid } from '@memorybox/orch-core';
 import type { PlanSpec } from '@memorybox/contracts';
+import { CouncilCliAdapter, type CouncilCliAdapterOptions } from '@memorybox/orch-adapters';
 import {
   openOrchestratorDb,
   OrchestratorRepository,
@@ -30,6 +32,27 @@ export {
   policyDigest,
 } from './blackboard.js';
 export * from './schemas.js';
+
+export function createDefaultCouncilModels(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  maskDirs: readonly string[] = [],
+): readonly CouncilCliAdapter[] {
+  const options: CouncilCliAdapterOptions[] = [
+    { provider: 'openai', modelId: env['ORCH_COUNCIL_CODEX_MODEL'] ?? 'gpt-6.2-sol' },
+    {
+      provider: 'google',
+      modelId: 'gemini-4-neon-medium',
+      credentialHome: env['ORCH_COUNCIL_AGY_CREDENTIAL_HOME'],
+    },
+  ];
+  if (env['ANTHROPIC_API_KEY']) {
+    options.push({
+      provider: 'anthropic',
+      modelId: env['ORCH_COUNCIL_CLAUDE_MODEL'] ?? 'claude-sonnet-4-6',
+    });
+  }
+  return options.map((option) => new CouncilCliAdapter({ ...option, maskDirs }));
+}
 
 function reportError(err: unknown): void {
   process.stderr.write(
@@ -62,9 +85,8 @@ export async function runOrchMcp(args: string[]): Promise<number> {
       args,
       options: { db: { type: 'string' }, home: { type: 'string' } },
     });
-    const handle = openOrchestratorDb({
-      dbPath: values.db ?? resolveDefaultStateDbPath(values.home),
-    });
+    const dbPath = values.db ?? resolveDefaultStateDbPath(values.home);
+    const handle = openOrchestratorDb({ dbPath });
     let bot: TelegramHitlBot | undefined;
     try {
       const repo = new OrchestratorRepository(handle.db);
@@ -75,7 +97,10 @@ export async function runOrchMcp(args: string[]): Promise<number> {
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
       });
-      const council = new CouncilService(repo, []);
+      const maskDirs = [process.cwd(), path.dirname(path.resolve(dbPath))].filter(
+        (dir) => dir !== os.homedir() && dir !== path.parse(dir).root && dir !== os.tmpdir(),
+      );
+      const council = new CouncilService(repo, createDefaultCouncilModels(process.env, maskDirs));
       const councilSnapshot = async (brief: unknown) => {
         const parsed = brief as {
           problem: string;

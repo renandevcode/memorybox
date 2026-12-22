@@ -113,4 +113,35 @@ describe('Council orchestration', () => {
       reserved.close();
     }
   });
+
+  it('applies the active provider policy and preference order before calling models', async () => {
+    const calls: string[] = [];
+    const models = ['openai', 'google', 'anthropic'].map((provider) => ({
+      ...model(provider, review(provider), review(provider), []),
+      available: async () => {
+        calls.push(`available:${provider}`);
+        return true;
+      },
+      review: async (request: Parameters<CouncilModel['review']>[0]) => {
+        calls.push(`review:${provider}:${request.round}`);
+        return review(provider);
+      },
+    }));
+    const fixture = setup(models);
+    try {
+      const result = await fixture.service.convene({
+        brief,
+        contextSnapshot: { frozen: true },
+        allowedProviders: ['google', 'openai'],
+        excludedProviders: ['google'],
+        preferredOrder: ['google', 'openai'],
+      });
+      expect(result.state).toBe('SYNTHESIZED');
+      expect(calls).toContain('review:openai:1');
+      expect(calls).not.toContain('review:google:1');
+      expect(calls).not.toContain('review:anthropic:1');
+    } finally {
+      fixture.close();
+    }
+  });
 });

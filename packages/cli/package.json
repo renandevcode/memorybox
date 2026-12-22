@@ -22,6 +22,7 @@
     "@memorybox/core": "workspace:*",
     "@memorybox/daemon": "workspace:*",
     "@memorybox/mcp-shim": "workspace:*",
+    "@memorybox/redaction": "workspace:*",
     "@memorybox/storage-local": "workspace:*",
     "zod": "^3.24.1"
   },

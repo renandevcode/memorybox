@@ -15,11 +15,13 @@ import {
   PlanSubmissionService,
   runGit,
   type PlanStatusReport,
+  type CouncilModel,
 } from '@memorybox/orch-runtime';
 import {
   checkBlackboardSpec,
   compilePlanMarkdown,
   createOrchMcpServer,
+  createDefaultCouncilModels,
   factsDigest,
   loadBlackboardPlan,
   policyDigest,
@@ -31,6 +33,20 @@ const bins = [
   [fileURLToPath(new URL('../../orch-cli/dist/bin.js', import.meta.url)), 'mcp'],
 ];
 const roots: string[] = [];
+
+it('wires the standard read-only Council providers and keeps Claude opt-in', () => {
+  const defaults = createDefaultCouncilModels({});
+  expect(defaults.map((model) => [model.provider, model.modelId])).toEqual([
+    ['openai', 'gpt-6.2-sol'],
+    ['google', 'gemini-4-neon-medium'],
+  ]);
+  expect(
+    createDefaultCouncilModels({
+      ANTHROPIC_API_KEY: 'configured',
+      ORCH_COUNCIL_CLAUDE_MODEL: 'claude-sonnet-4-6',
+    }).map((model) => model.provider),
+  ).toEqual(['openai', 'google', 'anthropic']);
+});
 function temp() {
   const dir = mkdtempSync(join(tmpdir(), 'p3b-mcp-'));
   roots.push(dir);
@@ -52,6 +68,7 @@ const tools = [
   'council_convene',
   'council_evaluate_trigger',
   'council_status',
+  'council_resolve',
 ].sort();
 const task = {
   id: 't1',
@@ -325,7 +342,25 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
       'PLAN.md changed after approval.',
     );
 
-    const { client, call } = await connectPlanner(service, repo, new CouncilService(repo, []));
+    const consensus = {
+      recommendation: 'Use the additive migration.',
+      alternatives: ['Rebuild the table'],
+      risks: [],
+      cheapest_experiment: 'Run the migration test.',
+      what_would_change_my_mind: 'A failed rollback test.',
+    };
+    const councilModels: CouncilModel[] = ['openai', 'google'].map((provider) => ({
+      provider,
+      modelId: `${provider}-test`,
+      quotaPoolId: `${provider}-test-pool`,
+      available: async () => true,
+      review: async () => consensus,
+    }));
+    const { client, call } = await connectPlanner(
+      service,
+      repo,
+      new CouncilService(repo, councilModels),
+    );
     try {
       expect(
         await call('provider_policy_set', {
@@ -377,8 +412,35 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
           evidence: ['test'],
         },
       });
-      expect(councilRun.state).toBe('WAITING_CAPACITY');
-      expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('WAITING_CAPACITY');
+      expect(councilRun.state).toBe('SYNTHESIZED');
+      expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('SYNTHESIZED');
+      expect(
+        await call('council_resolve', {
+          explicit_user_choice: true,
+          session_id: councilRun.session_id,
+          choice: 'Use the additive migration.',
+          justification: 'The rollback test covers the principal risk.',
+          memorybox_rule: {
+            title: 'Prefer additive schema changes',
+            body_md: 'Use additive migrations and preserve rollback paths.',
+            related_paths: ['packages/storage/migrations'],
+          },
+        }),
+      ).toMatchObject({ session_id: councilRun.session_id, choice: 'Use the additive migration.' });
+      expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('RESOLVED');
+      expect(repo.getCouncilResolution(councilRun.session_id)?.choice).toBe(
+        'Use the additive migration.',
+      );
+      const proposalOutbox = repo.db
+        .prepare(
+          "SELECT envelope_json FROM outbox WHERE event_type='rule.proposed' ORDER BY outbox_id DESC LIMIT 1",
+        )
+        .get() as { envelope_json: string };
+      expect(JSON.parse(proposalOutbox.envelope_json)).toMatchObject({
+        event_type: 'rule.proposed',
+        provenance: { origin: 'agent', integrity: 'unverified', review: 'unreviewed' },
+        payload: { title: 'Prefer additive schema changes', target_state: 'proposed' },
+      });
     } finally {
       await client.close();
     }
