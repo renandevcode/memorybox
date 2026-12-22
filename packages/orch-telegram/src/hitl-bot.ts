@@ -364,7 +364,19 @@ export class TelegramHitlBot {
     return this.deliverOpenCards({ includeStaleResends: true });
   }
 
-  private async handleAuthorizedCallback(update: TelegramUpdate, nowIso: string): Promise<void> {
+  private async handleAuthorizedCallback(
+    update: TelegramUpdate,
+    nowIso: string,
+    persist: () => void,
+  ): Promise<void> {
+    const answer = (params: Parameters<TelegramBotApiClient['answerCallbackQuery']>[0]) => {
+      persist();
+      return this.api.answerCallbackQuery(params);
+    };
+    const edit = (params: Parameters<TelegramBotApiClient['editMessageText']>[0]) => {
+      persist();
+      return this.api.editMessageText(params);
+    };
     const cq = update.callback_query;
     if (cq === undefined || cq.data === undefined) {
       return;
@@ -372,7 +384,7 @@ export class TelegramHitlBot {
 
     const parsed = parseTelegramCallbackData(cq.data);
     if (parsed.kind === 'invalid') {
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Callback inválido ignorado.',
       });
@@ -389,7 +401,7 @@ export class TelegramHitlBot {
         challenge.telegram_chat_id !== String(cq.message?.chat.id) ||
         challenge.telegram_message_id !== cq.message?.message_id
       ) {
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text: 'Cartão de aprovação inválido ou substituído.',
         });
@@ -406,6 +418,7 @@ export class TelegramHitlBot {
 
       if (!cas.applied) {
         if (cas.reason === 'expired') {
+          persist();
           await this.sweepExpiredPlanApprovals();
         }
         const msg =
@@ -414,7 +427,7 @@ export class TelegramHitlBot {
             : cas.reason === 'spec_hash_mismatch'
               ? 'Erro de integridade: spec_hash divergente (SEC-002).'
               : 'Aprovação de plano já processada anteriormente.';
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text: msg,
         });
@@ -428,7 +441,7 @@ export class TelegramHitlBot {
           status: 'APPROVED',
           taskCount: cas.imported?.runs.length,
         });
-        await this.api.editMessageText({
+        await edit({
           chat_id: cq.message.chat.id,
           message_id: cq.message.message_id,
           text: resolved.text,
@@ -436,7 +449,7 @@ export class TelegramHitlBot {
         });
       }
 
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Plano aprovado fora de banda.',
       });
@@ -454,9 +467,10 @@ export class TelegramHitlBot {
 
       if (!cas.applied) {
         if (cas.reason === 'expired') {
+          persist();
           await this.sweepExpiredPlanApprovals();
         }
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text:
             cas.reason === 'expired'
@@ -473,7 +487,7 @@ export class TelegramHitlBot {
           status: 'DENIED',
           cause: 'Rejeitado pelo usuário via Telegram (DENY explícito)',
         });
-        await this.api.editMessageText({
+        await edit({
           chat_id: cq.message.chat.id,
           message_id: cq.message.message_id,
           text: denied.text,
@@ -481,7 +495,7 @@ export class TelegramHitlBot {
         });
       }
 
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Plano rejeitado (DENY). Nenhuma tarefa enfileirada.',
       });
@@ -491,7 +505,7 @@ export class TelegramHitlBot {
     if (parsed.kind === 'option') {
       const dec = this.repo.getDecision(parsed.decisionId);
       if (dec === null) {
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text: 'Decisão não encontrada.',
         });
@@ -501,7 +515,7 @@ export class TelegramHitlBot {
       const question = JSON.parse(dec.question_json) as WorkerQuestion;
       const option = resolveOptionFromToken(question, parsed.optionToken);
       if (option === null) {
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text: 'Opção inválida.',
         });
@@ -521,9 +535,10 @@ export class TelegramHitlBot {
 
       if (!cas.applied) {
         if (cas.reason === 'expired') {
+          persist();
           await this.sweepExpiredDecisions();
         }
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text:
             cas.reason === 'expired'
@@ -549,7 +564,7 @@ export class TelegramHitlBot {
             });
 
       if (cq.message !== undefined) {
-        await this.api.editMessageText({
+        await edit({
           chat_id: cq.message.chat.id,
           message_id: cq.message.message_id,
           text: resolvedCard.text,
@@ -557,7 +572,7 @@ export class TelegramHitlBot {
         });
       }
 
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: `Registrado: ${option.label}`,
       });
@@ -574,7 +589,7 @@ export class TelegramHitlBot {
       });
 
       if (!cas.applied) {
-        await this.api.answerCallbackQuery({
+        await answer({
           callback_query_id: cq.id,
           text:
             cas.reason === 'expired'
@@ -590,7 +605,7 @@ export class TelegramHitlBot {
           taskId: cas.run.task_id,
           cause: 'Adiada pelo usuário (DENY explícito)',
         });
-        await this.api.editMessageText({
+        await edit({
           chat_id: cq.message.chat.id,
           message_id: cq.message.message_id,
           text: deniedCard.text,
@@ -598,7 +613,7 @@ export class TelegramHitlBot {
         });
       }
 
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Tarefa mantida pausada (Adiar = DENY).',
       });
@@ -608,7 +623,7 @@ export class TelegramHitlBot {
     // kind === 'propose_rule' ("Vale sempre?")
     const dec = this.repo.getDecision(parsed.decisionId);
     if (dec === null || dec.chosen_option_id === null || dec.agent_instruction_diff_hash !== null) {
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Decisão não elegível para proposta de regra.',
       });
@@ -633,7 +648,7 @@ export class TelegramHitlBot {
     });
 
     if (!prop.applied) {
-      await this.api.answerCallbackQuery({
+      await answer({
         callback_query_id: cq.id,
         text: 'Proposta de regra já registrada anteriormente.',
       });
@@ -646,7 +661,7 @@ export class TelegramHitlBot {
         taskId: run?.task_id ?? dec.run_id,
         chosenOptionLabel: chosenLabel,
       });
-      await this.api.editMessageText({
+      await edit({
         chat_id: cq.message.chat.id,
         message_id: cq.message.message_id,
         text: confirmed.text,
@@ -654,7 +669,7 @@ export class TelegramHitlBot {
       });
     }
 
-    await this.api.answerCallbackQuery({
+    await answer({
       callback_query_id: cq.id,
       text: 'Proposta enviada para quarentena (proposed).',
     });
@@ -664,7 +679,7 @@ export class TelegramHitlBot {
    * Executes one deterministic long-poll cycle:
    * 1. Sweeps expired decisions (= DENY).
    * 2. Calls `getUpdates` from persisted SQLite `poll_offset`.
-   * 3. For each update, persists update + advances `poll_offset` in SQLite BEFORE handling.
+   * 3. Commits the idempotent decision/approval before acknowledging the update in SQLite.
    * 4. Rejects unauthorized `from.id` / non-private `chat.id` with zero state mutation.
    */
   async pollOnce(): Promise<PollOnceReport> {
@@ -689,30 +704,40 @@ export class TelegramHitlBot {
       const msg = update.message;
 
       const kind: 'callback_query' | 'message' | 'ignored' =
-        cq !== undefined ? 'callback_query' : msg !== undefined ? 'message' : 'ignored';
+        cq !== undefined ? 'callback_query' : typeof msg?.text === 'string' ? 'message' : 'ignored';
       const fromId = cq?.from.id ?? msg?.from?.id ?? null;
       const chatId = cq?.message?.chat.id ?? msg?.chat.id ?? null;
       const chatType = cq?.message?.chat.type ?? msg?.chat.type ?? null;
-      const authorized = this.isAuthorized(fromId, chatId, chatType);
+      const authorized = kind !== 'ignored' && this.isAuthorized(fromId, chatId, chatType);
       const rawSummary = cq?.data ?? msg?.text ?? kind;
 
-      // Persist received update BEFORE advancing offset (crash-safe durability)
-      const persisted = this.repo.recordTelegramUpdateAndAdvanceOffset({
-        updateId: update.update_id,
-        fromId,
-        chatId,
-        chatType,
-        kind,
-        authorized,
-        payloadRedacted: redactText(rawSummary).redacted.slice(0, 500),
-        nowIso,
-      });
-      nextOffset = persisted.nextOffset;
-
-      if (persisted.alreadyProcessed) {
+      if (this.repo.hasProcessedTelegramUpdate(update.update_id)) {
         ignoredDuplicates += 1;
         continue;
       }
+      // Commit the cursor after the durable CAS and before the first UI response. Redelivery
+      // recovers crashes before the CAS, and stale callback answers cannot wedge polling.
+      let persisted = false;
+      const persist = () => {
+        if (persisted) return;
+        const result = this.repo.recordTelegramUpdateAndAdvanceOffset({
+          updateId: update.update_id,
+          fromId,
+          chatId,
+          chatType,
+          kind,
+          authorized,
+          payloadRedacted: redactText(rawSummary).redacted.slice(0, 500),
+          nowIso,
+        });
+        nextOffset = result.nextOffset;
+        persisted = true;
+      };
+
+      if (authorized && kind === 'callback_query') {
+        await this.handleAuthorizedCallback(update, nowIso, persist);
+      }
+      persist();
 
       if (!authorized) {
         ignoredUnauthorized += 1;
@@ -720,9 +745,6 @@ export class TelegramHitlBot {
       }
 
       processedAuthorized += 1;
-      if (kind === 'callback_query') {
-        await this.handleAuthorizedCallback(update, nowIso);
-      }
     }
 
     return {
@@ -753,13 +775,20 @@ export class TelegramHitlBot {
     };
   }
 
-  startPolling(options?: { readonly onError?: (error: unknown) => void }): void {
+  startPolling(options?: {
+    readonly onError?: (error: unknown) => void;
+    readonly shouldPoll?: () => boolean;
+  }): void {
     if (this.polling) return;
     this.polling = true;
     this.pollLoopPromise = (async () => {
       let boot = true;
       while (this.polling) {
         try {
+          if (options?.shouldPoll?.() === false) {
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            continue;
+          }
           if (boot) {
             await this.onBootResendStaleCards();
             await this.onBootResendStalePlanApprovalCards();

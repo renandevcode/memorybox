@@ -12,16 +12,19 @@ import {
 } from '@memorybox/orch-persistence';
 import {
   OrchestratorRunner,
+  acquireDaemonLock,
   PlanSubmissionService,
   evaluateRepositoryLevel2Gate,
   formatMorningDigestCli,
   generateMorningDigest,
   recoverOrchestratorState,
+  redactString,
   terminateProcessGroup,
   type CheckerExecutor,
   type MakerExecutor,
 } from '@memorybox/orch-runtime';
 import {
+  AgyCheckerAdapter,
   ClaudeMakerAdapter,
   CodexCheckerAdapter,
   FakeAdapter,
@@ -32,6 +35,7 @@ import {
   TelegramHitlBot,
   type TelegramBotApiClient,
 } from '@memorybox/orch-telegram';
+import { runDaemonCommand } from './daemon.js';
 import { loadPlanInputFile } from './plan-loader.js';
 
 export interface OrchCliIO {
@@ -59,6 +63,7 @@ const VALUE_FLAGS = new Set([
   '--plan',
   '--adapter',
   '--checker',
+  '--policy',
   '--model',
   '--since',
   '--challenge',
@@ -163,6 +168,8 @@ function buildCheckerFromFlags(
   if (checkerName === 'none') {
     return { checker: undefined, allowDirectIntegration: true };
   }
+  if (checkerName === 'agy')
+    return { checker: new AgyCheckerAdapter(), allowDirectIntegration: false };
   if (checkerName === 'codex') {
     return {
       checker: new CodexCheckerAdapter(),
@@ -186,7 +193,7 @@ function buildCheckerFromFlags(
       allowDirectIntegration: false,
     };
   }
-  throw new Error(`Unknown checker "${checkerName}". Expected "codex", "fake", or "none".`);
+  throw new Error(`Unknown checker "${checkerName}". Expected "codex", "agy", "fake", or "none".`);
 }
 
 function printHelp(io: OrchCliIO): void {
@@ -200,13 +207,14 @@ function printHelp(io: OrchCliIO): void {
       '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
-      '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
+      '  orch daemon start|stop|status|run-foreground|systemd-unit [--home <dir>] [--db <path>] [--policy <path>]',
+      '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
       '  orch digest [--plan <plan_id>] [--since <iso>] [--db <path>] [--home <dir>] [--json] [--send-telegram]',
       '  orch plan validate <plan.json|plan.yaml> [--json]',
       '  orch plan request-approval <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch plan submit <plan.json|plan.yaml> --challenge <challenge_id> [--db <path>] [--home <dir>] [--json]',
-      '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|fake|none] [--db <path>] [--home <dir>] [--json]',
+      '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch cancel <run_id|plan_id> [--db <path>] [--home <dir>] [--json]',
       '',
     ].join('\n'),
@@ -248,6 +256,17 @@ export async function runOrchCli(
   const asJson = getBoolFlag(parsed.flags, '--json');
 
   try {
+    if (command === 'daemon') {
+      if (process.env['MEMORYBOX_ROLE'] === 'executor') return 1;
+      return await runDaemonCommand(parsed.positionals[0], {
+        ...resolvePaths(parsed.flags),
+        policyPath: getStringFlag(parsed.flags, '--policy'),
+        asJson,
+        io,
+        overrides: options,
+      });
+    }
+
     if (command === 'lint') {
       const filePath = parsed.positionals[0];
       if (filePath === undefined) {
@@ -567,8 +586,11 @@ export async function runOrchCli(
     if (command === 'run' || command === 'resume') {
       const { orchestratorHome, dbPath } = resolvePaths(parsed.flags);
       const planId = getStringFlag(parsed.flags, '--plan');
-      const handle = openOrchestratorDb({ dbPath });
+      const lock = acquireDaemonLock(orchestratorHome);
+      let closeDb: (() => void) | undefined;
       try {
+        const handle = openOrchestratorDb({ dbPath });
+        closeDb = handle.close;
         const repo = new OrchestratorRepository(handle.db);
         const maker = buildMakerFromFlags(parsed.flags, options.makerOverride);
         const { checker, allowDirectIntegration } = buildCheckerFromFlags(
@@ -597,7 +619,11 @@ export async function runOrchCli(
         }
         return 0;
       } finally {
-        handle.close();
+        try {
+          closeDb?.();
+        } finally {
+          lock.release();
+        }
       }
     }
 
@@ -667,7 +693,7 @@ export async function runOrchCli(
     io.stderr(`[orch] Unknown command "${command}". Run "orch --help".\n`);
     return 2;
   } catch (err) {
-    io.stderr(`[orch] Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    io.stderr(`[orch] Error: ${redactString(err instanceof Error ? err.message : String(err))}\n`);
     return 1;
   }
 }

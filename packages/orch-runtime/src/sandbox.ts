@@ -77,9 +77,14 @@ export function probeBwrapAvailability(bwrapBinary: string = 'bwrap'): BwrapProb
 }
 
 export const CODEX_RUNTIME_HOME = '/tmp/memorybox-codex';
+export const AGY_RUNTIME_HOME = '/tmp/memorybox-agy';
 export const CHECKER_REVIEW_DIR = '/tmp/memorybox-review';
 
 export interface ExecutorSandboxConfig {
+  readonly agyRuntime?: {
+    readonly reviewSource: string;
+    readonly tokenFiles: readonly { readonly source: string; readonly name: string }[];
+  };
   readonly codexRuntime?: {
     readonly reviewSource: string;
     readonly credentialsFile?: string;
@@ -172,6 +177,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   fs.mkdirSync(config.emptyRoDir, { recursive: true, mode: 0o555 });
 
   const codexRuntime = config.codexRuntime;
+  const agyRuntime = config.agyRuntime;
+  if (agyRuntime && (config.worktreeReadOnly !== true || codexRuntime || config.allowlistedEnv)) {
+    throw new Error('agy requires a dedicated read-only Checker sandbox without extra environment');
+  }
   if (codexRuntime !== undefined && config.worktreeReadOnly !== true) {
     throw new Error('Codex Checker runtime requires a read-only worktree');
   }
@@ -196,12 +205,22 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   for (const home of new Set([effectiveHome, realHome])) {
     const sensitiveNames = ['.memorybox', '.orchestrator'];
     if (codexRuntime !== undefined) sensitiveNames.push('.codex');
+    if (agyRuntime)
+      sensitiveNames.push(
+        '.codex',
+        '.claude',
+        '.gemini',
+        '.config/antigravity',
+        '.cache/antigravity',
+      );
     for (const name of sensitiveNames) {
       const directory = path.join(home, name);
       if (pathExistsSync(directory)) maskDirs.add(directory);
     }
   }
 
+  const userRuntime = `/run/user/${process.getuid?.() ?? -1}`;
+  if (agyRuntime && pathExistsSync(userRuntime)) maskDirs.add(userRuntime);
   const readOnlyMasks: string[] = [];
   for (const directory of Array.from(maskDirs).sort()) {
     if (readOnlyMasks.some((masked) => directory.startsWith(`${masked}/`))) continue;
@@ -229,6 +248,30 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
         codexRuntime.credentialsFile,
         path.join(CODEX_RUNTIME_HOME, 'state', 'auth.json'),
       );
+    }
+  } else if (agyRuntime) {
+    args.push(
+      '--perms',
+      '0700',
+      '--dir',
+      AGY_RUNTIME_HOME,
+      '--dir',
+      path.join(AGY_RUNTIME_HOME, '.gemini', 'antigravity-cli'),
+      '--dir',
+      path.join(AGY_RUNTIME_HOME, '.config'),
+      '--dir',
+      path.join(AGY_RUNTIME_HOME, 'credentials'),
+      '--ro-bind',
+      agyRuntime.reviewSource,
+      CHECKER_REVIEW_DIR,
+      '--chdir',
+      CHECKER_REVIEW_DIR,
+    );
+    for (const file of agyRuntime.tokenFiles) {
+      if (!/^antigravity-oauth-token(?:-unified(?:-session)?)?$/.test(file.name)) {
+        throw new Error('Unrecognized agy credential file');
+      }
+      args.push('--ro-bind', file.source, path.join(AGY_RUNTIME_HOME, 'credentials', file.name));
     }
   } else {
     assertWorktreeOutsideReadOnlyMasks(config.worktreeDir, readOnlyMasks);
@@ -263,6 +306,15 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     );
   }
 
+  if (agyRuntime) {
+    envPairs.push(
+      ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', '1'],
+      ['HOME', AGY_RUNTIME_HOME],
+      ['XDG_CONFIG_HOME', path.join(AGY_RUNTIME_HOME, '.config')],
+      ['XDG_RUNTIME_DIR', AGY_RUNTIME_HOME],
+    );
+  }
+
   if (config.allowlistedEnv !== undefined) {
     for (const [key, value] of Object.entries(config.allowlistedEnv)) {
       if (FORBIDDEN_EXECUTOR_ENV_KEYS.has(key) || /TELEGRAM/i.test(key)) {
@@ -283,7 +335,18 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     args.push('--setenv', key, value);
   }
 
-  args.push('--', ...config.command);
+  args.push('--');
+  if (agyRuntime?.tokenFiles.length) {
+    // Allow agy to refresh its dedicated provider credential inside tmpfs. The source
+    // remains read-only, and no session bus or host keyring is passed into the namespace.
+    args.push(
+      '/bin/sh',
+      '-ec',
+      'umask 077; cp -- "$HOME"/credentials/* "$HOME"/.gemini/antigravity-cli/; exec "$@"',
+      'agy-bootstrap',
+    );
+  }
+  args.push(...config.command);
 
   // Parent spawn env also stays minimal so even bwrap's own environment never holds secrets.
   const hostEnv: Record<string, string> = {

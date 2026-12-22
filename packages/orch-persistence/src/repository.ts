@@ -120,6 +120,9 @@ export interface TaskRunRecord {
   readonly integrated_commit: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly capacity_resume_state: 'QUEUED' | 'RETRY_QUEUED' | null;
+  readonly capacity_wait_ms: number;
+  readonly pending_review_hash: string | null;
   readonly completed_at: string | null;
 }
 
@@ -521,6 +524,9 @@ export interface TransitionTaskRunInput {
   readonly outboxEnvelope?: OutboxEventEnvelope;
   readonly updates?: {
     readonly base_sha?: string;
+    readonly capacity_resume_state?: TaskRunRecord['capacity_resume_state'];
+    readonly capacity_wait_ms?: number;
+    readonly pending_review_hash?: string | null;
     readonly repair_attempts_used?: number;
     readonly model_calls_used?: number;
     readonly estimated_cost_usd?: number;
@@ -974,6 +980,9 @@ export class OrchestratorRepository {
           `UPDATE task_runs
            SET state = ?,
                base_sha = ?,
+               capacity_resume_state = ?,
+               capacity_wait_ms = ?,
+               pending_review_hash = ?,
                repair_attempts_used = ?,
                model_calls_used = ?,
                estimated_cost_usd = ?,
@@ -994,6 +1003,11 @@ export class OrchestratorRepository {
         .run(
           input.toState,
           u.base_sha !== undefined ? u.base_sha : current.base_sha,
+          u.capacity_resume_state !== undefined
+            ? u.capacity_resume_state
+            : current.capacity_resume_state,
+          u.capacity_wait_ms ?? current.capacity_wait_ms,
+          u.pending_review_hash !== undefined ? u.pending_review_hash : current.pending_review_hash,
           u.repair_attempts_used !== undefined
             ? u.repair_attempts_used
             : current.repair_attempts_used,
@@ -1269,6 +1283,11 @@ export class OrchestratorRepository {
     readonly stdoutPath?: string | null;
     readonly stderrPath?: string | null;
     readonly summary?: string | null;
+    readonly outcome?: string;
+    readonly repairCount?: number;
+    readonly capacityWaitMs?: number;
+    readonly failoverCount?: number;
+    readonly gateFirstPass?: boolean;
   }): ExecutionRecord {
     const now = new Date().toISOString();
     this.db
@@ -1284,6 +1303,11 @@ export class OrchestratorRepository {
              stdout_path = COALESCE(?, stdout_path),
              stderr_path = COALESCE(?, stderr_path),
              summary = COALESCE(?, summary),
+             invocation_outcome = COALESCE(?, invocation_outcome),
+             repair_count = COALESCE(?, repair_count),
+             capacity_wait_ms = COALESCE(?, capacity_wait_ms),
+             failover_count = COALESCE(?, failover_count),
+             gate_first_pass = COALESCE(?, gate_first_pass),
              finished_at = ?
          WHERE execution_id = ?`,
       )
@@ -1298,6 +1322,11 @@ export class OrchestratorRepository {
         input.stdoutPath ?? null,
         input.stderrPath ?? null,
         input.summary ?? null,
+        input.outcome ?? null,
+        input.repairCount ?? null,
+        input.capacityWaitMs ?? null,
+        input.failoverCount ?? null,
+        input.gateFirstPass === undefined ? null : Number(input.gateFirstPass),
         now,
         input.executionId,
       );
@@ -1308,6 +1337,29 @@ export class OrchestratorRepository {
       throw new EntityNotFoundError('Execution', input.executionId);
     }
     return row;
+  }
+
+  countCheckerFailovers(runId: string, makerAttemptNumber: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS failures
+      FROM executions e JOIN attempts a ON e.attempt_id = a.attempt_id
+      WHERE a.run_id = ? AND a.role = 'checker' AND a.attempt_number > ?
+        AND e.invocation_outcome IN (
+          'QUOTA_EXHAUSTED', 'RATE_LIMIT', 'PROVIDER_UNAVAILABLE',
+          'INFRA_TIMEOUT', 'TIMEOUT_WALL', 'TIMEOUT_IDLE'
+        )`,
+      )
+      .get(runId, makerAttemptNumber) as { readonly failures: number };
+    return row.failures;
+  }
+
+  recordGateFirstPass(executionId: string, passed: boolean): void {
+    this.db
+      .prepare(
+        'UPDATE executions SET gate_first_pass = COALESCE(gate_first_pass, ?) WHERE execution_id = ?',
+      )
+      .run(Number(passed), executionId);
   }
 
   listSpawnedExecutions(runId?: string): ExecutionRecord[] {
@@ -2619,6 +2671,30 @@ export class OrchestratorRepository {
       };
     });
     return tx();
+  }
+
+  getDaemonDigestSentAt(): string | null {
+    const row = this.db
+      .prepare("SELECT text_value FROM telegram_bot_state WHERE state_key = 'last_digest_at'")
+      .get() as { readonly text_value: string | null } | undefined;
+    return row?.text_value ?? null;
+  }
+
+  setDaemonDigestSentAt(iso: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO telegram_bot_state (state_key, text_value, updated_at)
+      VALUES ('last_digest_at', ?, ?)
+      ON CONFLICT(state_key) DO UPDATE SET text_value = excluded.text_value, updated_at = excluded.updated_at`,
+      )
+      .run(iso, iso);
+  }
+
+  hasProcessedTelegramUpdate(updateId: number): boolean {
+    return (
+      this.db.prepare('SELECT 1 FROM telegram_updates WHERE update_id = ?').get(updateId) !==
+      undefined
+    );
   }
 
   getTelegramPollOffset(): number {

@@ -200,7 +200,7 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
-      maskDirs: this.maskDirs,
+      maskDirs: [...(this.maskDirs ?? []), ...(ctx.orchestratorHome ? [ctx.orchestratorHome] : [])],
       hideDirs: this.hideDirs,
       command: [this.claudeBinary, ...claudeArgv],
     });

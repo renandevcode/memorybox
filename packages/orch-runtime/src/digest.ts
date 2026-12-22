@@ -159,7 +159,7 @@ export function generateMorningDigest(
           run.blocked_reason !== null ? redactText(run.blocked_reason).redacted : null,
         last_deny_cause: run.last_deny_cause,
       });
-    } else if (run.state === 'WAITING_QUOTA') {
+    } else if (run.state === 'WAITING_QUOTA' || run.state === 'WAITING_CAPACITY') {
       waitingQuota += 1;
       attentionTasks.push({
         run_id: run.run_id,

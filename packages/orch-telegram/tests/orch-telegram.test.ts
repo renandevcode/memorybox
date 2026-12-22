@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { OutboxEventEnvelope, PlanSpec, WorkerQuestion } from '@memorybox/contracts';
 import { FakeAdapter, FakeCheckerAdapter } from '@memorybox/orch-adapters';
 import { lintPlanSpec } from '@memorybox/orch-core';
@@ -252,6 +252,50 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
     expect(encodeDecisionCallbackData(decisionId, 'short', 0)).toBe(`d:${decisionId}:short`);
     expect(encodeDeferCallbackData(decisionId)).toBe(`d:${decisionId}:__defer`);
     expect(encodeRuleProposalCallbackData(decisionId)).toBe(`r:${decisionId}`);
+  });
+
+  it('advances the durable cursor after resolving a decision even when Telegram refuses the UI response', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-stale-callback-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec(makeSimplePlan(dir, 'a'.repeat(40)));
+      const run = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+      const { decision } = openBlockedDecision(repo, run.run_id);
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 777,
+        allowedPrivateChatId: 777,
+        now: () => Date.parse('2026-12-21T15:00:00.000Z'),
+      });
+      await bot.sendPendingDecisionCards();
+      vi.spyOn(api, 'editMessageText').mockRejectedValueOnce(
+        new Error('Telegram UI response unavailable'),
+      );
+      api.enqueueUpdates({
+        update_id: 10,
+        callback_query: {
+          id: 'callback',
+          from: { id: 777 },
+          message: {
+            message_id: api.sentMessages[0]!.message_id,
+            date: 1,
+            chat: { id: 777, type: 'private' },
+          },
+          data: `d:${decision.decision_id}:upfront`,
+        },
+      });
+      await expect(bot.pollOnce()).rejects.toThrow('Telegram UI response unavailable');
+      expect(repo.getDecision(decision.decision_id)?.status).toBe('APPROVED');
+      expect(repo.getTaskRun(run.run_id)?.state).toBe('RETRY_QUEUED');
+      expect(repo.getTelegramPollOffset()).toBe(11);
+      expect((await bot.pollOnce()).receivedUpdates).toBe(0);
+    } finally {
+      handle.close();
+    }
   });
 
   it('enforces strict allowlist (from.id + private chat.id), atomic CAS on duplicate callbacks, removes buttons, and emits rule.proposed on "Vale sempre?"', async () => {

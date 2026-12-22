@@ -4,7 +4,39 @@ export interface Migration {
   readonly version: number;
   readonly name: string;
   readonly sql: string;
+  readonly rebuildsReferencedTable?: boolean;
 }
+
+const TASK_RUNS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS task_runs (
+  run_id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  work_item_id TEXT,
+  base_sha TEXT NOT NULL,
+  target_ref TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN (
+    'QUEUED', 'CLAIMED', 'PREPARING', 'EXECUTING', 'GATE_RUNNING',
+    'REVIEWING', 'INTEGRATING', 'RETRY_QUEUED', 'BLOCKED_ON_DECISION',
+    'BLOCKED_ON_HUMAN', 'WAITING_QUOTA', 'RECOVERING', 'APPROVED',
+    'FAILED_TERMINAL', 'CANCELLED'
+  )),
+  fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+  repair_attempts_used INTEGER NOT NULL DEFAULT 0 CHECK (repair_attempts_used >= 0),
+  model_calls_used INTEGER NOT NULL DEFAULT 0 CHECK (model_calls_used >= 0),
+  estimated_cost_usd REAL NOT NULL DEFAULT 0 CHECK (estimated_cost_usd >= 0),
+  last_diff_hash TEXT,
+  last_failure_fingerprint TEXT,
+  last_gate_feedback TEXT,
+  snapshot_id TEXT,
+  briefing_hash TEXT,
+  worktree_path TEXT,
+  blocked_reason TEXT,
+  integrated_commit TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY (plan_id, task_id) REFERENCES tasks (plan_id, task_id) ON DELETE CASCADE
+);`;
 
 const MIGRATION_001_SQL = `
 CREATE TABLE IF NOT EXISTS fencing_sequences (
@@ -51,36 +83,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS task_runs (
-  run_id TEXT PRIMARY KEY,
-  plan_id TEXT NOT NULL,
-  task_id TEXT NOT NULL,
-  work_item_id TEXT,
-  base_sha TEXT NOT NULL,
-  target_ref TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN (
-    'QUEUED', 'CLAIMED', 'PREPARING', 'EXECUTING', 'GATE_RUNNING',
-    'REVIEWING', 'INTEGRATING', 'RETRY_QUEUED', 'BLOCKED_ON_DECISION',
-    'BLOCKED_ON_HUMAN', 'WAITING_QUOTA', 'RECOVERING', 'APPROVED',
-    'FAILED_TERMINAL', 'CANCELLED'
-  )),
-  fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
-  repair_attempts_used INTEGER NOT NULL DEFAULT 0 CHECK (repair_attempts_used >= 0),
-  model_calls_used INTEGER NOT NULL DEFAULT 0 CHECK (model_calls_used >= 0),
-  estimated_cost_usd REAL NOT NULL DEFAULT 0 CHECK (estimated_cost_usd >= 0),
-  last_diff_hash TEXT,
-  last_failure_fingerprint TEXT,
-  last_gate_feedback TEXT,
-  snapshot_id TEXT,
-  briefing_hash TEXT,
-  worktree_path TEXT,
-  blocked_reason TEXT,
-  integrated_commit TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  completed_at TEXT,
-  FOREIGN KEY (plan_id, task_id) REFERENCES tasks (plan_id, task_id) ON DELETE CASCADE
-);
+${TASK_RUNS_TABLE_SQL}
 
 CREATE INDEX IF NOT EXISTS idx_task_runs_state ON task_runs (state);
 CREATE INDEX IF NOT EXISTS idx_task_runs_plan_task ON task_runs (plan_id, task_id);
@@ -503,6 +506,45 @@ UPDATE executions SET contributed_diff = 0 WHERE provider GLOB 'gate:*';
 ALTER TABLE decisions ADD COLUMN agent_instruction_diff_hash TEXT;
 `;
 
+const MIGRATION_007_SQL = `
+${TASK_RUNS_TABLE_SQL.replace('IF NOT EXISTS task_runs', 'task_runs_next')
+  .replace("'WAITING_QUOTA'", "'WAITING_QUOTA', 'WAITING_CAPACITY'")
+  .replace(
+    '  FOREIGN KEY (plan_id, task_id)',
+    `  last_decision_feedback TEXT,
+  last_deny_cause TEXT,
+  capacity_resume_state TEXT CHECK (capacity_resume_state IN ('QUEUED', 'RETRY_QUEUED')),
+  capacity_wait_ms INTEGER NOT NULL DEFAULT 0 CHECK (capacity_wait_ms >= 0),
+  pending_review_hash TEXT,
+  FOREIGN KEY (plan_id, task_id)`,
+  )}
+INSERT INTO task_runs_next (
+  run_id, plan_id, task_id, work_item_id, base_sha, target_ref, state, fencing_token,
+  repair_attempts_used, model_calls_used, estimated_cost_usd, last_diff_hash,
+  last_failure_fingerprint, last_gate_feedback, snapshot_id, briefing_hash, worktree_path,
+  blocked_reason, integrated_commit, created_at, updated_at, completed_at,
+  last_decision_feedback, last_deny_cause
+) SELECT * FROM task_runs;
+DROP TABLE task_runs;
+ALTER TABLE task_runs_next RENAME TO task_runs;
+CREATE INDEX idx_task_runs_state ON task_runs (state);
+CREATE INDEX idx_task_runs_plan_task ON task_runs (plan_id, task_id);
+
+ALTER TABLE executions ADD COLUMN invocation_outcome TEXT;
+ALTER TABLE executions ADD COLUMN repair_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE executions ADD COLUMN capacity_wait_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE executions ADD COLUMN failover_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE executions ADD COLUMN gate_first_pass INTEGER CHECK (gate_first_pass IN (0, 1));
+CREATE VIEW attempt_receipts AS
+SELECT a.attempt_id, a.run_id, e.execution_id, a.role, e.adapter, e.model_provider,
+       e.model_id, e.quota_pool_id, e.gate_first_pass, e.repair_count,
+       e.input_tokens AS tokens_in, e.output_tokens AS tokens_out,
+       e.duration_ms AS wall_ms, e.capacity_wait_ms, e.failover_count,
+       COALESCE(e.invocation_outcome, e.status) AS outcome
+FROM attempts a JOIN executions e ON e.attempt_id = a.attempt_id
+WHERE e.adapter IS NOT NULL;
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -530,6 +572,12 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     sql: MIGRATION_005_SQL,
   },
   { version: 6, name: '006_checker_provenance', sql: MIGRATION_006_SQL },
+  {
+    version: 7,
+    name: '007_capacity_and_attempt_receipts',
+    sql: MIGRATION_007_SQL,
+    rebuildsReferencedTable: true,
+  },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {
@@ -556,11 +604,28 @@ export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] 
       continue;
     }
     const applyTx = db.transaction(() => {
+      // Another process may have applied this migration while we waited for the write lock.
+      if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration.version)) {
+        return false;
+      }
       db.exec(migration.sql);
+      if (
+        migration.rebuildsReferencedTable &&
+        db.prepare('PRAGMA foreign_key_check').all().length > 0
+      ) {
+        throw new Error('Orchestrator migration would violate foreign keys');
+      }
       insertMigration.run(migration.version, migration.name, new Date().toISOString());
+      return true;
     });
-    applyTx();
-    newlyApplied.push(migration.version);
+    const restoreForeignKeys =
+      migration.rebuildsReferencedTable && db.pragma('foreign_keys', { simple: true }) === 1;
+    if (restoreForeignKeys) db.pragma('foreign_keys = OFF');
+    try {
+      if (applyTx.immediate()) newlyApplied.push(migration.version);
+    } finally {
+      if (restoreForeignKeys) db.pragma('foreign_keys = ON');
+    }
   }
 
   return newlyApplied;

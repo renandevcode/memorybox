@@ -149,3 +149,7 @@ export {
 } from './plan-submission.js';
 
 export * from './learning/index.js';
+
+export * from './checker-pool.js';
+
+export * from './daemon-lock.js';

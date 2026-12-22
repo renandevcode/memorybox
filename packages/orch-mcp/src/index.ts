@@ -1,11 +1,17 @@
+import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   openOrchestratorDb,
   OrchestratorRepository,
   resolveDefaultStateDbPath,
+  resolveDefaultOrchestratorHome,
 } from '@memorybox/orch-persistence';
-import { ContextCompilerClient, PlanSubmissionService } from '@memorybox/orch-runtime';
+import {
+  ContextCompilerClient,
+  daemonStatus,
+  PlanSubmissionService,
+} from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { redactText } from '@memorybox/redaction';
 import { createOrchMcpServer } from './server.js';
@@ -66,7 +72,13 @@ export async function runOrchMcp(args: string[]): Promise<number> {
       process.stdin.once('end', () => {
         void server.close().catch(reportError);
       });
-      bot?.startPolling({ onError: reportError });
+      const home =
+        values.home ??
+        (values.db ? path.dirname(path.resolve(values.db)) : resolveDefaultOrchestratorHome());
+      bot?.startPolling({
+        onError: reportError,
+        shouldPoll: () => daemonStatus(home).state === 'stopped',
+      });
       await closed;
       return 0;
     } finally {

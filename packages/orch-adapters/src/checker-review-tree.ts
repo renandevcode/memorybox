@@ -31,10 +31,12 @@ async function writeFile(
 export async function populateCheckerReviewTree(
   ctx: CheckerInvocationContext,
   destination: string,
+  ignoredNames: readonly string[] = [],
 ): Promise<void> {
   if (!/^[a-f0-9]{40}$/.test(ctx.baseSha)) throw new Error('Invalid Checker base commit');
 
-  const noLocalConfig = (file: string): boolean => !file.split('/').includes('.codex');
+  const noLocalConfig = (file: string): boolean =>
+    !file.split('/').some((segment) => segment === '.codex' || ignoredNames.includes(segment));
   const worktree = await fs.realpath(ctx.worktreePath);
   const candidate = await runGit(worktree, ['ls-files', '-z', '-c', '-o', '--exclude-standard']);
   const base = await runGit(ctx.plan.repo_path, [

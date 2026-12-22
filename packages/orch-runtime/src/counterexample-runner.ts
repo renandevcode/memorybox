@@ -264,6 +264,7 @@ export async function runCounterexampleInDisposableWorktree(
       ? buildExecutorSandboxCommand({
           worktreeDir: counterexampleWorktree,
           emptyRoDir: input.emptyRoDir,
+          maskDirs: [input.orchestratorHome],
           bwrapBinary,
           command: [parsed.executable, ...parsed.argv],
         })

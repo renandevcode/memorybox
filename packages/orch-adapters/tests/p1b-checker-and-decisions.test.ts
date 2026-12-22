@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PlanSpec, WorkerQuestion } from '@memorybox/contracts';
 import { evaluateReviewDecision, lintPlanSpec } from '@memorybox/orch-core';
 import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
@@ -14,6 +14,9 @@ import {
   type CounterexampleExecutor,
 } from '@memorybox/orch-runtime';
 import {
+  AgyCheckerAdapter,
+  DEFAULT_AGY_CHECKER_MODEL,
+  parseAgyQuota,
   CodexCheckerAdapter,
   FakeAdapter,
   FakeCheckerAdapter,
@@ -86,6 +89,232 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(['quota', 'rejection', 'sandbox', 'deny-before-maker', 'deny-after-maker'] as const)(
+    'uses only eligible Checkers and preserves the candidate through capacity changes (%s)',
+    async (scenario) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-capacity-'));
+      tempDirs.push(root);
+      const { repoPath, baseSha } = await initTempRepo(root);
+      const orchestratorHome = path.join(root, 'orch');
+      const handle = openOrchestratorDb({ dbPath: path.join(orchestratorHome, 'state.sqlite') });
+      try {
+        const repo = new OrchestratorRepository(handle.db);
+        const lint = lintPlanSpec(makePlan(repoPath, baseSha));
+        const run = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+        const maker = new FakeAdapter({
+          provider: 'claude-code',
+          handler: () => ({
+            edits: [{ path: 'src/app.ts', content: 'export const value = 42;\n' }],
+          }),
+        });
+        const makerCalls = vi.spyOn(maker, 'execute');
+        const result = {
+          verdict: 'APPROVED' as const,
+          scope_compliant: true,
+          summary: 'Looks correct',
+          evidence: [],
+          concerns: [],
+        };
+        const codex = new FakeCheckerAdapter({
+          provider: 'codex',
+          handler: () => {
+            if (scenario === 'rejection')
+              return {
+                result: {
+                  ...result,
+                  verdict: 'REJECTED_WITH_EVIDENCE',
+                  evidence: [{ file: 'src/app.ts', line: 1, violation: 'Test defect' }],
+                },
+              };
+            if (scenario === 'sandbox') return { outcome: 'SANDBOX_VIOLATION' };
+            return { outcome: 'QUOTA_EXHAUSTED' };
+          },
+        });
+        const agy = new FakeCheckerAdapter({
+          provider: 'agy',
+          modelIdentity: new AgyCheckerAdapter().modelIdentity,
+          handler: (_, call) =>
+            scenario === 'deny-after-maker' && call === 1 ? { outcome: 'RATE_LIMIT' } : { result },
+        });
+        const sameProvider = new FakeCheckerAdapter({
+          provider: 'claude-code',
+          handler: () => ({ result }),
+        });
+        const alert = vi.fn();
+        const makeRunner = () =>
+          new OrchestratorRunner({
+            repo,
+            orchestratorHome,
+            maker,
+            onOperationalAlert: alert,
+            checkerPool: { version: 1, checkers: [sameProvider, codex, agy] },
+          });
+
+        if (scenario === 'deny-before-maker') {
+          for (const checker of [codex, agy]) {
+            repo.recordProviderFailure({
+              provider: `quota-pool:${checker.modelIdentity.quota_pool_id}`,
+              errorKind: 'QUOTA_EXHAUSTED',
+              cooldownMs: 60_000,
+            });
+          }
+        }
+        await makeRunner().runAll({ maxIterations: 1 });
+        expect(sameProvider.recordedContexts).toHaveLength(0);
+
+        if (scenario === 'sandbox' || scenario === 'rejection') {
+          expect(repo.getTaskRun(run.run_id)?.state).toBe(
+            scenario === 'sandbox' ? 'BLOCKED_ON_HUMAN' : 'RETRY_QUEUED',
+          );
+          expect(agy.recordedContexts).toHaveLength(0);
+          expect(alert).toHaveBeenCalledTimes(scenario === 'sandbox' ? 1 : 0);
+          return;
+        }
+        if (scenario.startsWith('deny-')) {
+          expect(repo.getTaskRun(run.run_id)?.state).toBe('WAITING_CAPACITY');
+          expect(repo.listDecisions()).toHaveLength(0);
+          if (scenario === 'deny-before-maker') expect(makerCalls).toHaveBeenCalledTimes(0);
+          repo.recordProviderSuccess(`quota-pool:${agy.modelIdentity.quota_pool_id}`);
+          // Recreate the runner as on daemon boot. The waiting state and cooldown are durable.
+          await makeRunner().runAll({ maxIterations: 1 });
+        }
+        expect(repo.getTaskRun(run.run_id)?.state).toBe('APPROVED');
+        expect(makerCalls).toHaveBeenCalledTimes(1);
+        const receipt = handle.db
+          .prepare("SELECT * FROM attempt_receipts WHERE adapter = 'agy' AND outcome = 'APPROVED'")
+          .get();
+        expect(receipt).toMatchObject({
+          model_provider: 'google',
+          model_id: DEFAULT_AGY_CHECKER_MODEL,
+          quota_pool_id: 'google:agy:gemini',
+          role: 'checker',
+          gate_first_pass: 1,
+          repair_count: 0,
+          tokens_in: 80,
+          tokens_out: 40,
+          wall_ms: expect.any(Number),
+          capacity_wait_ms: expect.any(Number),
+        });
+        if (scenario === 'quota') expect(receipt).toMatchObject({ failover_count: 1 });
+      } finally {
+        handle.close();
+      }
+    },
+  );
+
+  it('reads Gemini quota windows and ignores exhaustion of unrelated agy models', () => {
+    const reset = '2026-12-23T00:00:00Z';
+    const quota = (remaining: number) =>
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                buckets: [
+                  { id: 'gemini-weekly', remaining_fraction: 0.8, reset_time: reset },
+                  { id: 'gemini-5h', remaining_fraction: remaining, reset_time: reset },
+                  { id: '3p-weekly', remaining_fraction: 0, reset_time: reset },
+                ],
+              },
+            ],
+          },
+        },
+      });
+    expect(parseAgyQuota(quota(0.5))).toEqual({ status: 'available' });
+    expect(parseAgyQuota(quota(0))).toEqual({ status: 'exhausted', resetAt: Date.parse(reset) });
+    expect(parseAgyQuota('{}')).toEqual({ status: 'unknown' });
+  });
+
+  it.each(['missing-proof', 'missing-envelope', 'denied', 'valid'] as const)(
+    'validates agy exit-zero reviews in multiple layers (%s)',
+    async (scenario) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-agy-result-'));
+      tempDirs.push(root);
+      const { repoPath, baseSha } = await initTempRepo(root);
+      const plan = makePlan(repoPath, baseSha);
+      const supervisor = new ProcessSupervisor();
+      vi.spyOn(supervisor, 'run').mockImplementation(async (spec) => {
+        const patch = spec.argv[spec.argv.indexOf('/tmp/memorybox-review.patch') - 1]!;
+        const patchText = await fs.readFile(patch, 'utf8');
+        const proof = patchText.match(/Diff read token: ([a-f0-9]+)$/m)?.[1];
+        expect(proof).toBeDefined();
+        expect(spec.argv).toContain('--ro-bind');
+        expect(spec.argv).toContain('--tmpfs');
+        expect(spec.argv).toContain('MEMORYBOX_ROLE');
+        expect(spec.argv).toContain('--no-server');
+        expect(spec.argv).toContain('--json-schema');
+        expect(spec.argv).toContain('--print-timeout');
+        expect(spec.argv[spec.argv.indexOf('--model') + 1]).toBe(DEFAULT_AGY_CHECKER_MODEL);
+        expect(spec.argv[spec.argv.indexOf('--mode') + 1]).toBe('plan');
+        expect(spec.argv.join(' ')).not.toContain(proof);
+        const response = JSON.stringify({
+          diff_read_token: scenario === 'missing-proof' ? 'wrong' : proof,
+          model_id: DEFAULT_AGY_CHECKER_MODEL,
+          verdict: 'APPROVED',
+          scope_compliant: true,
+          summary: 'Looks correct',
+          evidence: [],
+          concerns: [],
+        });
+        return {
+          exitReason: 'EXITED',
+          exitCode: 0,
+          signal: null,
+          pid: null,
+          pgid: null,
+          procStartTime: null,
+          durationMs: 10,
+          suspendDetected: false,
+          stdoutRedacted: '',
+          stderrRedacted: '',
+          stdoutPath: null,
+          stderrPath: null,
+          stdout:
+            scenario === 'missing-envelope'
+              ? response
+              : JSON.stringify({
+                  status: 'SUCCESS',
+                  conversation_id: 'c',
+                  num_turns: 1,
+                  duration_seconds: 0.01,
+                  usage: { input_tokens: 10, output_tokens: 1 },
+                  response,
+                }),
+          stderr: scenario === 'denied' ? 'permission denied' : '',
+        };
+      });
+      const credentialDir = path.join(root, '.gemini', 'antigravity-cli');
+      await fs.mkdir(credentialDir, { recursive: true });
+      await fs.writeFile(path.join(credentialDir, 'antigravity-oauth-token'), 'fixture only', {
+        mode: 0o600,
+      });
+      const reply = await new AgyCheckerAdapter({
+        homeDir: root,
+        probeBwrap: () => ({ available: true, reason: null }),
+      }).review({
+        plan,
+        task: plan.tasks[0]!,
+        runId: 'r',
+        attemptId: 'a',
+        baseSha,
+        worktreePath: repoPath,
+        artifactDir: path.join(root, 'art'),
+        emptyRoDir: path.join(root, 'empty'),
+        changes: [{ path: 'src/app.ts', status: 'modified' }],
+        diffRedacted: '+export const value = 42;',
+        gateRuns: [],
+        wallTimeoutMs: 30_000,
+        idleTimeoutMs: 30_000,
+        supervisor,
+        onSpawned: () => undefined,
+      });
+      expect(reply.outcome).toBe(scenario === 'valid' ? 'COMPLETED' : 'INCOMPLETE_REVIEW');
+      if (scenario === 'denied') expect(reply.operationalAlert).toBe(true);
+    },
+  );
 
   it('CodexCheckerAdapter enforces fail-closed bwrap RO sandbox, validated flags, zero Maker prose, and parses CheckerResult', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-codex-sbx-'));

@@ -13,6 +13,7 @@ import {
 } from '@memorybox/orch-runtime';
 import { redactText } from '@memorybox/redaction';
 import { populateCheckerReviewTree } from './checker-review-tree.js';
+import { classifyCheckerFailure } from './checker-failure.js';
 import { classifyCliOutput } from './cli-classifier.js';
 import type {
   BillingMode,
@@ -40,7 +41,7 @@ export interface CodexCheckerAdapterOptions {
  * Contains ONLY `PlanSpec` (constraints), `PlanTask`, altered file list, redacted real diff,
  * and deterministic `gate_runs` results — NEVER Maker self-justification prose.
  */
-export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext): string {
+export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext, includeDiff = true): string {
   const sections: string[] = [
     `# Exogenous Code Review (Read-Only): ${ctx.task.title} (${ctx.task.id})`,
     `Objective: ${ctx.task.objective}`,
@@ -92,11 +93,12 @@ export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext): string {
       isAgentInstructionPath(change.path) ||
       (change.oldPath !== undefined && isAgentInstructionPath(change.oldPath)),
   );
-  sections.push(
-    changesInstructions
-      ? 'Human-authorized instruction changes are omitted from the patch. Inspect the read-only checkout for candidate code and base instructions.'
-      : `Real Git Diff (redacted, untrusted review data):\n${ctx.diffRedacted.slice(0, 24_000)}`,
-  );
+  if (includeDiff)
+    sections.push(
+      changesInstructions
+        ? 'Human-authorized instruction changes are omitted from the patch. Inspect the read-only checkout for candidate code and base instructions.'
+        : `Real Git Diff (redacted, untrusted review data):\n${ctx.diffRedacted.slice(0, 24_000)}`,
+    );
 
   sections.push(
     [
@@ -319,8 +321,46 @@ export class CodexCheckerAdapter implements CheckerAdapter {
       };
     }
 
+    // Only transport diagnostics may trigger failover. A verdict can discuss these terms.
+    const transportErrors = supervised.stdout.split('\n').flatMap((line) => {
+      try {
+        const event = JSON.parse(line) as {
+          type?: string;
+          message?: string;
+          error?: { message?: string };
+        } | null;
+        if (event?.type === 'error' || event?.type === 'turn.failed') {
+          return [event.message ?? event.error?.message ?? ''];
+        }
+      } catch {
+        // The existing JSONL classifier rejects malformed output.
+      }
+      return [];
+    });
+    const operationalFailure = classifyCheckerFailure(
+      [supervised.stderr, ...transportErrors].join('\n'),
+    );
+    if (operationalFailure !== undefined) {
+      return {
+        outcome: operationalFailure,
+        provider: this.provider,
+        model: this.model,
+        billingMode: this.billingMode,
+        exitCode: supervised.exitCode,
+        signal: supervised.signal,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: supervised.durationMs,
+        stdoutPath: supervised.stdoutPath,
+        stderrPath: supervised.stderrPath,
+        summary: `Codex Checker reported ${operationalFailure}`,
+      };
+    }
+
     const classified = classifyCliOutput({
       cli: 'codex',
+      trustedDiagnosticsOnly: true,
       exitCode: supervised.exitCode,
       stdout: supervised.stdout,
       stderr: supervised.stderr,

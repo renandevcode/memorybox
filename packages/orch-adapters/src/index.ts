@@ -56,3 +56,5 @@ export {
   type FakeShadowHandler,
   type FakeShadowPlan,
 } from './fake-shadow-architect.js';
+
+export * from './agy-checker-adapter.js';

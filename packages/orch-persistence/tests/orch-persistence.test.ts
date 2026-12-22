@@ -1,10 +1,13 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
+import { createRequire } from 'node:module';
+import type BetterSqlite3 from 'better-sqlite3';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { OutboxEventEnvelope, PlanSpec } from '@memorybox/contracts';
 import { generateUlid, lintPlanSpec } from '@memorybox/orch-core';
 import {
+  ORCHESTRATOR_MIGRATIONS,
   OrchestratorRepository,
   StaleFencingTokenError,
   openOrchestratorDb,
@@ -57,7 +60,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -97,6 +100,52 @@ describe('@memorybox/orch-persistence', () => {
       }
     } finally {
       handle.close();
+    }
+  });
+
+  it('upgrades a version 6 database with live foreign-key references', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pers-capacity-migration-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'state.sqlite');
+    const Database = createRequire(import.meta.url)('better-sqlite3') as typeof BetterSqlite3;
+    const legacy = new Database(dbPath);
+    let runId: string;
+    let attemptId: string;
+    try {
+      legacy.pragma('foreign_keys = ON');
+      legacy.exec(
+        'CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)',
+      );
+      for (const migration of ORCHESTRATOR_MIGRATIONS.filter(({ version }) => version <= 6)) {
+        legacy.exec(migration.sql);
+        legacy
+          .prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)')
+          .run(migration.version, migration.name, new Date().toISOString());
+      }
+      const repo = new OrchestratorRepository(legacy);
+      const lint = lintPlanSpec(makePlan());
+      runId = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!.run_id;
+      const { lease } = repo.acquireLease({ runId, holderId: 'fixture' });
+      attemptId = repo.createAttempt({
+        runId,
+        role: 'maker',
+        expectedFencingToken: lease.fencing_token,
+      }).attempt_id;
+    } finally {
+      legacy.close();
+    }
+    const upgraded = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(upgraded.db);
+      expect(upgraded.appliedMigrations).toEqual([7]);
+      expect(repo.getTaskRun(runId)).toMatchObject({ state: 'CLAIMED', capacity_wait_ms: 0 });
+      expect(repo.listAttempts(runId)).toEqual([
+        expect.objectContaining({ attempt_id: attemptId }),
+      ]);
+      expect(upgraded.db.pragma('foreign_key_check')).toEqual([]);
+      expect(upgraded.db.pragma('foreign_keys', { simple: true })).toBe(1);
+    } finally {
+      upgraded.close();
     }
   });
 

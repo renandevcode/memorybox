@@ -3,6 +3,7 @@ import type { CliErrorKind, CliProviderName } from './types.js';
 
 export interface CliOutputInput {
   readonly cli: CliProviderName;
+  readonly trustedDiagnosticsOnly?: boolean;
   readonly exitCode: number | null;
   readonly stdout: string;
   readonly stderr: string;
@@ -43,7 +44,7 @@ function readNumber(obj: Record<string, unknown>, key: string): number {
  * - Detects `AUTH_ERROR`, `INVALID_FLAG`, and `QUOTA_EXHAUSTED` across Claude, Codex, and agy
  */
 export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
-  const combined = `${input.stdout}\n${input.stderr}`;
+  const combined = input.trustedDiagnosticsOnly ? input.stderr : `${input.stdout}\n${input.stderr}`;
 
   if (
     /401\s+Unauthorized|Missing bearer or basic authentication|Not logged in|invalid api key|authentication_error/i.test(
