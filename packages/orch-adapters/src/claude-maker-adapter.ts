@@ -1,3 +1,4 @@
+import type { ModelIdentity } from '@memorybox/orch-core';
 import {
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
@@ -129,6 +130,7 @@ export function buildClaudeMakerArgv(
 export class ClaudeMakerAdapter implements MakerAdapter {
   readonly name = 'claude-maker';
   readonly provider = 'claude-code' as const;
+  readonly modelIdentity: ModelIdentity;
   readonly billingMode: BillingMode;
   private readonly claudeBinary: string;
   private readonly bwrapBinary: string;
@@ -146,7 +148,16 @@ export class ClaudeMakerAdapter implements MakerAdapter {
     this.claudeBinary = options.claudeBinary ?? 'claude';
     this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
     this.billingMode = options.billingMode ?? 'subscription';
-    this.model = options.model;
+    this.model = options.model ?? 'claude-sonnet-4-6';
+    this.modelIdentity = {
+      adapter: 'claude',
+      model_provider: 'anthropic',
+      model_id: this.model,
+      quota_pool_id: `anthropic:${this.billingMode}`,
+      identity_verified:
+        /^claude-(?:sonnet|opus|haiku)-[0-9][a-z0-9.-]*$/.test(this.model) &&
+        options.allowlistedEnv === undefined,
+    };
     this.maskDirs = options.maskDirs;
     this.hideDirs = options.hideDirs;
     this.onExploration = options.onExploration;
@@ -168,10 +179,13 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       model: this.model,
       permissionMode: this.permissionMode,
       allowedTools: this.allowedTools,
+      extraFlags: ['--setting-sources', ''],
       ...(this.onExploration
         ? {
             outputFormat: 'stream-json',
             extraFlags: [
+              '--setting-sources',
+              '',
               '--verbose',
               '--tools',
               (this.allowedTools ?? ['Read', 'Glob', 'Grep', 'Edit', 'Write']).join(','),

@@ -330,25 +330,31 @@ describe('P1B Autonomy Classifier (0–3), Deterministic Resolver & Review Polic
   });
 
   describe('validateExogenousChecker (SEC-006) & evaluateReviewDecision', () => {
-    it('enforces SEC-006: checker.provider must not be in diff_authors', () => {
+    it('requires a verified Checker with a model provider outside the cumulative authors', () => {
+      const candidate = {
+        adapter: 'codex' as const,
+        model_provider: 'openai',
+        model_id: 'gpt-test',
+        quota_pool_id: 'openai:test',
+        identity_verified: true,
+      };
+      expect(validateExogenousChecker({ candidate, diffAuthors: ['anthropic'] }).eligible).toBe(
+        true,
+      );
+      // An agy author using OpenAI is still an OpenAI author when Codex reviews.
+      expect(
+        validateExogenousChecker({ candidate, diffAuthors: ['Anthropic', ' OpenAI '] }).eligible,
+      ).toBe(false);
       expect(
         validateExogenousChecker({
-          checkerProvider: 'codex',
-          diffAuthors: ['claude-code'],
+          candidate: { ...candidate, identity_verified: false },
+          diffAuthors: ['anthropic'],
         }).eligible,
-      ).toBe(true);
-
-      const sameProvider = validateExogenousChecker({
-        checkerProvider: 'Claude-Code',
-        diffAuthors: ['claude-code'],
-      });
-      expect(sameProvider.eligible).toBe(false);
-
-      const missingChecker = validateExogenousChecker({
-        checkerProvider: undefined,
-        diffAuthors: ['claude-code'],
-      });
-      expect(missingChecker.eligible).toBe(false);
+      ).toBe(false);
+      expect(validateExogenousChecker({ candidate: undefined, diffAuthors: [] }).eligible).toBe(
+        false,
+      );
+      expect(validateExogenousChecker({ candidate, diffAuthors: [null] }).eligible).toBe(false);
     });
 
     it('explicitly rejects APPROVED when deterministic gates or scope_guard failed', () => {

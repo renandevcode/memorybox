@@ -127,16 +127,17 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
     const failClosed = new CodexCheckerAdapter({
       probeBwrap: () => ({ available: false, reason: 'no userns' }),
     });
-    expect(() => failClosed.buildSandboxedCommand(ctx)).toThrow(SandboxUnavailableError);
+    expect(() => failClosed.buildSandboxedCommand(ctx, worktreePath)).toThrow(
+      SandboxUnavailableError,
+    );
 
     // Validated flags & read-only worktree mount (--ro-bind)
     const adapter = new CodexCheckerAdapter({
       probeBwrap: () => ({ available: true, reason: null }),
     });
-    const spec = adapter.buildSandboxedCommand(ctx);
+    const spec = adapter.buildSandboxedCommand(ctx, worktreePath);
     expect(spec.executable).toBe('bwrap');
-    const wtIdx = spec.argv.indexOf(worktreePath);
-    expect(spec.argv[wtIdx - 1]).toBe('--ro-bind');
+    expect(spec.argv.join(' ')).toContain(`--ro-bind ${worktreePath} /tmp/memorybox-review`);
 
     const codexArgv = buildCodexCheckerArgv(worktreePath, 'PROMPT');
     expect(codexArgv).toEqual([
@@ -150,6 +151,10 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
       '--json',
       '-c',
       'approval_policy="never"',
+      '-c',
+      'model_provider="openai"',
+      '-c',
+      'cli_auth_credentials_store="file"',
       '-C',
       worktreePath,
       'PROMPT',
@@ -170,6 +175,17 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
       '{"verdict":"REJECTED_WITH_EVIDENCE","scope_compliant":true,"summary":"Missing evidence","evidence":[]}',
     );
     expect(bad.ok).toBe(false);
+
+    expect(
+      parseCheckerResultFromText(
+        '{"verdict":"REJECTED_WITH_EVIDENCE","scope_compliant":true,"summary":"Invalid input","evidence":[{"file":"src/app.ts","line":1,"violation":"Missing validation"}],"unavailable_reason":""}',
+      ).ok,
+    ).toBe(true);
+    expect(
+      parseCheckerResultFromText(
+        '{"verdict":"UNAVAILABLE","scope_compliant":true,"summary":"Unavailable","unavailable_reason":""}',
+      ).ok,
+    ).toBe(false);
 
     // Parse Maker NEEDS_DECISION structured output
     const q = extractWorkerQuestionFromText(
@@ -421,6 +437,76 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
         },
       });
       expect(redGateApproval.action).toBe('REJECT_INVALID_APPROVAL');
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('persists model identity and excludes an earlier author across repair attempts', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-author-history-'));
+    tempDirs.push(root);
+    const { repoPath, baseSha } = await initTempRepo(root);
+    const orchestratorHome = path.join(root, 'orch-home');
+    const handle = openOrchestratorDb({ orchestratorHome });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec(makePlan(repoPath, baseSha));
+      const [run] = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs;
+      const firstIdentity = {
+        adapter: 'agy' as const,
+        model_provider: 'openai',
+        model_id: 'gpt-fixture',
+        quota_pool_id: 'openai:fixture',
+        identity_verified: true,
+      };
+      await new OrchestratorRunner({
+        repo,
+        orchestratorHome,
+        maker: new FakeAdapter({
+          provider: 'agy',
+          modelIdentity: firstIdentity,
+          handler: () => ({
+            edits: [{ path: 'src/app.ts', content: 'export const value = 17;\n' }],
+          }),
+        }),
+      }).runAll({ maxIterations: 1 });
+      expect(repo.getTaskRun(run!.run_id)?.state).toBe('RETRY_QUEUED');
+      expect(repo.listExecutions(run!.run_id)[0]).toMatchObject({
+        ...firstIdentity,
+        identity_verified: 1,
+        contributed_diff: 1,
+      });
+
+      const checker = new FakeCheckerAdapter({
+        modelIdentity: { ...firstIdentity, adapter: 'codex' },
+        handler: () => {
+          throw new Error('Checker shares the first Maker model provider');
+        },
+      });
+      await new OrchestratorRunner({
+        repo,
+        orchestratorHome,
+        maker: new FakeAdapter({
+          provider: 'claude-code',
+          modelIdentity: {
+            adapter: 'claude',
+            model_provider: 'anthropic',
+            model_id: 'claude-fixture',
+            quota_pool_id: 'anthropic:fixture',
+            identity_verified: true,
+          },
+          handler: () => ({
+            edits: [{ path: 'src/app.ts', content: 'export const value = 42;\n' }],
+          }),
+        }),
+        checker,
+      }).runAll();
+      expect(repo.listDiffAuthors(run!.run_id)).toEqual(['anthropic', 'openai']);
+      expect(repo.getTaskRun(run!.run_id)).toMatchObject({
+        state: 'BLOCKED_ON_HUMAN',
+        blocked_reason: expect.stringContaining('SEC-006'),
+      });
+      expect(checker.recordedContexts).toHaveLength(0);
     } finally {
       handle.close();
     }

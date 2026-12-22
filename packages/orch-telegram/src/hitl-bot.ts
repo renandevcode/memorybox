@@ -533,13 +533,20 @@ export class TelegramHitlBot {
         return;
       }
 
-      const resolvedCard = renderResolvedDecisionMessage({
-        decisionId: cas.decision.decision_id,
-        planId: cas.run.plan_id,
-        taskId: cas.run.task_id,
-        chosenOptionLabel: option.label,
-        showRuleProposalButton: true,
-      });
+      const resolvedCard =
+        cas.decision.status === 'DENIED'
+          ? renderDeniedOrExpiredMessage({
+              planId: cas.run.plan_id,
+              taskId: cas.run.task_id,
+              cause: 'Alteração de instruções rejeitada pelo usuário',
+            })
+          : renderResolvedDecisionMessage({
+              decisionId: cas.decision.decision_id,
+              planId: cas.run.plan_id,
+              taskId: cas.run.task_id,
+              chosenOptionLabel: option.label,
+              showRuleProposalButton: cas.decision.agent_instruction_diff_hash === null,
+            });
 
       if (cq.message !== undefined) {
         await this.api.editMessageText({
@@ -600,7 +607,7 @@ export class TelegramHitlBot {
 
     // kind === 'propose_rule' ("Vale sempre?")
     const dec = this.repo.getDecision(parsed.decisionId);
-    if (dec === null || dec.chosen_option_id === null) {
+    if (dec === null || dec.chosen_option_id === null || dec.agent_instruction_diff_hash !== null) {
       await this.api.answerCallbackQuery({
         callback_query_id: cq.id,
         text: 'Decisão não elegível para proposta de regra.',

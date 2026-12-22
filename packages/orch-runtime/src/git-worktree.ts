@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -298,7 +299,7 @@ export async function collectWorktreeChanges(
   worktreePath: string,
   baseSha: string,
 ): Promise<CollectedWorktreeChanges> {
-  // Stage intent-to-add in a temporary index file so we inspect cleanly without mutating user/worktree index.
+  // Inspect without staging or invoking external diff/text conversion programs.
   const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall', '-M']);
   const entries = parsePorcelainV1Z(statusRes.stdout);
 
@@ -329,7 +330,16 @@ export async function collectWorktreeChanges(
   }
 
   // Also include committed changes if HEAD moved ahead of baseSha inside worktree.
-  const diffNameStatus = await runGit(worktreePath, ['diff', '--name-status', '-M', '-z', baseSha]);
+  const diffNameStatus = await runGit(worktreePath, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--name-status',
+    '-M',
+    '-z',
+    baseSha,
+    '--',
+  ]);
   const tokens = diffNameStatus.stdout.split('\0');
   let i = 0;
   while (i < tokens.length) {
@@ -358,7 +368,16 @@ export async function collectWorktreeChanges(
     }
   }
 
-  const diffTracked = await runGit(worktreePath, ['diff', baseSha]);
+  const diffTracked = await runGit(worktreePath, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--binary',
+    '--full-index',
+    '--ignore-submodules=none',
+    baseSha,
+    '--',
+  ]);
   let combinedDiff = diffTracked.stdout;
 
   // Include untracked files in canonical diff hash so new-file edits hash deterministically.
@@ -367,8 +386,28 @@ export async function collectWorktreeChanges(
     .map((e) => e.path)
     .sort();
   for (const rel of untrackedFiles) {
-    const content = await fs.readFile(path.join(worktreePath, rel), 'utf8');
-    combinedDiff += `\n--- /dev/null\n+++ b/${rel}\n${content}\n`;
+    const filePath = path.join(worktreePath, rel);
+    const stat = await fs.lstat(filePath);
+    let content: Buffer;
+    if (stat.isSymbolicLink()) {
+      content = await fs.readlink(filePath, { encoding: 'buffer' });
+    } else if (stat.isFile()) {
+      const handle = await fs.open(
+        filePath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        if (!(await handle.stat()).isFile())
+          throw new Error('Candidate file type changed during inspection');
+        content = await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+    } else {
+      throw new Error('Unsupported untracked candidate file type');
+    }
+    const digest = createHash('sha256').update(content).digest('hex');
+    combinedDiff += `\n--- /dev/null\n+++ b/${rel}\nmode ${stat.mode.toString(8)} sha256:${digest}\n${content.toString('utf8')}\n`;
   }
 
   const diffRedacted = redactText(combinedDiff).redacted;

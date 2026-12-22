@@ -1,3 +1,4 @@
+import type { ModelIdentity } from '@memorybox/orch-core';
 import { CheckerResultSchema, type CheckerResult, type Provider } from '@memorybox/contracts';
 import type {
   BillingMode,
@@ -26,6 +27,7 @@ export interface FakeCheckerAdapterOptions {
   readonly provider?: Provider;
   readonly model?: string;
   readonly billingMode?: BillingMode;
+  readonly modelIdentity?: ModelIdentity;
   readonly handler: FakeCheckerHandler;
 }
 
@@ -38,6 +40,7 @@ export class FakeCheckerAdapter implements CheckerAdapter {
   readonly name = 'fake-checker';
   readonly provider: Provider;
   readonly billingMode: BillingMode;
+  readonly modelIdentity: ModelIdentity;
   readonly model?: string;
   readonly recordedContexts: CheckerInvocationContext[] = [];
   private readonly handler: FakeCheckerHandler;
@@ -46,6 +49,13 @@ export class FakeCheckerAdapter implements CheckerAdapter {
     this.provider = options.provider ?? 'codex';
     this.model = options.model;
     this.billingMode = options.billingMode ?? 'local';
+    this.modelIdentity = options.modelIdentity ?? {
+      adapter: this.provider === 'claude-code' ? 'claude' : 'codex',
+      model_provider: this.provider,
+      model_id: 'test-fixture',
+      quota_pool_id: `test:${this.provider}`,
+      identity_verified: true,
+    };
     this.handler = options.handler;
   }
 

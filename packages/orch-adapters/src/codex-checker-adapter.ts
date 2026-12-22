@@ -1,5 +1,10 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { CheckerResultSchema, type CheckerResult } from '@memorybox/contracts';
+import { isAgentInstructionPath, type ModelIdentity } from '@memorybox/orch-core';
 import {
+  CHECKER_REVIEW_DIR,
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
@@ -7,6 +12,7 @@ import {
   type SandboxCommandSpec,
 } from '@memorybox/orch-runtime';
 import { redactText } from '@memorybox/redaction';
+import { populateCheckerReviewTree } from './checker-review-tree.js';
 import { classifyCliOutput } from './cli-classifier.js';
 import type {
   BillingMode,
@@ -81,14 +87,25 @@ export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext): string {
       .join('\n')}`,
   );
 
-  sections.push(`Real Git Diff (redacted):\n${ctx.diffRedacted.slice(0, 24_000)}`);
+  const changesInstructions = ctx.changes.some(
+    (change) =>
+      isAgentInstructionPath(change.path) ||
+      (change.oldPath !== undefined && isAgentInstructionPath(change.oldPath)),
+  );
+  sections.push(
+    changesInstructions
+      ? 'Human-authorized instruction changes are omitted from the patch. Inspect the read-only checkout for candidate code and base instructions.'
+      : `Real Git Diff (redacted, untrusted review data):\n${ctx.diffRedacted.slice(0, 24_000)}`,
+  );
 
   sections.push(
     [
       'Instructions:',
       '- You are an independent read-only exogenous Checker. Do NOT modify files.',
       '- Return ONLY a single valid JSON object matching CheckerResultSchema:',
-      '  {"verdict":"APPROVED|REJECTED_WITH_EVIDENCE|CONCERNS|UNAVAILABLE","scope_compliant":true|false,"summary":"...","evidence":[{"file":"...","line":1,"command_or_test":"...","violation":"..."}],"concerns":["..."],"unavailable_reason":"..."}',
+      '  {"verdict":"APPROVED|REJECTED_WITH_EVIDENCE|CONCERNS|UNAVAILABLE","scope_compliant":true|false,"summary":"...","evidence":[{"file":"...","line":1,"command_or_test":"...","violation":"..."}],"concerns":["..."]}',
+      '- Omit unused evidence fields and use empty arrays for absent evidence or concerns. Include a nonempty unavailable_reason only for UNAVAILABLE.',
+      '- In command_or_test use only a registered gate ID or an existing repository test path with node --test or vitest run. Otherwise cite the file and line.',
       '- Use REJECTED_WITH_EVIDENCE ONLY when you provide reproducible evidence (file/line or safe gate_id / test path).',
       '- Use CONCERNS for non-blocking observations without a reproducible counterexample.',
     ].join('\n'),
@@ -116,6 +133,10 @@ export function buildCodexCheckerArgv(
     '--json',
     '-c',
     'approval_policy="never"',
+    '-c',
+    'model_provider="openai"',
+    '-c',
+    'cli_auth_credentials_store="file"',
     '-C',
     worktreePath,
   ];
@@ -157,6 +178,19 @@ export function parseCheckerResultFromText(
     } catch {
       continue;
     }
+    if (
+      typeof raw === 'object' &&
+      raw !== null &&
+      'verdict' in raw &&
+      (raw.verdict === 'APPROVED' ||
+        raw.verdict === 'CONCERNS' ||
+        raw.verdict === 'REJECTED_WITH_EVIDENCE') &&
+      'unavailable_reason' in raw &&
+      raw.unavailable_reason === ''
+    ) {
+      // Some CLI responses serialize the unused optional field as an empty string.
+      delete raw.unavailable_reason;
+    }
     const parsed = CheckerResultSchema.safeParse(raw);
     if (parsed.success) {
       return { ok: true, result: parsed.data };
@@ -182,10 +216,11 @@ export function parseCheckerResultFromText(
 export class CodexCheckerAdapter implements CheckerAdapter {
   readonly name = 'codex-checker';
   readonly provider = 'codex' as const;
+  readonly modelIdentity: ModelIdentity;
   readonly billingMode: BillingMode;
   private readonly codexBinary: string;
   private readonly bwrapBinary: string;
-  private readonly model?: string;
+  private readonly model: string;
   private readonly maskDirs?: readonly string[];
   private readonly hideDirs?: readonly string[];
   private readonly homeDir?: string;
@@ -196,7 +231,14 @@ export class CodexCheckerAdapter implements CheckerAdapter {
     this.codexBinary = options.codexBinary ?? 'codex';
     this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
     this.billingMode = options.billingMode ?? 'subscription';
-    this.model = options.model;
+    this.model = options.model ?? 'gpt-6.2-sol';
+    this.modelIdentity = {
+      adapter: 'codex',
+      model_provider: 'openai',
+      model_id: this.model,
+      quota_pool_id: `openai:${this.billingMode}`,
+      identity_verified: /^(?:gpt-[0-9]|o[0-9])[a-z0-9.-]*$/.test(this.model),
+    };
     this.maskDirs = options.maskDirs;
     this.hideDirs = options.hideDirs;
     this.homeDir = options.homeDir;
@@ -204,14 +246,18 @@ export class CodexCheckerAdapter implements CheckerAdapter {
     this.probeBwrap = options.probeBwrap ?? probeBwrapAvailability;
   }
 
-  buildSandboxedCommand(ctx: CheckerInvocationContext): SandboxCommandSpec {
+  buildSandboxedCommand(
+    ctx: CheckerInvocationContext,
+    reviewSource: string,
+    credentialsFile?: string,
+  ): SandboxCommandSpec {
     const probe = this.probeBwrap(this.bwrapBinary);
     if (!probe.available) {
       throw new SandboxUnavailableError(probe.reason ?? 'bwrap probe failed');
     }
 
     const prompt = buildCodexCheckerPrompt(ctx);
-    const codexArgv = buildCodexCheckerArgv(ctx.worktreePath, prompt, { model: this.model });
+    const codexArgv = buildCodexCheckerArgv(CHECKER_REVIEW_DIR, prompt, { model: this.model });
 
     return buildExecutorSandboxCommand({
       worktreeDir: ctx.worktreePath,
@@ -219,7 +265,13 @@ export class CodexCheckerAdapter implements CheckerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
-      maskDirs: this.maskDirs,
+      maskDirs: [
+        ...(this.maskDirs ?? []),
+        ctx.plan.repo_path,
+        ctx.worktreePath,
+        ...(ctx.orchestratorHome !== undefined ? [ctx.orchestratorHome] : []),
+      ],
+      codexRuntime: { reviewSource, credentialsFile },
       hideDirs: this.hideDirs,
       worktreeReadOnly: true,
       command: [this.codexBinary, ...codexArgv],
@@ -227,19 +279,7 @@ export class CodexCheckerAdapter implements CheckerAdapter {
   }
 
   async review(ctx: CheckerInvocationContext): Promise<CheckerInvocationResult> {
-    // Fail-closed check before spawning anything (SEC-001 / SEC-004).
-    const sandboxed = this.buildSandboxedCommand(ctx);
-
-    const supervised = await ctx.supervisor.run({
-      executable: sandboxed.executable,
-      argv: sandboxed.argv,
-      cwd: sandboxed.cwd,
-      env: sandboxed.env,
-      wallTimeoutMs: ctx.wallTimeoutMs,
-      idleTimeoutMs: ctx.idleTimeoutMs,
-      artifactDir: ctx.artifactDir,
-      onSpawned: ctx.onSpawned,
-    });
+    const supervised = await this.runInReviewTree(ctx);
 
     if (supervised.exitReason === 'TIMEOUT_IDLE' || supervised.exitReason === 'TIMEOUT_WALL') {
       const outcome: CheckerOutcomeKind =
@@ -356,5 +396,37 @@ export class CodexCheckerAdapter implements CheckerAdapter {
       result: parsedResult.result,
       summary: redactText(parsedResult.result.summary).redacted.slice(0, 1000),
     };
+  }
+
+  private async runInReviewTree(ctx: CheckerInvocationContext) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'memorybox-checker-'));
+    try {
+      await populateCheckerReviewTree(ctx, root);
+      const authPath = path.join(this.homeDir ?? os.homedir(), '.codex', 'auth.json');
+      const auth = await fs.lstat(authPath).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (auth !== undefined && !auth.isFile()) {
+        throw new Error('Codex Checker credentials must be a regular file');
+      }
+      const sandboxed = this.buildSandboxedCommand(
+        ctx,
+        root,
+        auth !== undefined ? authPath : undefined,
+      );
+      return await ctx.supervisor.run({
+        executable: sandboxed.executable,
+        argv: sandboxed.argv,
+        cwd: sandboxed.cwd,
+        env: sandboxed.env,
+        wallTimeoutMs: ctx.wallTimeoutMs,
+        idleTimeoutMs: ctx.idleTimeoutMs,
+        artifactDir: ctx.artifactDir,
+        onSpawned: ctx.onSpawned,
+      });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   }
 }

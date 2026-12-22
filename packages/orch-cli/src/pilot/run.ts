@@ -348,6 +348,7 @@ async function executeSlot(input: {
       : {
           name: claude.name,
           provider: claude.provider,
+          modelIdentity: claude.modelIdentity,
           billingMode: claude.billingMode,
           execute: async (ctx) => {
             const setup = await installOfflineDependencies(ctx.worktreePath, pnpmCmd);

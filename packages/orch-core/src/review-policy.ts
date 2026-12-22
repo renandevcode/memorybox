@@ -5,9 +5,17 @@ import {
   type RiskLevel,
 } from '@memorybox/contracts';
 
+export interface ModelIdentity {
+  readonly adapter: 'claude' | 'codex' | 'agy';
+  readonly model_provider: string;
+  readonly model_id: string;
+  readonly quota_pool_id: string;
+  readonly identity_verified: boolean;
+}
+
 export interface ValidateExogenousCheckerInput {
-  readonly checkerProvider: string | null | undefined;
-  readonly diffAuthors: readonly string[];
+  readonly candidate: ModelIdentity | null | undefined;
+  readonly diffAuthors: readonly (string | null)[];
 }
 
 export type ExogenousCheckerValidation =
@@ -20,20 +28,32 @@ function normalizeProvider(value: string): string {
 
 /**
  * Invariant SEC-006 (`ORCHESTRATOR_SPEC §4`):
- * `checker.provider ∉ diff_authors`.
+ * `checker.model_provider ∉ diff_authors`.
  * If no eligible exogenous reviewer exists, integration MUST be held without integrating.
  */
 export function validateExogenousChecker(
   input: ValidateExogenousCheckerInput,
 ): ExogenousCheckerValidation {
-  if (input.checkerProvider === undefined || input.checkerProvider === null) {
+  if (input.candidate == null) {
     return {
       eligible: false,
       reason: 'No exogenous checker adapter configured (SEC-006)',
     };
   }
 
-  const normalizedChecker = normalizeProvider(input.checkerProvider);
+  if (
+    input.candidate.identity_verified !== true ||
+    input.candidate.model_id.trim().length === 0 ||
+    input.candidate.quota_pool_id.trim().length === 0 ||
+    input.diffAuthors.includes(null)
+  ) {
+    return {
+      eligible: false,
+      reason: 'Checker or diff author model identity is unverified (SEC-006)',
+    };
+  }
+
+  const normalizedChecker = normalizeProvider(input.candidate.model_provider);
   if (normalizedChecker.length === 0) {
     return {
       eligible: false,
@@ -42,13 +62,13 @@ export function validateExogenousChecker(
   }
 
   const normalizedAuthors = new Set(
-    input.diffAuthors.map((author) => normalizeProvider(author)).filter((a) => a.length > 0),
+    input.diffAuthors.flatMap((author) => (author === null ? [] : [normalizeProvider(author)])),
   );
 
   if (normalizedAuthors.has(normalizedChecker)) {
     return {
       eligible: false,
-      reason: `SEC-006 violation: checker provider "${input.checkerProvider}" is in diff_authors [${Array.from(normalizedAuthors).join(', ')}]`,
+      reason: `SEC-006 violation: checker provider "${input.candidate.model_provider}" is in diff_authors [${Array.from(normalizedAuthors).join(', ')}]`,
     };
   }
 

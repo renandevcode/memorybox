@@ -27,6 +27,7 @@ import {
   validateExogenousChecker,
   type ApprovedDecisionSnapshot,
   type GateCatalog,
+  type ModelIdentity,
   type TaskBudgets,
   type WorktreeFileChange,
 } from '@memorybox/orch-core';
@@ -45,6 +46,7 @@ import type { ContextCompilerPort } from './context-client.js';
 import { runDeterministicGates, type GateCheckOutcome } from './gate-runner.js';
 import { resolveSandboxEmptyDir } from './sandbox.js';
 import {
+  collectWorktreeChanges,
   createCandidateCommit,
   ensureDisposableWorktree,
   resolveRefSha,
@@ -61,6 +63,23 @@ import {
 } from './shadow-resolver.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
+
+function sanitizeModelIdentity(identity: ModelIdentity): ModelIdentity {
+  const modelProvider = redactText(identity.model_provider).redacted;
+  const modelId = redactText(identity.model_id).redacted;
+  const quotaPoolId = redactText(identity.quota_pool_id).redacted;
+  return {
+    adapter: identity.adapter,
+    model_provider: modelProvider,
+    model_id: modelId,
+    quota_pool_id: quotaPoolId,
+    identity_verified:
+      identity.identity_verified &&
+      modelProvider === identity.model_provider &&
+      modelId === identity.model_id &&
+      quotaPoolId === identity.quota_pool_id,
+  };
+}
 
 export type MakerOutcomeKind =
   | 'COMPLETED'
@@ -113,6 +132,7 @@ export interface MakerInvocationResult {
 }
 
 export interface MakerExecutor {
+  readonly modelIdentity: ModelIdentity;
   readonly name: string;
   readonly provider: Provider;
   readonly billingMode: string;
@@ -135,6 +155,7 @@ export type CheckerOutcomeKind =
  * and deterministic `gate_runs` outputs — NEVER Maker self-justification prose.
  */
 export interface CheckerInvocationContext {
+  readonly orchestratorHome?: string;
   readonly plan: PlanSpec;
   readonly task: PlanTask;
   readonly runId: string;
@@ -174,6 +195,7 @@ export interface CheckerInvocationResult {
 }
 
 export interface CheckerExecutor {
+  readonly modelIdentity: ModelIdentity;
   readonly name: string;
   readonly provider: Provider;
   readonly billingMode: string;
@@ -743,11 +765,20 @@ export class OrchestratorRunner {
       worktreePath,
     });
 
-    await ensureDisposableWorktree({
-      repoPath: plan.repo_path,
-      worktreePath,
-      baseSha: effectiveBaseSha,
-    });
+    const approvedHash = claimedRun.last_diff_hash;
+    const retainApprovedCandidate =
+      approvedHash !== null &&
+      claimedRun.base_sha === effectiveBaseSha &&
+      this.repo.hasApprovedAgentInstructionDiff(runId, approvedHash) &&
+      (await resolveRefSha(worktreePath, 'HEAD')) !== null &&
+      (await collectWorktreeChanges(worktreePath, effectiveBaseSha)).diffHash === approvedHash;
+    if (!retainApprovedCandidate) {
+      await ensureDisposableWorktree({
+        repoPath: plan.repo_path,
+        worktreePath,
+        baseSha: effectiveBaseSha,
+      });
+    }
 
     // Optional P3A surgical context compilation during PREPARING (zero LLM, ADR-012)
     let compiledMakerContext: PrepareContextResponse | null = null;
@@ -888,6 +919,7 @@ export class OrchestratorRunner {
           attemptId: attempt.attempt_id,
           runId,
           provider: this.maker.provider,
+          modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
           billingMode: this.maker.billingMode,
           pid: identity.pid,
           pgid: identity.pgid,
@@ -902,7 +934,8 @@ export class OrchestratorRunner {
         executionId: plannedMakerExecutionId,
         attemptId: attempt.attempt_id,
         runId,
-        provider: makerResult.provider,
+        provider: this.maker.provider,
+        modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
         model: makerResult.model ?? null,
         cliVersion: makerResult.cliVersion ?? null,
         billingMode: makerResult.billingMode,
@@ -932,6 +965,13 @@ export class OrchestratorRunner {
       stderrPath: makerResult.stderrPath,
       summary: sanitizedSummary,
     });
+
+    const makerChanges = await collectWorktreeChanges(worktreePath, effectiveBaseSha);
+    this.repo.recordMakerDiffContribution(
+      executionId,
+      makerChanges.changes.length > 0 &&
+        (!retainApprovedCandidate || makerChanges.diffHash !== approvedHash),
+    );
 
     if (makerResult.costUsd > 0) {
       this.repo.updateTaskRunBudgetCounters({
@@ -1306,6 +1346,45 @@ export class OrchestratorRunner {
     });
 
     if (!gateResult.passed) {
+      const instructionViolations = gateResult.scopeGuard.violations.filter(
+        (violation) => violation.code === 'AGENT_INSTRUCTIONS_MODIFIED',
+      );
+      if (instructionViolations.length > 0) {
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'NEEDS_DECISION',
+          diffHash: gateResult.diffHash,
+          failureFingerprint: gateResult.primaryFailureFingerprint,
+          countedAgainstRepair: false,
+        });
+        const { decision, run } = this.repo.createDecisionChallenge({
+          runId,
+          executionId,
+          expectedFencingToken: fencingToken,
+          question: WorkerQuestionSchema.parse({
+            question_id: `q_${generateUlid()}`,
+            execution_id: executionId,
+            category: 'permission',
+            question: `Approve agent instruction changes for diff ${gateResult.diffHash}?`,
+            options: [
+              { id: 'approve_diff', label: 'Approve this diff' },
+              { id: 'deny_diff', label: 'Reject this diff' },
+            ],
+            affected_paths: instructionViolations.map(({ path }) => redactText(path).redacted),
+            evidence_refs: [gateResult.diffHash],
+          }),
+          riskLevel: 3,
+          isSecurityCritical: true,
+          requiredChannel: 'telegram',
+          expiresAt: new Date(Date.now() + this.decisionTtlMs).toISOString(),
+          blockedReason: gateResult.redactedFeedback,
+          agentInstructionDiffHash: gateResult.diffHash,
+          sourceId: this.sourceId,
+        });
+        await this.hooks?.onDecisionOpened?.(decision);
+        return run;
+      }
+
       if (gateResult.scopeGuard.requiresHumanApproval) {
         this.repo.finishAttempt({
           attemptId: attempt.attempt_id,
@@ -1427,12 +1506,9 @@ export class OrchestratorRunner {
 
     // 5. REVIEWING (Exogenous Checker, default P1B flow; skipped only on explicit allowDirectIntegration opt-in)
     if (!this.allowDirectIntegration) {
-      // Invariant SEC-006: validate `checker.provider ∉ diff_authors` BEFORE entering REVIEWING!
-      const diffAuthors = Array.from(
-        new Set([...this.repo.listMakerProvidersForRun(runId), makerResult.provider]),
-      );
+      const diffAuthors = this.repo.listDiffAuthors(runId);
       const checkerEligibility = validateExogenousChecker({
-        checkerProvider: this.checker?.provider,
+        candidate: this.checker && sanitizeModelIdentity(this.checker.modelIdentity),
         diffAuthors,
       });
 
@@ -1450,7 +1526,7 @@ export class OrchestratorRunner {
           expectedFencingToken: fencingToken,
           eventType: 'checker.ineligible_sec006',
           eventPayload: {
-            checker_provider: this.checker?.provider ?? null,
+            checker_provider: this.checker?.modelIdentity.model_provider ?? null,
             diff_authors: diffAuthors,
             reason: checkerEligibility.eligible ? 'Missing checker' : checkerEligibility.reason,
           },
@@ -1551,7 +1627,7 @@ export class OrchestratorRunner {
         eventType: 'review.started',
         eventPayload: {
           attempt_id: checkerAttempt.attempt_id,
-          checker_provider: this.checker.provider,
+          checker_provider: this.checker.modelIdentity.model_provider,
           diff_authors: diffAuthors,
           ...(compiledCheckerContext !== null
             ? {
@@ -1594,6 +1670,7 @@ export class OrchestratorRunner {
 
       let checkerExecutionId: string | null = null;
       const checkerInvocation = await this.checker.review({
+        orchestratorHome: this.orchestratorHome,
         plan,
         task,
         runId,
@@ -1620,6 +1697,7 @@ export class OrchestratorRunner {
             attemptId: checkerAttempt.attempt_id,
             runId,
             provider: this.checker!.provider,
+            modelIdentity: sanitizeModelIdentity(this.checker!.modelIdentity),
             billingMode: this.checker!.billingMode,
             pid: identity.pid,
             pgid: identity.pgid,
@@ -1634,7 +1712,8 @@ export class OrchestratorRunner {
           executionId: plannedCheckerExecutionId,
           attemptId: checkerAttempt.attempt_id,
           runId,
-          provider: checkerInvocation.provider,
+          provider: this.checker.provider,
+          modelIdentity: sanitizeModelIdentity(this.checker.modelIdentity),
           model: checkerInvocation.model ?? null,
           cliVersion: checkerInvocation.cliVersion ?? null,
           billingMode: checkerInvocation.billingMode,
@@ -2012,6 +2091,18 @@ export class OrchestratorRunner {
       attemptId: attempt.attempt_id,
       worktreePath,
     });
+
+    const integrationChanges = await collectWorktreeChanges(worktreePath, effectiveBaseSha);
+    if (integrationChanges.diffHash !== gateResult.diffHash) {
+      this.repo.releaseLease(runId, fencingToken);
+      return this.repo.transitionTaskRun({
+        runId,
+        toState: 'BLOCKED_ON_HUMAN',
+        expectedFencingToken: fencingToken,
+        eventType: 'integration.candidate_changed',
+        updates: { blocked_reason: 'Candidate diff changed after deterministic validation' },
+      });
+    }
 
     const currentRun = this.repo.getTaskRun(runId)!;
     const existingRefSha = await resolveRefSha(plan.repo_path, currentRun.target_ref);

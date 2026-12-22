@@ -36,6 +36,7 @@ import {
   type StateTransitionOptions,
   type TaskRiskAssessment,
   type TaskRunState,
+  type ModelIdentity,
 } from '@memorybox/orch-core';
 
 export class StaleFencingTokenError extends Error {
@@ -156,6 +157,12 @@ export interface ExecutionRecord {
   readonly attempt_id: string;
   readonly run_id: string;
   readonly provider: string;
+  readonly adapter: ModelIdentity['adapter'] | null;
+  readonly model_provider: string | null;
+  readonly model_id: string | null;
+  readonly quota_pool_id: string | null;
+  readonly identity_verified: 0 | 1;
+  readonly contributed_diff: 0 | 1 | null;
   readonly model: string | null;
   readonly cli_version: string | null;
   readonly billing_mode: string;
@@ -211,6 +218,7 @@ export interface DecisionRecord {
   readonly run_id: string;
   readonly execution_id: string | null;
   readonly challenge_id: string;
+  readonly agent_instruction_diff_hash: string | null;
   readonly target_type: ApprovalTargetType;
   readonly content_hash: string;
   readonly nonce: string;
@@ -1202,6 +1210,8 @@ export class OrchestratorRepository {
     readonly attemptId: string;
     readonly runId: string;
     readonly provider: string;
+    readonly modelIdentity?: ModelIdentity;
+    readonly contributedDiff?: false;
     readonly model?: string | null;
     readonly cliVersion?: string | null;
     readonly billingMode?: string;
@@ -1217,8 +1227,9 @@ export class OrchestratorRepository {
       .prepare(
         `INSERT INTO executions (
           execution_id, attempt_id, run_id, provider, model, cli_version, billing_mode,
+          adapter, model_provider, model_id, quota_pool_id, identity_verified, contributed_diff,
           status, pid, pgid, proc_start_time, stdout_path, stderr_path, started_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SPAWNED', ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SPAWNED', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         executionId,
@@ -1228,6 +1239,12 @@ export class OrchestratorRepository {
         input.model ?? null,
         input.cliVersion ?? null,
         input.billingMode ?? 'subscription',
+        input.modelIdentity?.adapter ?? null,
+        input.modelIdentity?.model_provider ?? null,
+        input.modelIdentity?.model_id ?? null,
+        input.modelIdentity?.quota_pool_id ?? null,
+        input.modelIdentity?.identity_verified === true ? 1 : 0,
+        input.contributedDiff === false ? 0 : null,
         input.pid,
         input.pgid,
         input.procStartTime,
@@ -1756,21 +1773,37 @@ export class OrchestratorRepository {
       .get(input.outboxId) as OutboxRecord;
   }
 
-  /**
-   * Returns all distinct Maker providers that executed for a TaskRun (authoritative `diff_authors`
-   * source for SEC-006: `checker.provider ∉ diff_authors`).
-   */
-  listMakerProvidersForRun(runId: string): string[] {
+  recordMakerDiffContribution(executionId: string, contributed: boolean): void {
+    this.db
+      .prepare('UPDATE executions SET contributed_diff = ? WHERE execution_id = ?')
+      .run(contributed ? 1 : 0, executionId);
+  }
+
+  /** Retain authors across repairs, including legacy or interrupted runs of unknown provenance. */
+  listDiffAuthors(runId: string): (string | null)[] {
     const rows = this.db
       .prepare(
-        `SELECT DISTINCT e.provider AS provider
-         FROM executions e
-         INNER JOIN attempts a ON a.attempt_id = e.attempt_id
-         WHERE e.run_id = ? AND a.role = 'maker'
-         ORDER BY e.provider ASC`,
+        `SELECT DISTINCT CASE WHEN e.identity_verified = 1 THEN e.model_provider END AS model_provider
+       FROM executions e JOIN attempts a ON e.attempt_id = a.attempt_id
+       WHERE e.run_id = ? AND a.role = 'maker' AND e.contributed_diff IS NOT 0
+       ORDER BY model_provider`,
       )
-      .all(runId) as Array<{ readonly provider: string }>;
-    return rows.map((r) => r.provider);
+      .all(runId) as Array<{ readonly model_provider: string | null }>;
+    return rows.map((row) => row.model_provider);
+  }
+
+  hasApprovedAgentInstructionDiff(runId: string, diffHash: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM decisions
+       WHERE run_id = ? AND agent_instruction_diff_hash = ? AND status = 'APPROVED'
+         AND is_security_critical = 1 AND chosen_option_id = 'approve_diff'
+         AND answered_by IS NOT NULL AND human_message_id IS NOT NULL
+       LIMIT 1`,
+        )
+        .get(runId, diffHash) !== undefined
+    );
   }
 
   /**
@@ -1970,6 +2003,7 @@ export class OrchestratorRepository {
     readonly question: WorkerQuestion;
     readonly riskLevel: RiskLevel;
     readonly isSecurityCritical?: boolean;
+    readonly agentInstructionDiffHash?: string;
     readonly requiredChannel?: ApprovalChannel;
     readonly expiresAt: string;
     readonly blockedReason: string;
@@ -2021,8 +2055,8 @@ export class OrchestratorRepository {
           `INSERT INTO decisions (
             decision_id, run_id, execution_id, challenge_id, target_type, content_hash,
             nonce, required_channel, risk_level, is_security_critical, status, question_json,
-            scope, reusable, expires_at, created_at
-          ) VALUES (?, ?, ?, ?, 'decision', ?, ?, ?, ?, ?, 'OPEN', ?, 'work_item', 0, ?, ?)`,
+            scope, reusable, expires_at, created_at, agent_instruction_diff_hash
+          ) VALUES (?, ?, ?, ?, 'decision', ?, ?, ?, ?, ?, 'OPEN', ?, 'work_item', 0, ?, ?, ?)`,
         )
         .run(
           decisionId,
@@ -2037,6 +2071,7 @@ export class OrchestratorRepository {
           JSON.stringify(input.question),
           input.expiresAt,
           now,
+          input.agentInstructionDiffHash ?? null,
         );
 
       this.db
@@ -2044,10 +2079,11 @@ export class OrchestratorRepository {
           `UPDATE task_runs
            SET state = 'BLOCKED_ON_HUMAN',
                blocked_reason = ?,
+               last_diff_hash = COALESCE(?, last_diff_hash),
                updated_at = ?
            WHERE run_id = ?`,
         )
-        .run(input.blockedReason, now, input.runId);
+        .run(input.blockedReason, input.agentInstructionDiffHash ?? null, now, input.runId);
 
       this.releaseLease(input.runId);
 
@@ -2192,6 +2228,19 @@ export class OrchestratorRepository {
       const existing = this.getDecision(input.decisionId);
       if (existing === null) {
         return { applied: false, reason: 'not_found', decision: null };
+      }
+
+      if (
+        existing.agent_instruction_diff_hash !== null &&
+        input.chosenOptionId !== 'approve_diff'
+      ) {
+        return this.deferOrDenyDecisionByHumanCas({
+          decisionId: input.decisionId,
+          cause: 'human_denied',
+          answeredBy: input.answeredBy,
+          humanMessageId: input.humanMessageId,
+          nowIso: now,
+        });
       }
 
       const updateRes = this.db

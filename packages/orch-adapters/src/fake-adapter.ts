@@ -1,3 +1,4 @@
+import type { ModelIdentity } from '@memorybox/orch-core';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { WorkerQuestion } from '@memorybox/contracts';
@@ -39,6 +40,7 @@ export type FakeAdapterHandler = (
 export interface FakeAdapterOptions {
   readonly provider?: string;
   readonly billingMode?: BillingMode;
+  readonly modelIdentity?: ModelIdentity;
   readonly handler: FakeAdapterHandler;
 }
 
@@ -50,11 +52,19 @@ export class FakeAdapter implements MakerAdapter {
   readonly name = 'fake-maker';
   readonly provider: string;
   readonly billingMode: BillingMode;
+  readonly modelIdentity: ModelIdentity;
   private readonly handler: FakeAdapterHandler;
 
   constructor(options: FakeAdapterOptions) {
     this.provider = options.provider ?? 'fake-provider';
     this.billingMode = options.billingMode ?? 'local';
+    this.modelIdentity = options.modelIdentity ?? {
+      adapter: this.provider === 'claude-code' ? 'claude' : 'codex',
+      model_provider: this.provider,
+      model_id: 'test-fixture',
+      quota_pool_id: `test:${this.provider}`,
+      identity_verified: true,
+    };
     this.handler = options.handler;
   }
 

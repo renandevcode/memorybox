@@ -1,4 +1,5 @@
 export {
+  CHECKER_REVIEW_DIR,
   ForbiddenSandboxEnvError,
   SandboxUnavailableError,
   buildExecutorSandboxCommand,

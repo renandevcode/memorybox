@@ -492,6 +492,17 @@ CREATE TABLE IF NOT EXISTS learning_runs (
 );
 `;
 
+const MIGRATION_006_SQL = `
+ALTER TABLE executions ADD COLUMN adapter TEXT CHECK (adapter IN ('claude', 'codex', 'agy'));
+ALTER TABLE executions ADD COLUMN model_provider TEXT;
+ALTER TABLE executions ADD COLUMN model_id TEXT;
+ALTER TABLE executions ADD COLUMN quota_pool_id TEXT;
+ALTER TABLE executions ADD COLUMN identity_verified INTEGER NOT NULL DEFAULT 0 CHECK (identity_verified IN (0, 1));
+ALTER TABLE executions ADD COLUMN contributed_diff INTEGER CHECK (contributed_diff IN (0, 1));
+UPDATE executions SET contributed_diff = 0 WHERE provider GLOB 'gate:*';
+ALTER TABLE decisions ADD COLUMN agent_instruction_diff_hash TEXT;
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -518,6 +529,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     name: '005_p4_learning_shadow',
     sql: MIGRATION_005_SQL,
   },
+  { version: 6, name: '006_checker_provenance', sql: MIGRATION_006_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

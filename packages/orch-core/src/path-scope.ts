@@ -14,6 +14,7 @@ export type ScopeViolationCode =
   | 'OUTSIDE_TOUCHES_PATHS'
   | 'FORBIDDEN_PATH_TOUCHED'
   | 'PROTECTED_TEST_MODIFIED'
+  | 'AGENT_INSTRUCTIONS_MODIFIED'
   | 'GATE_CONFIG_MODIFIED'
   | 'UNAUTHORIZED_DEPENDENCY_CHANGE'
   | 'UNAUTHORIZED_SCHEMA_MIGRATION';
@@ -222,6 +223,13 @@ export function pathPatternsOverlap(patternA: string, patternB: string): boolean
   );
 }
 
+export function isAgentInstructionPath(filePath: string): boolean {
+  const segments = filePath.split('/');
+  return segments.some((segment) =>
+    ['AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', '.agents', '.claude'].includes(segment),
+  );
+}
+
 export function isGateConfigPath(filePath: string): boolean {
   return matchesAnyPattern(filePath, GATE_CONFIG_PATTERNS);
 }
@@ -243,6 +251,7 @@ export interface EvaluateScopeGuardInput {
   readonly planAuthorizedEffects?: readonly AuthorizedEffect[];
   readonly changes: readonly WorktreeFileChange[];
   readonly allowEmptyDiff?: boolean;
+  readonly agentInstructionsApproved?: boolean;
 }
 
 /**
@@ -283,6 +292,15 @@ export function evaluateScopeGuard(input: EvaluateScopeGuardInput): ScopeGuardRe
           message: `Invalid or forbidden repository path "${rawTarget}"`,
         });
         continue;
+      }
+
+      if (isAgentInstructionPath(target) && input.agentInstructionsApproved !== true) {
+        violations.push({
+          code: 'AGENT_INSTRUCTIONS_MODIFIED',
+          path: target,
+          level3: true,
+          message: 'Agent instruction changes require explicit human approval for this diff',
+        });
       }
 
       if (matchesAnyPattern(target, input.task.forbidden_paths)) {

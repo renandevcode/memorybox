@@ -32,6 +32,7 @@ export {
   evaluateScopeGuard,
   isDependencyManifestPath,
   isGateConfigPath,
+  isAgentInstructionPath,
   isProtectedTestPath,
   isSchemaMigrationPath,
   matchesAnyPattern,
@@ -89,6 +90,7 @@ export {
   validateExogenousChecker,
   type EvaluateReviewDecisionInput,
   type ExogenousCheckerValidation,
+  type ModelIdentity,
   type ReviewPolicyDecision,
   type ValidateExogenousCheckerInput,
 } from './review-policy.js';

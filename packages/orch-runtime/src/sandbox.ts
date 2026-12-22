@@ -76,7 +76,14 @@ export function probeBwrapAvailability(bwrapBinary: string = 'bwrap'): BwrapProb
   return { available: true, reason: null };
 }
 
+export const CODEX_RUNTIME_HOME = '/tmp/memorybox-codex';
+export const CHECKER_REVIEW_DIR = '/tmp/memorybox-review';
+
 export interface ExecutorSandboxConfig {
+  readonly codexRuntime?: {
+    readonly reviewSource: string;
+    readonly credentialsFile?: string;
+  };
   readonly worktreeDir: string;
   readonly command: readonly string[];
   readonly emptyRoDir: string;
@@ -164,6 +171,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
 
   fs.mkdirSync(config.emptyRoDir, { recursive: true, mode: 0o555 });
 
+  const codexRuntime = config.codexRuntime;
+  if (codexRuntime !== undefined && config.worktreeReadOnly !== true) {
+    throw new Error('Codex Checker runtime requires a read-only worktree');
+  }
   const args: string[] = [
     '--unshare-user',
     '--unshare-pid',
@@ -181,37 +192,54 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
 
   if (config.networkDisabled) args.push('--unshare-net');
   for (const directory of config.hideDirs ?? []) args.push('--tmpfs', directory);
+  const maskDirs = new Set((config.maskDirs ?? []).map((directory) => path.resolve(directory)));
+  for (const home of new Set([effectiveHome, realHome])) {
+    const sensitiveNames = ['.memorybox', '.orchestrator'];
+    if (codexRuntime !== undefined) sensitiveNames.push('.codex');
+    for (const name of sensitiveNames) {
+      const directory = path.join(home, name);
+      if (pathExistsSync(directory)) maskDirs.add(directory);
+    }
+  }
+
   const readOnlyMasks: string[] = [];
-  for (const directory of config.maskDirs ?? []) {
+  for (const directory of Array.from(maskDirs).sort()) {
+    if (readOnlyMasks.some((masked) => directory.startsWith(`${masked}/`))) continue;
     args.push('--ro-bind', config.emptyRoDir, directory);
     readOnlyMasks.push(directory);
   }
 
-  // Mount effective HOME read-only if distinct from `/` coverage, then mask sensitive dirs.
-  const homesToMask = new Set<string>([effectiveHome, realHome]);
-  for (const home of homesToMask) {
-    const mbDir = path.join(home, '.memorybox');
-    const orchDir = path.join(home, '.orchestrator');
-    if (pathExistsSync(mbDir)) {
-      args.push('--ro-bind', config.emptyRoDir, mbDir);
-      readOnlyMasks.push(mbDir);
-    }
-    if (pathExistsSync(orchDir)) {
-      args.push('--ro-bind', config.emptyRoDir, orchDir);
-      readOnlyMasks.push(orchDir);
+  if (codexRuntime !== undefined) {
+    for (const dir of ['home', 'tmp', 'run', 'state']) {
+      args.push('--perms', '0700', '--dir', path.join(CODEX_RUNTIME_HOME, dir));
     }
   }
 
-  assertWorktreeOutsideReadOnlyMasks(config.worktreeDir, readOnlyMasks);
-
-  // Mount the disposable worktree read-write for Makers, or strictly read-only for Checkers.
-  args.push(
-    config.worktreeReadOnly === true ? '--ro-bind' : '--bind',
-    config.worktreeDir,
-    config.worktreeDir,
-    '--chdir',
-    config.worktreeDir,
-  );
+  if (codexRuntime !== undefined) {
+    args.push(
+      '--ro-bind',
+      codexRuntime.reviewSource,
+      CHECKER_REVIEW_DIR,
+      '--chdir',
+      CHECKER_REVIEW_DIR,
+    );
+    if (codexRuntime.credentialsFile !== undefined) {
+      args.push(
+        '--ro-bind',
+        codexRuntime.credentialsFile,
+        path.join(CODEX_RUNTIME_HOME, 'state', 'auth.json'),
+      );
+    }
+  } else {
+    assertWorktreeOutsideReadOnlyMasks(config.worktreeDir, readOnlyMasks);
+    args.push(
+      config.worktreeReadOnly === true ? '--ro-bind' : '--bind',
+      config.worktreeDir,
+      config.worktreeDir,
+      '--chdir',
+      config.worktreeDir,
+    );
+  }
 
   for (const file of config.readonlyFiles ?? []) {
     args.push('--ro-bind', file.source, file.target);
@@ -226,9 +254,21 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     ['MEMORYBOX_ROLE', 'executor'],
   ];
 
+  if (codexRuntime !== undefined) {
+    envPairs.push(
+      ['HOME', path.join(CODEX_RUNTIME_HOME, 'home')],
+      ['TMPDIR', path.join(CODEX_RUNTIME_HOME, 'tmp')],
+      ['XDG_RUNTIME_DIR', path.join(CODEX_RUNTIME_HOME, 'run')],
+      ['CODEX_HOME', path.join(CODEX_RUNTIME_HOME, 'state')],
+    );
+  }
+
   if (config.allowlistedEnv !== undefined) {
     for (const [key, value] of Object.entries(config.allowlistedEnv)) {
       if (FORBIDDEN_EXECUTOR_ENV_KEYS.has(key) || /TELEGRAM/i.test(key)) {
+        throw new ForbiddenSandboxEnvError(key);
+      }
+      if (codexRuntime !== undefined && !['OPENAI_API_KEY', 'CODEX_API_KEY'].includes(key)) {
         throw new ForbiddenSandboxEnvError(key);
       }
       if (key === 'MEMORYBOX_ROLE') {

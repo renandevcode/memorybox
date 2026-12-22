@@ -173,6 +173,10 @@ export async function runDeterministicGates(
     task: input.task,
     planAuthorizedEffects: input.plan.authorized_effects,
     changes: collected.changes,
+    agentInstructionsApproved: input.repo.hasApprovedAgentInstructionDiff(
+      input.runId,
+      collected.diffHash,
+    ),
     allowEmptyDiff: input.allowEmptyDiff,
   });
 
@@ -316,6 +320,7 @@ export async function runDeterministicGates(
             attemptId: input.attemptId,
             runId: input.runId,
             provider: `gate:${check.cmd}`,
+            contributedDiff: false,
             billingMode: 'local',
             pid: identity.pid,
             pgid: identity.pgid,
