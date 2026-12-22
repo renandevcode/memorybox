@@ -121,6 +121,20 @@ export {
 export { validatePlan, type ValidatePlanResponse } from './plan-validation.js';
 
 export {
+  COUNCIL_STATES,
+  CouncilReviewSchema,
+  DecisionBriefSchema,
+  anonymizeAndShuffleReviews,
+  councilSuggestion,
+  freezeDecisionBrief,
+  needsCouncilCrossReview,
+  synthesizeCouncil,
+  type CouncilReview,
+  type CouncilState,
+  type DecisionBrief,
+} from './council.js';
+
+export {
   DEFAULT_PLAN_TASK_BUDGETS,
   buildPlanDraft,
   type PlanDraftInput,

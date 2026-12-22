@@ -2,6 +2,7 @@ import { runCompileCommand } from './commands/compile.js';
 import { runConnectCommand } from './commands/connect.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctorCommand } from './commands/doctor.js';
+import { runEvalCommand } from './commands/eval.js';
 import { runHandoffCommand } from './commands/handoff.js';
 import { runHookCommand } from './commands/hook.js';
 import { runInitCommand } from './commands/init.js';
@@ -49,6 +50,7 @@ Commands:
   metrics    View local observability metrics (tokens, latency, sync conflicts, reuse)
   session    Inspect or manage session taint state (status | taint | untaint)
   spec       Check blackboard integrity and acceptance evidence (check <id>)
+  eval       Replay frozen historical runs and compare checker quality/cost (replay | compare)
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
@@ -97,6 +99,8 @@ export async function runCli(
       return runUninstallCommand(rest, io);
     case 'doctor':
       return runDoctorCommand(rest, io);
+    case 'eval':
+      return runEvalCommand(rest, io);
     case 'daemon':
       return runDaemonCommand(rest, io);
     case 'hook':

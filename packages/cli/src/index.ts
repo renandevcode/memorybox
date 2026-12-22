@@ -2,6 +2,7 @@ export { CLI_VERSION, createDefaultCliIo, runCli } from './cli.js';
 export { runCompileCommand } from './commands/compile.js';
 export { runConnectCommand } from './commands/connect.js';
 export { runDaemonCommand } from './commands/daemon.js';
+export { runEvalCommand } from './commands/eval.js';
 export {
   runDoctorCommand,
   type DoctorCheckResult,

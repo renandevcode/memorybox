@@ -1,6 +1,8 @@
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { generateUlid } from '@memorybox/orch-core';
+import type { PlanSpec } from '@memorybox/contracts';
 import {
   openOrchestratorDb,
   OrchestratorRepository,
@@ -9,6 +11,9 @@ import {
 } from '@memorybox/orch-persistence';
 import {
   ContextCompilerClient,
+  CouncilService,
+  buildOfflineFallbackContext,
+  deriveOrchestratorRepoId,
   daemonStatus,
   PlanSubmissionService,
 } from '@memorybox/orch-runtime';
@@ -70,7 +75,84 @@ export async function runOrchMcp(args: string[]): Promise<number> {
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
       });
-      const server = createOrchMcpServer({ service, repo });
+      const council = new CouncilService(repo, []);
+      const councilSnapshot = async (brief: unknown) => {
+        const parsed = brief as {
+          problem: string;
+          expected_results: string[];
+          invariants: string[];
+        };
+        // A zero base SHA makes this context-only compile independent of repository Git state.
+        const baseSha = '0'.repeat(40);
+        const workItem = generateUlid();
+        const plan: PlanSpec = {
+          schema_version: 1,
+          plan_id: `council-${workItem}`,
+          version: 1,
+          repo_path: process.cwd(),
+          base_ref: 'HEAD',
+          base_sha: baseSha,
+          constraints: [],
+          authorized_effects: [],
+          tasks: [
+            {
+              id: 'council-context',
+              title: 'Council context',
+              objective: parsed.problem,
+              non_goals: [],
+              depends_on: [],
+              touches_paths: [],
+              forbidden_paths: [],
+              acceptance: [],
+              authorized_effects: [],
+              max_repair_attempts: 0,
+              max_wall_minutes: 1,
+              max_idle_minutes: 1,
+              max_model_calls: 1,
+            },
+          ],
+        };
+        const task = plan.tasks[0]!;
+        if (!token || !socketPath)
+          return buildOfflineFallbackContext({ plan, task, role: 'planner' });
+        return new ContextCompilerClient({ token, socketPath, transportTimeoutMs: 300 }).compile(
+          {
+            schema_version: 1,
+            principal: {
+              principal_type: 'orchestrator',
+              principal_id: 'orch-council',
+              workspace_id: 'local',
+            },
+            execution: {
+              run_id: `council_${workItem}`,
+              attempt_id: `att_${workItem}`,
+              execution_id: `exec_${workItem}`,
+              role: 'planner',
+              provider: 'codex',
+            },
+            work_item: {
+              work_item_id: workItem,
+              workspace_id: 'local',
+              repo_id: deriveOrchestratorRepoId(process.cwd()),
+              epoch: null,
+              title: 'Council decision',
+              touches_paths: [],
+            },
+            objective: parsed.problem,
+            acceptance_criteria: parsed.expected_results,
+            repository: { base_sha: baseSha, touches_paths: [] },
+            token_budget: 1_500,
+            deadline_ms: 300,
+            processing_policy: {
+              allowed_providers: [],
+              local_only: false,
+              external_transmission_allowed: true,
+            },
+          },
+          { plan, task, role: 'planner' },
+        );
+      };
+      const server = createOrchMcpServer({ service, repo, council, councilSnapshot });
       const closed = new Promise<void>((resolve) => {
         server.server.onclose = resolve;
       });

@@ -2,9 +2,9 @@ import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import type { PlanSubmissionService } from '@memorybox/orch-runtime';
+import type { CouncilService, PlanSubmissionService } from '@memorybox/orch-runtime';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
-import { CANCELLABLE_TASK_RUN_STATES } from '@memorybox/orch-core';
+import { CANCELLABLE_TASK_RUN_STATES, councilSuggestion } from '@memorybox/orch-core';
 import {
   factsDigest,
   loadBlackboardPlan,
@@ -19,6 +19,9 @@ import {
   PlanValidateInputSchema,
   ProviderPolicyInputSchema,
   RunTargetInputSchema,
+  CouncilConveneInputSchema,
+  CouncilStatusInputSchema,
+  CouncilTriggerInputSchema,
 } from './schemas.js';
 
 function safeJson(value: unknown): string {
@@ -44,9 +47,13 @@ function result(value: unknown, isError = false): CallToolResult {
 export function createOrchMcpServer({
   service,
   repo,
+  council,
+  councilSnapshot,
 }: {
   readonly service: PlanSubmissionService;
   readonly repo?: OrchestratorRepository;
+  readonly council?: CouncilService;
+  readonly councilSnapshot?: (brief: unknown) => Promise<unknown>;
 }): McpServer {
   if (process.env.MEMORYBOX_ROLE === 'executor') throw new Error('Executor cannot start orch-mcp');
   const server = new OrchMcpServer({ name: 'orch-mcp', version: '0.1.0' });
@@ -242,6 +249,51 @@ export function createOrchMcpServer({
           'For each diff, at least one eligible Checker must be from a provider that did not author it. If the restriction removes every exogenous Checker, the run pauses; this invariant will not be relaxed.',
       });
     },
+  );
+  server.registerTool(
+    'council_evaluate_trigger',
+    {
+      description:
+        'Check whether this decision is consequential enough to suggest an independent discussion. Does not start any review.',
+      inputSchema: CouncilTriggerInputSchema,
+    },
+    (input) => result(councilSuggestion(input)),
+  );
+  server.registerTool(
+    'council_convene',
+    {
+      description:
+        'Ask independent external models to assess a decision after the user explicitly requests the Council. This never approves or executes a plan.',
+      inputSchema: CouncilConveneInputSchema,
+    },
+    async (input) => {
+      if (!repo || !council)
+        return result({ message: 'O Conselho não está disponível nesta sessão.' }, true);
+      const policy = repo.getProviderPolicy();
+      const snapshot = councilSnapshot
+        ? await councilSnapshot(input.brief)
+        : { mode: 'isolated_pre_discussion', facts: [], constraints: input.brief.invariants };
+      const outcome = await council.convene({
+        brief: input.brief,
+        // Snapshot compilation completes before any Council model is invoked; chat history is omitted.
+        contextSnapshot: snapshot,
+        allowedProviders: policy.allowed_providers,
+        excludedProviders: policy.excluded_providers,
+        preferredOrder: policy.preferred_order,
+      });
+      return result(outcome, outcome.state === 'WAITING_CAPACITY');
+    },
+  );
+  server.registerTool(
+    'council_status',
+    {
+      description: 'Show the independent assessment and remaining human decision.',
+      inputSchema: CouncilStatusInputSchema,
+    },
+    (input) =>
+      council
+        ? result(council.status(input.session_id))
+        : result({ message: 'O Conselho não está disponível nesta sessão.' }, true),
   );
   return server;
 }

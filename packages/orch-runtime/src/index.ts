@@ -151,5 +151,6 @@ export {
 export * from './learning/index.js';
 
 export * from './checker-pool.js';
+export { CouncilService, type CouncilModel, type CouncilRunResult } from './council.js';
 
 export * from './daemon-lock.js';

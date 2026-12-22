@@ -579,6 +579,42 @@ CREATE TABLE acceptance_evidence (
 );
 `;
 
+const MIGRATION_010_SQL = `
+CREATE TABLE council_sessions (
+  session_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('DRAFT','BRIEF_FROZEN','INDEPENDENT_REVIEWS','CROSS_REVIEW_OPTIONAL','SYNTHESIZED','RESOLVED','CANCELLED','TIMED_OUT','WAITING_CAPACITY')),
+  brief_json TEXT NOT NULL,
+  brief_digest TEXT NOT NULL,
+  context_snapshot_json TEXT NOT NULL,
+  policy_version INTEGER NOT NULL CHECK (policy_version >= 1),
+  requested_at TEXT NOT NULL,
+  deadline_at TEXT NOT NULL,
+  warning TEXT,
+  synthesis_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE council_reviews (
+  session_id TEXT NOT NULL REFERENCES council_sessions(session_id) ON DELETE CASCADE,
+  round INTEGER NOT NULL CHECK (round IN (1,2)),
+  reviewer_label TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, round, reviewer_label)
+);
+CREATE TABLE council_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES council_sessions(session_id) ON DELETE CASCADE,
+  from_state TEXT,
+  to_state TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_council_events_session ON council_events(session_id, seq);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -614,6 +650,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   },
   { version: 8, name: '008_provider_policy', sql: MIGRATION_008_SQL },
   { version: 9, name: '009_blackboard_snapshots_and_acceptance', sql: MIGRATION_009_SQL },
+  { version: 10, name: '010_council_sessions', sql: MIGRATION_010_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

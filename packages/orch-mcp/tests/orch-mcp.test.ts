@@ -11,6 +11,7 @@ import type { PlanSpec } from '@memorybox/contracts';
 import { openOrchestratorDb, OrchestratorRepository } from '@memorybox/orch-persistence';
 import {
   ContextCompilerClient,
+  CouncilService,
   PlanSubmissionService,
   runGit,
   type PlanStatusReport,
@@ -48,7 +49,10 @@ const tools = [
   'provider_policy_set',
   'run_cancel',
   'run_resume',
-];
+  'council_convene',
+  'council_evaluate_trigger',
+  'council_status',
+].sort();
 const task = {
   id: 't1',
   title: 'Update helper',
@@ -321,7 +325,7 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
       'PLAN.md changed after approval.',
     );
 
-    const { client, call } = await connectPlanner(service, repo);
+    const { client, call } = await connectPlanner(service, repo, new CouncilService(repo, []));
     try {
       expect(
         await call('provider_policy_set', {
@@ -356,6 +360,25 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
       expect((await client.listTools()).tools.some((tool) => tool.name.includes('approve'))).toBe(
         false,
       );
+      expect(
+        await call('council_evaluate_trigger', { paths: ['packages/contracts/schema.ts'] }),
+      ).toMatchObject({ suggest: true });
+      expect(await call('council_status', { session_id: 'missing' })).toMatchObject({
+        session: null,
+        reviews: [],
+      });
+      const councilRun = await call<{ session_id: string; state: string }>('council_convene', {
+        explicit_user_request: true,
+        brief: {
+          problem: 'Choose migration strategy',
+          expected_results: ['safe'],
+          constraints: [],
+          invariants: ['compatibility'],
+          evidence: ['test'],
+        },
+      });
+      expect(councilRun.state).toBe('WAITING_CAPACITY');
+      expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('WAITING_CAPACITY');
     } finally {
       await client.close();
     }

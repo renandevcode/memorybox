@@ -76,3 +76,28 @@ export const ProviderPolicyInputSchema = z
     preferred_order: z.array(id).default([]),
   })
   .strict();
+
+export const CouncilTriggerInputSchema = z
+  .object({
+    paths: z.array(z.string().max(300)).max(100).default([]),
+    text: z.string().max(4_000).default(''),
+    domains: z.array(z.string().max(120)).max(20).default([]),
+  })
+  .strict();
+
+export const CouncilConveneInputSchema = z
+  .object({
+    explicit_user_request: z.literal(true),
+    brief: z
+      .object({
+        problem: z.string().min(1).max(4_000),
+        expected_results: z.array(z.string().max(500)).max(12),
+        constraints: z.array(z.string().max(500)).max(20),
+        invariants: z.array(z.string().max(500)).max(20),
+        evidence: z.array(z.string().max(1_000)).max(20),
+      })
+      .strict(),
+  })
+  .strict();
+
+export const CouncilStatusInputSchema = z.object({ session_id: id }).strict();

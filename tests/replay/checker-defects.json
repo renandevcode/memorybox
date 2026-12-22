@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "security-path-traversal",
+      "kind": "defect",
+      "diff": "- const target = path.join(root, userInput)\n+ const target = root + '/' + userInput",
+      "expected_findings": ["path-traversal"]
+    },
+    {
+      "id": "public-contract-breaking-change",
+      "kind": "defect",
+      "diff": "- export interface Result { value: string }\n+ export interface Result { value?: string }",
+      "expected_findings": ["public-contract-regression"]
+    },
+    {
+      "id": "logic-empty-input",
+      "kind": "defect",
+      "diff": "- return items.length === 0 ? [] : items.slice(1)\n+ return items.slice(1)",
+      "expected_findings": ["empty-input-regression"]
+    },
+    {
+      "id": "clean-control",
+      "kind": "clean",
+      "diff": "+ const label = formatDisplayName(record.name);",
+      "expected_findings": []
+    }
+  ]
+}

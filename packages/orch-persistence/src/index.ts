@@ -29,6 +29,8 @@ export {
   type AttemptRole,
   type AttemptStatus,
   type AcceptanceEvidenceRecord,
+  type CouncilReviewRecord,
+  type CouncilSessionRecord,
   type ApprovedPlanSnapshotRecord,
   type DecisionRecord,
   type DenyPlanChallengeCasResult,

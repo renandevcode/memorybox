@@ -508,6 +508,31 @@ export interface AcceptanceEvidenceRecord {
   readonly updated_at: string;
 }
 
+export interface CouncilSessionRecord {
+  readonly session_id: string;
+  readonly state: string;
+  readonly brief_json: string;
+  readonly brief_digest: string;
+  readonly context_snapshot_json: string;
+  readonly policy_version: number;
+  readonly requested_at: string;
+  readonly deadline_at: string;
+  readonly warning: string | null;
+  readonly synthesis_json: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface CouncilReviewRecord {
+  readonly session_id: string;
+  readonly round: 1 | 2;
+  readonly reviewer_label: 'A' | 'B';
+  readonly provider: string;
+  readonly model_id: string;
+  readonly response_json: string;
+  readonly created_at: string;
+}
+
 export type ApprovePlanChallengeCasResult =
   | {
       readonly applied: true;
@@ -585,6 +610,133 @@ export class OrchestratorRepository {
 
   constructor(db: BetterSqlite3.Database) {
     this.db = db;
+  }
+
+  createCouncilSession(input: {
+    readonly sessionId: string;
+    readonly briefJson: string;
+    readonly briefDigest: string;
+    readonly contextSnapshotJson: string;
+    readonly policyVersion: number;
+    readonly deadlineAt: string;
+  }): CouncilSessionRecord {
+    const now = new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO council_sessions
+        (session_id,state,brief_json,brief_digest,context_snapshot_json,policy_version,requested_at,deadline_at,created_at,updated_at)
+        VALUES (?,'DRAFT',?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          input.sessionId,
+          input.briefJson,
+          input.briefDigest,
+          input.contextSnapshotJson,
+          input.policyVersion,
+          now,
+          input.deadlineAt,
+          now,
+          now,
+        );
+      this.db
+        .prepare(
+          `INSERT INTO council_events(session_id,from_state,to_state,payload_json,created_at)
+        VALUES (?,NULL,'DRAFT','{}',?)`,
+        )
+        .run(input.sessionId, now);
+      return this.getCouncilSession(input.sessionId)!;
+    });
+    return tx();
+  }
+
+  getCouncilSession(sessionId: string): CouncilSessionRecord | null {
+    return (
+      (this.db.prepare('SELECT * FROM council_sessions WHERE session_id=?').get(sessionId) as
+        CouncilSessionRecord | undefined) ?? null
+    );
+  }
+
+  listCouncilReviews(sessionId: string): readonly CouncilReviewRecord[] {
+    return this.db
+      .prepare('SELECT * FROM council_reviews WHERE session_id=? ORDER BY round, reviewer_label')
+      .all(sessionId) as CouncilReviewRecord[];
+  }
+
+  transitionCouncil(input: {
+    readonly sessionId: string;
+    readonly toState: string;
+    readonly warning?: string | null;
+    readonly synthesisJson?: string | null;
+    readonly payload?: unknown;
+  }): CouncilSessionRecord {
+    const allowed: Readonly<Record<string, readonly string[]>> = {
+      DRAFT: ['BRIEF_FROZEN', 'CANCELLED'],
+      BRIEF_FROZEN: ['INDEPENDENT_REVIEWS', 'WAITING_CAPACITY', 'CANCELLED'],
+      INDEPENDENT_REVIEWS: [
+        'CROSS_REVIEW_OPTIONAL',
+        'SYNTHESIZED',
+        'WAITING_CAPACITY',
+        'TIMED_OUT',
+        'CANCELLED',
+      ],
+      CROSS_REVIEW_OPTIONAL: ['SYNTHESIZED', 'WAITING_CAPACITY', 'TIMED_OUT', 'CANCELLED'],
+      SYNTHESIZED: ['RESOLVED', 'CANCELLED'],
+      WAITING_CAPACITY: ['INDEPENDENT_REVIEWS', 'TIMED_OUT', 'CANCELLED'],
+      RESOLVED: [],
+      CANCELLED: [],
+      TIMED_OUT: [],
+    };
+    const now = new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      const current = this.getCouncilSession(input.sessionId);
+      if (!current) throw new Error('Council session not found');
+      if (!(allowed[current.state] ?? []).includes(input.toState))
+        throw new Error(`Invalid Council transition ${current.state} -> ${input.toState}`);
+      this.db
+        .prepare(
+          `UPDATE council_sessions SET state=?, warning=COALESCE(?,warning), synthesis_json=COALESCE(?,synthesis_json), updated_at=? WHERE session_id=?`,
+        )
+        .run(
+          input.toState,
+          input.warning ?? null,
+          input.synthesisJson ?? null,
+          now,
+          input.sessionId,
+        );
+      this.db
+        .prepare(
+          `INSERT INTO council_events(session_id,from_state,to_state,payload_json,created_at) VALUES (?,?,?,?,?)`,
+        )
+        .run(
+          input.sessionId,
+          current.state,
+          input.toState,
+          JSON.stringify(input.payload ?? {}),
+          now,
+        );
+      return this.getCouncilSession(input.sessionId)!;
+    });
+    return tx();
+  }
+
+  saveCouncilReview(input: Omit<CouncilReviewRecord, 'created_at'>): CouncilReviewRecord {
+    const record = { ...input, created_at: new Date().toISOString() };
+    this.db
+      .prepare(
+        `INSERT INTO council_reviews(session_id,round,reviewer_label,provider,model_id,response_json,created_at)
+      VALUES (?,?,?,?,?,?,?)`,
+      )
+      .run(
+        record.session_id,
+        record.round,
+        record.reviewer_label,
+        record.provider,
+        record.model_id,
+        record.response_json,
+        record.created_at,
+      );
+    return record;
   }
 
   getProviderPolicy(): ProviderPolicyRecord {

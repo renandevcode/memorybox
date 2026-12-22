@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@memorybox/contracts": "workspace:*",
-    "@memorybox/redaction": "workspace:*"
+    "@memorybox/redaction": "workspace:*",
+    "zod": "^3.25.76"
   }
 }
