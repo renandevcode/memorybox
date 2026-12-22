@@ -478,6 +478,36 @@ export interface PlanApprovalRecord {
   readonly resolved_at: string | null;
 }
 
+export interface ProviderPolicyRecord {
+  readonly allowed_providers: readonly string[];
+  readonly excluded_providers: readonly string[];
+  readonly preferred_order: readonly string[];
+  readonly updated_at: string | null;
+}
+
+export interface ApprovedPlanSnapshotRecord {
+  readonly challenge_id: string;
+  readonly plan_id: string;
+  readonly spec_id: string;
+  readonly plan_digest: string;
+  readonly spec_digest: string;
+  readonly base_commit: string;
+  readonly facts_digest: string;
+  readonly policy_digest: string;
+  readonly created_at: string;
+}
+
+export interface AcceptanceEvidenceRecord {
+  readonly plan_id: string;
+  readonly criterion_id: string;
+  readonly task_id: string;
+  readonly evidence_type: 'test' | 'lint' | 'contract' | 'review' | 'human';
+  readonly verified: boolean;
+  readonly source_ref: string;
+  readonly details: string;
+  readonly updated_at: string;
+}
+
 export type ApprovePlanChallengeCasResult =
   | {
       readonly applied: true;
@@ -555,6 +585,149 @@ export class OrchestratorRepository {
 
   constructor(db: BetterSqlite3.Database) {
     this.db = db;
+  }
+
+  getProviderPolicy(): ProviderPolicyRecord {
+    const row = this.db.prepare('SELECT * FROM provider_policy WHERE singleton = 1').get() as
+      | {
+          allowed_providers_json: string;
+          excluded_providers_json: string;
+          preferred_order_json: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row)
+      return {
+        allowed_providers: [],
+        excluded_providers: [],
+        preferred_order: [],
+        updated_at: null,
+      };
+    return {
+      allowed_providers: JSON.parse(row.allowed_providers_json) as string[],
+      excluded_providers: JSON.parse(row.excluded_providers_json) as string[],
+      preferred_order: JSON.parse(row.preferred_order_json) as string[],
+      updated_at: row.updated_at,
+    };
+  }
+
+  setProviderPolicy(input: {
+    readonly allowedProviders: readonly string[];
+    readonly excludedProviders: readonly string[];
+    readonly preferredOrder: readonly string[];
+  }): ProviderPolicyRecord {
+    const normalize = (values: readonly string[]) => [
+      ...new Set(values.map((value) => value.trim()).filter(Boolean)),
+    ];
+    const allowed = normalize(input.allowedProviders);
+    const excluded = normalize(input.excludedProviders);
+    const preferred = normalize(input.preferredOrder);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO provider_policy
+      (singleton, allowed_providers_json, excluded_providers_json, preferred_order_json, updated_at)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(singleton) DO UPDATE SET allowed_providers_json=excluded.allowed_providers_json,
+      excluded_providers_json=excluded.excluded_providers_json,
+      preferred_order_json=excluded.preferred_order_json, updated_at=excluded.updated_at`,
+      )
+      .run(JSON.stringify(allowed), JSON.stringify(excluded), JSON.stringify(preferred), now);
+    return {
+      allowed_providers: allowed,
+      excluded_providers: excluded,
+      preferred_order: preferred,
+      updated_at: now,
+    };
+  }
+
+  saveApprovedPlanSnapshot(
+    input: Omit<ApprovedPlanSnapshotRecord, 'created_at'>,
+  ): ApprovedPlanSnapshotRecord {
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO approved_plan_snapshots
+      (challenge_id, plan_id, spec_id, plan_digest, spec_digest, base_commit, facts_digest, policy_digest, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(challenge_id) DO UPDATE SET plan_id=excluded.plan_id, spec_id=excluded.spec_id,
+      plan_digest=excluded.plan_digest, spec_digest=excluded.spec_digest, base_commit=excluded.base_commit,
+      facts_digest=excluded.facts_digest, policy_digest=excluded.policy_digest, created_at=excluded.created_at`,
+      )
+      .run(
+        input.challenge_id,
+        input.plan_id,
+        input.spec_id,
+        input.plan_digest,
+        input.spec_digest,
+        input.base_commit,
+        input.facts_digest,
+        input.policy_digest,
+        createdAt,
+      );
+    return { ...input, created_at: createdAt };
+  }
+
+  getApprovedPlanSnapshot(challengeId: string): ApprovedPlanSnapshotRecord | null {
+    return (
+      (this.db
+        .prepare('SELECT * FROM approved_plan_snapshots WHERE challenge_id = ?')
+        .get(challengeId) as ApprovedPlanSnapshotRecord | undefined) ?? null
+    );
+  }
+
+  getApprovedPlanSnapshotByPlan(
+    planId: string,
+    specId?: string,
+  ): ApprovedPlanSnapshotRecord | null {
+    const row = specId
+      ? this.db
+          .prepare(
+            'SELECT * FROM approved_plan_snapshots WHERE plan_id = ? AND spec_id = ? ORDER BY created_at DESC LIMIT 1',
+          )
+          .get(planId, specId)
+      : this.db
+          .prepare(
+            'SELECT * FROM approved_plan_snapshots WHERE plan_id = ? ORDER BY created_at DESC LIMIT 1',
+          )
+          .get(planId);
+    return (row as ApprovedPlanSnapshotRecord | undefined) ?? null;
+  }
+
+  upsertAcceptanceEvidence(
+    input: Omit<AcceptanceEvidenceRecord, 'updated_at'>,
+  ): AcceptanceEvidenceRecord {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO acceptance_evidence
+      (plan_id, criterion_id, task_id, evidence_type, verified, source_ref, details, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(plan_id, criterion_id, evidence_type) DO UPDATE SET task_id=excluded.task_id,
+      verified=excluded.verified, source_ref=excluded.source_ref, details=excluded.details,
+      updated_at=excluded.updated_at`,
+      )
+      .run(
+        input.plan_id,
+        input.criterion_id,
+        input.task_id,
+        input.evidence_type,
+        input.verified ? 1 : 0,
+        input.source_ref,
+        input.details,
+        updatedAt,
+      );
+    return { ...input, updated_at: updatedAt };
+  }
+
+  listAcceptanceEvidence(planId: string): AcceptanceEvidenceRecord[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT * FROM acceptance_evidence WHERE plan_id = ? ORDER BY criterion_id, evidence_type',
+        )
+        .all(planId) as Array<Omit<AcceptanceEvidenceRecord, 'verified'> & { verified: number }>
+    ).map((row) => ({ ...row, verified: row.verified === 1 }));
   }
 
   private nextStreamSeq(stream: string): number {

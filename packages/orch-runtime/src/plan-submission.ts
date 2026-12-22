@@ -105,6 +105,7 @@ export interface PlanStatusQuery {
 export interface PlanStatusReport {
   readonly plan: {
     readonly plan_id: string;
+    readonly repo_path: string;
     readonly version: number;
     readonly status: string;
     readonly spec_hash: string;
@@ -362,7 +363,7 @@ export class PlanSubmissionService {
     const approval = this.repo.createPlanApprovalChallenge({
       planId: validation.plan.plan_id,
       specHash: validation.spec_hash,
-      requiredChannel: options?.requiredChannel ?? 'interactive_verified',
+      requiredChannel: options?.requiredChannel ?? 'telegram',
       specJson: JSON.stringify(validation.plan),
       taskRisksJson: JSON.stringify(validation.task_risks),
       expiresAt,
@@ -617,6 +618,7 @@ export class PlanSubmissionService {
         planRecord !== null
           ? {
               plan_id: planRecord.plan_id,
+              repo_path: planRecord.repo_path,
               version: planRecord.version,
               status: planRecord.status,
               spec_hash: planRecord.spec_hash,

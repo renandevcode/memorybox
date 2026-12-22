@@ -13,6 +13,7 @@ import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 import { runSessionCommand } from './commands/session.js';
+import { runSpecCommand } from './commands/spec.js';
 import { runSummaryCommand } from './commands/summary.js';
 import { runSyncCommand } from './commands/sync.js';
 import { runTelemetryCommand } from './commands/telemetry.js';
@@ -47,6 +48,7 @@ Commands:
   telemetry  Manage 100% local opt-in telemetry (status | enable | disable | reset)
   metrics    View local observability metrics (tokens, latency, sync conflicts, reuse)
   session    Inspect or manage session taint state (status | taint | untaint)
+  spec       Check blackboard integrity and acceptance evidence (check <id>)
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
@@ -129,6 +131,8 @@ export async function runCli(
       return runMetricsCommand(rest, io);
     case 'session':
       return runSessionCommand(rest, io);
+    case 'spec':
+      return runSpecCommand(rest, io);
     case 'sync':
       return runSyncCommand(rest, io);
     case 'reindex':

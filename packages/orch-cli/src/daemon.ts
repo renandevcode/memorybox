@@ -209,7 +209,17 @@ async function runForeground(options: DaemonOptions): Promise<void> {
       repo.setDaemonDigestSentAt(new Date(lastDigest).toISOString());
     }
     const loops = [
-      periodic(shutdown.signal, 250, () => runner.dispatchQueue({ signal: shutdown.signal })),
+      periodic(shutdown.signal, 250, () => {
+        const providerPolicy = repo.getProviderPolicy();
+        if (providerPolicy.updated_at !== null) {
+          runner.setCheckerProviderPolicy({
+            allowedProviders: providerPolicy.allowed_providers,
+            excludedProviders: providerPolicy.excluded_providers,
+            preferredOrder: providerPolicy.preferred_order,
+          });
+        }
+        return runner.dispatchQueue({ signal: shutdown.signal });
+      }),
       periodic(shutdown.signal, 1_000, () => outbox.drainOnce()),
       periodic(shutdown.signal, 60_000, async () => {
         if (Date.now() - lastDigest < digestIntervalMs) return;

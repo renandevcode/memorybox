@@ -36,14 +36,43 @@ export const PlanDraftInputSchema = z
   .strict();
 
 // Leave PlanSpec diagnostics (including DAG errors) to the shared linter.
-export const PlanValidateInputSchema = z.object({ plan: z.record(z.unknown()) }).strict();
-export const PlanSubmitInputSchema = PlanValidateInputSchema.extend({
+const PlanInputBaseSchema = z
+  .object({
+    plan: z.record(z.unknown()).optional(),
+    repo_path: id.optional(),
+    spec_id: id.optional(),
+  })
+  .strict();
+const hasPlanOrSpec = (input: { plan?: unknown; repo_path?: string; spec_id?: string }) =>
+  input.plan !== undefined || (input.repo_path !== undefined && input.spec_id !== undefined);
+export const PlanValidateInputSchema = PlanInputBaseSchema.refine(
+  hasPlanOrSpec,
+  'Provide a plan or a repository and spec id',
+);
+export const PlanSubmitInputSchema = PlanInputBaseSchema.extend({
   challenge_id: id.optional(),
-}).strict();
+})
+  .strict()
+  .refine(hasPlanOrSpec, 'Provide a plan or a repository and spec id');
 export const PlanStatusInputSchema = z
   .object({
     plan_id: id.optional(),
     challenge_id: id.optional(),
     spec_hash: ContentHashSchema.optional(),
+  })
+  .strict();
+
+export const RunTargetInputSchema = z
+  .object({ run_id: id.optional(), plan_id: id.optional() })
+  .strict()
+  .refine(
+    (input) => input.run_id !== undefined || input.plan_id !== undefined,
+    'Provide a run or plan to operate on',
+  );
+export const ProviderPolicyInputSchema = z
+  .object({
+    allowed_providers: z.array(id).default([]),
+    excluded_providers: z.array(id).default([]),
+    preferred_order: z.array(id).default([]),
   })
   .strict();

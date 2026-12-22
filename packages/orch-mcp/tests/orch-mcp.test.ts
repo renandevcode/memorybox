@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -14,7 +15,14 @@ import {
   runGit,
   type PlanStatusReport,
 } from '@memorybox/orch-runtime';
-import { createOrchMcpServer } from '../src/index.js';
+import {
+  checkBlackboardSpec,
+  compilePlanMarkdown,
+  createOrchMcpServer,
+  factsDigest,
+  loadBlackboardPlan,
+  policyDigest,
+} from '../src/index.js';
 import { connectPlanner } from './client.js';
 
 const bins = [
@@ -31,7 +39,16 @@ afterEach(() => {
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-const tools = ['plan_draft', 'plan_status', 'plan_submit', 'plan_validate'];
+const tools = [
+  'plan_draft',
+  'plan_status',
+  'plan_submit',
+  'plan_validate',
+  'provider_policy_get',
+  'provider_policy_set',
+  'run_cancel',
+  'run_resume',
+];
 const task = {
   id: 't1',
   title: 'Update helper',
@@ -94,7 +111,7 @@ it('drafts HEAD offline, lints risks, DAG and gates, and refuses self approval a
       token: 'test',
     }),
   });
-  const { client, call } = await connectPlanner(service);
+  const { client, call } = await connectPlanner(service, repo);
   try {
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(tools);
     const draft = await call<{
@@ -135,7 +152,9 @@ it('drafts HEAD offline, lints risks, DAG and gates, and refuses self approval a
       }
     }
     expect(repo.listPlanApprovalChallenges()).toHaveLength(0);
-    const other = service.requestApproval(plan).challenge;
+    const other = service.requestApproval(plan, {
+      requiredChannel: 'interactive_verified',
+    }).challenge;
     service.approveChallenge({
       challengeId: other.challenge_id,
       approvedBy: 'owner',
@@ -191,6 +210,156 @@ it('drafts HEAD offline, lints risks, DAG and gates, and refuses self approval a
     }
   } finally {
     await client.close();
+    handle.close();
+  }
+});
+
+it('sets provider policy without relaxing exogeneity and compiles blackboard plans deterministically', async () => {
+  const root = temp();
+  const repoPath = join(root, 'repo');
+  await mkdir(repoPath, { recursive: true });
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, [
+    '-c',
+    'user.name=Tester',
+    '-c',
+    'user.email=test@example.test',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'init',
+  ]);
+  const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+  const specId = 'invoice-flow';
+  const specDir = join(repoPath, '.memorybox', 'specs', specId);
+  await mkdir(specDir, { recursive: true });
+  const plan: PlanSpec = {
+    schema_version: 1,
+    plan_id: 'blackboard-plan',
+    version: 1,
+    repo_path: repoPath,
+    base_ref: 'HEAD',
+    base_sha: baseSha,
+    constraints: [],
+    authorized_effects: [],
+    tasks: [
+      {
+        ...task,
+        non_goals: [],
+        depends_on: [],
+        forbidden_paths: [],
+        acceptance: [
+          {
+            cmd: 'file_exists',
+            args: { path: 'src/helper.ts' },
+            required: true,
+            description: 'AC-01: helper exists',
+          },
+        ],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 10,
+        max_idle_minutes: 5,
+        max_model_calls: 5,
+      },
+    ],
+  };
+  const specText = '# Invoice flow\n\n## Acceptance\n- AC-01: helper exists\n';
+  const planText = `# Plan\n\n\`\`\`json\n${JSON.stringify(plan, null, 2)}\n\`\`\`\n`;
+  await writeFile(join(specDir, 'SPEC.md'), specText);
+  await writeFile(join(specDir, 'PLAN.md'), planText);
+  const first = await loadBlackboardPlan(repoPath, specId);
+  const second = await loadBlackboardPlan(repoPath, specId);
+  expect(JSON.stringify(first.plan)).toBe(JSON.stringify(second.plan));
+  expect(Object.isFrozen(first.plan)).toBe(true);
+  expect(() => compilePlanMarkdown('```json\n{}\n```\n```json\n{}\n```')).toThrow(/exactly one/i);
+
+  const handle = openOrchestratorDb({ dbPath: join(root, 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo });
+  const approval = service.requestApproval(first.plan).approval;
+  expect(approval.required_channel).toBe('telegram');
+  repo.saveApprovedPlanSnapshot({
+    challenge_id: approval.challenge_id,
+    plan_id: first.plan.plan_id,
+    spec_id: specId,
+    plan_digest: first.planDigest,
+    spec_digest: first.specDigest,
+    base_commit: baseSha,
+    facts_digest: factsDigest(first.plan),
+    policy_digest: policyDigest(repo),
+  });
+  try {
+    repo.recordPlanApprovalCardSent({
+      challengeId: approval.challenge_id,
+      chatId: '1',
+      messageId: 12,
+    });
+    const activated = repo.approveAndActivatePlanChallengeCas({
+      challengeId: approval.challenge_id,
+      approvedBy: 'telegram:1',
+      humanMessageId: '12',
+    });
+    expect(activated.applied).toBe(true);
+    const queuedRun = repo.listTaskRuns(first.plan.plan_id)[0];
+    if (!queuedRun) throw new Error('Expected imported run');
+    repo.transitionTaskRun({
+      runId: queuedRun.run_id,
+      toState: 'BLOCKED_ON_HUMAN',
+      eventType: 'test.blocked',
+      eventPayload: {},
+    });
+    const result = await checkBlackboardSpec(repo, repoPath, specId);
+    expect(result.valid).toBe(true);
+    expect(result.criteria).toEqual(['AC-01']);
+    expect(
+      repo.listAcceptanceEvidence(first.plan.plan_id).map((entry) => entry.evidence_type),
+    ).toEqual(['human', 'review', 'test']);
+    expect(await readFile(join(specDir, 'STATUS.md'), 'utf8')).toContain('generated; do not edit');
+    await writeFile(join(specDir, 'PLAN.md'), `${planText}\n`);
+    expect((await checkBlackboardSpec(repo, repoPath, specId)).drift).toContain(
+      'PLAN.md changed after approval.',
+    );
+
+    const { client, call } = await connectPlanner(service, repo);
+    try {
+      expect(
+        await call('provider_policy_set', {
+          allowed_providers: ['openai'],
+          excluded_providers: [],
+          preferred_order: ['openai'],
+        }),
+      ).toMatchObject({ allowed_providers: ['openai'] });
+      expect(
+        (
+          await client.callTool({
+            name: 'provider_policy_set',
+            arguments: {
+              allowed_providers: ['anthropic'],
+              excluded_providers: [],
+              preferred_order: [],
+            },
+          })
+        ).isError,
+      ).toBe(true);
+      expect(await call('provider_policy_get', {})).toMatchObject({
+        allowed_providers: ['openai'],
+      });
+      expect(await call('run_resume', { run_id: queuedRun.run_id })).toMatchObject({
+        resumed: [queuedRun.run_id],
+      });
+      expect(repo.getTaskRun(queuedRun.run_id)?.state).toBe('RETRY_QUEUED');
+      expect(await call('run_cancel', { run_id: queuedRun.run_id })).toMatchObject({
+        cancelled: [queuedRun.run_id],
+      });
+      expect(repo.getTaskRun(queuedRun.run_id)?.state).toBe('CANCELLED');
+      expect((await client.listTools()).tools.some((tool) => tool.name.includes('approve'))).toBe(
+        false,
+      );
+    } finally {
+      await client.close();
+    }
+  } finally {
     handle.close();
   }
 });

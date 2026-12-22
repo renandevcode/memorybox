@@ -224,7 +224,7 @@ describe('@memorybox/orch-cli', () => {
     expect(digestJson.telegram_sent).toBe(true);
     expect(digestJson.telegram_message_id).toBe(901);
     expect(sentMessages).toHaveLength(1);
-    expect(sentMessages[0]!.text).toContain('Digest Matinal');
+    expect(sentMessages[0]!.text).toContain('Resumo do Orquestrador');
 
     // 8. orch plan validate / request-approval / submit (SEC-002)
     const plan2: PlanSpec = { ...plan, plan_id: 'plan-cli-approved', tasks: [plan.tasks[0]!] };
@@ -241,8 +241,30 @@ describe('@memorybox/orch-cli', () => {
       }),
     ).toBe(0);
     const reqJson = JSON.parse(reqBuf.getOut()) as {
-      readonly challenge: { readonly challenge_id: string };
+      readonly challenge: { readonly challenge_id: string; readonly required_channel: string };
     };
+    expect(reqJson.challenge.required_channel).toBe('telegram');
+
+    const verifiedBuf = createBufferIo();
+    expect(
+      await runOrchCli(
+        [
+          'plan',
+          'request-approval',
+          plan2Path,
+          '--channel',
+          'interactive_verified',
+          '--db',
+          dbPath,
+          '--json',
+        ],
+        { io: verifiedBuf.io },
+      ),
+    ).toBe(0);
+    expect(
+      (JSON.parse(verifiedBuf.getOut()) as { challenge: { required_channel: string } }).challenge
+        .required_channel,
+    ).toBe('interactive_verified');
 
     // Unapproved submit MUST fail (exit 1)
     const failSubBuf = createBufferIo();
@@ -265,10 +287,15 @@ describe('@memorybox/orch-cli', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       const repo = new OrchestratorRepository(handle.db);
-      repo.approvePlanApprovalChallengeCas({
+      repo.recordPlanApprovalCardSent({
         challengeId: reqJson.challenge.challenge_id,
-        approvedBy: 'owner:cli',
-        humanMessageId: 'cli-ok-1',
+        chatId: '1001',
+        messageId: 31,
+      });
+      repo.approveAndActivatePlanChallengeCas({
+        challengeId: reqJson.challenge.challenge_id,
+        approvedBy: 'telegram:1001',
+        humanMessageId: '31',
       });
     } finally {
       handle.close();

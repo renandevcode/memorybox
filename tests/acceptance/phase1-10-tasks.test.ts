@@ -738,8 +738,8 @@ describe('Phase 1 Exit Acceptance Suite — 10 Sequential Tasks End-to-End', () 
         expect(cliDigest).toContain('CONCERNS: Consider adding metric counter for f5');
 
         const sentTgDigest = await bot.sendMorningDigest(digest);
-        expect(sentTgDigest.text).toContain('10/10 aprovadas');
-        expect(sentTgDigest.text).toContain('First-pass provisório: 90% (9/10)');
+        expect(sentTgDigest.text).toContain('10 concluída(s)');
+        expect(sentTgDigest.text).toContain('Primeira tentativa: 90% (9/10)');
         expect(sentTgDigest.text).not.toContain('```');
       } finally {
         await udsDaemon.close();

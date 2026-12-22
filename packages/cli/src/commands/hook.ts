@@ -317,7 +317,7 @@ export function formatBootstrapForHook(
 
   const footerLines = [
     '',
-    '_Memory Box active: call `memory_search`/`memory_get` for deeper context, or `memory_propose` when asked to record a decision/gotcha/note._',
+    '_Memory Box está ativo: peça contexto anterior em linguagem natural; decisões reutilizáveis podem ser registradas para revisão._',
   ];
 
   const assemble = (

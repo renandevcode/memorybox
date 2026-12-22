@@ -1,13 +1,24 @@
+import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import type { PlanSubmissionService } from '@memorybox/orch-runtime';
+import type { OrchestratorRepository } from '@memorybox/orch-persistence';
+import { CANCELLABLE_TASK_RUN_STATES } from '@memorybox/orch-core';
+import {
+  factsDigest,
+  loadBlackboardPlan,
+  policyDigest,
+  writeStatusProjection,
+} from './blackboard.js';
 import { redactText } from '@memorybox/redaction';
 import {
   PlanDraftInputSchema,
   PlanStatusInputSchema,
   PlanSubmitInputSchema,
   PlanValidateInputSchema,
+  ProviderPolicyInputSchema,
+  RunTargetInputSchema,
 } from './schemas.js';
 
 function safeJson(value: unknown): string {
@@ -32,15 +43,18 @@ function result(value: unknown, isError = false): CallToolResult {
 
 export function createOrchMcpServer({
   service,
+  repo,
 }: {
   readonly service: PlanSubmissionService;
+  readonly repo?: OrchestratorRepository;
 }): McpServer {
   if (process.env.MEMORYBOX_ROLE === 'executor') throw new Error('Executor cannot start orch-mcp');
   const server = new OrchMcpServer({ name: 'orch-mcp', version: '0.1.0' });
   server.registerTool(
     'plan_draft',
     {
-      description: 'Draft a PlanSpec v1 from tasks and resolve the Git base. No execution.',
+      description:
+        'Help structure a proposed change from its goal and affected files. Nothing executes at this stage.',
       inputSchema: PlanDraftInputSchema,
     },
     async (input) => result(await service.draft(input)),
@@ -48,40 +62,186 @@ export function createOrchMcpServer({
   server.registerTool(
     'plan_validate',
     {
-      description: 'Validate a PlanSpec v1, DAG, risks and named gates.',
+      description:
+        'Check whether the proposed work is complete, safe, and ready to send for human review.',
       inputSchema: PlanValidateInputSchema,
     },
-    ({ plan }) => result(service.validate(plan)),
+    async (input) => {
+      if (input.spec_id && input.repo_path) {
+        const compiled = await loadBlackboardPlan(input.repo_path, input.spec_id);
+        return result({
+          ...service.validate(compiled.plan),
+          spec_id: compiled.specId,
+          plan_digest: compiled.planDigest,
+          spec_digest: compiled.specDigest,
+        });
+      }
+      return result(service.validate(input.plan));
+    },
   );
   server.registerTool(
     'plan_submit',
     {
       description:
-        'Request human approval in Telegram for this exact PlanSpec, or check an existing challenge.',
+        'Send this exact proposal to the user in Telegram for explicit approval. Never approves it automatically.',
       inputSchema: PlanSubmitInputSchema,
     },
     async (input) => {
-      const submitted = await service.submitFromMcp(input.plan, {
+      const compiled =
+        input.spec_id && input.repo_path
+          ? await loadBlackboardPlan(input.repo_path, input.spec_id)
+          : undefined;
+      const plan = compiled?.plan ?? input.plan;
+      if (!plan)
+        return result({ status: 'REJECTED', message: 'Provide a plan or a spec folder.' }, true);
+      const submitted = await service.submitFromMcp(plan, {
         challengeId: input.challenge_id,
         rawEnvelope: input,
       });
+      if (compiled && repo && submitted.status === 'AWAITING_OUT_OF_BAND_APPROVAL') {
+        repo.saveApprovedPlanSnapshot({
+          challenge_id: submitted.challenge.challenge_id,
+          plan_id: submitted.plan_id,
+          spec_id: compiled.specId,
+          plan_digest: compiled.planDigest,
+          spec_digest: compiled.specDigest,
+          base_commit: compiled.plan.base_sha,
+          facts_digest: factsDigest(compiled.plan),
+          policy_digest: policyDigest(repo),
+        });
+      }
       return result(submitted, submitted.status === 'REJECTED');
     },
   );
   server.registerTool(
     'plan_status',
     {
-      description: 'Inspect approval, task runs, outcomes and Level 2 eligibility.',
+      description: 'Explain whether a proposal is waiting, approved, running, or finished.',
       inputSchema: PlanStatusInputSchema,
     },
-    (input) =>
-      result(
-        service.getStatus({
-          planId: input.plan_id,
-          challengeId: input.challenge_id,
-          specHash: input.spec_hash,
-        }),
-      ),
+    async (input) => {
+      const status = service.getStatus({
+        planId: input.plan_id,
+        challengeId: input.challenge_id,
+        specHash: input.spec_hash,
+      });
+      if (repo) {
+        const planId = status.plan?.plan_id ?? status.approval_challenges[0]?.plan_id;
+        const snapshot = planId ? repo.getApprovedPlanSnapshotByPlan(planId) : null;
+        if (snapshot) {
+          if (status.plan?.repo_path) {
+            await writeStatusProjection(
+              repo,
+              path.join(status.plan.repo_path, '.memorybox', 'specs', snapshot.spec_id),
+              snapshot.plan_id,
+            );
+          }
+        }
+      }
+      return result(status);
+    },
+  );
+  server.registerTool(
+    'run_resume',
+    {
+      description: 'Continue a paused run by atomically placing it back in the daemon queue.',
+      inputSchema: RunTargetInputSchema,
+    },
+    (input) => {
+      if (!repo) return result({ message: 'Run control is unavailable.' }, true);
+      const runs = input.run_id
+        ? [repo.getTaskRun(input.run_id)].filter((run) => run !== null)
+        : repo.listTaskRuns(input.plan_id);
+      const resumed: string[] = [];
+      for (const run of runs) {
+        if (run.state !== 'BLOCKED_ON_HUMAN') continue;
+        repo.transitionTaskRun({
+          runId: run.run_id,
+          toState: 'RETRY_QUEUED',
+          eventType: 'run.resume_requested',
+          eventPayload: { requested_by: 'orch-mcp' },
+          updates: { blocked_reason: null, last_deny_cause: null },
+        });
+        resumed.push(run.run_id);
+      }
+      return result({ resumed, message: 'Paused runs queued for daemon execution.' });
+    },
+  );
+  server.registerTool(
+    'run_cancel',
+    {
+      description: 'Cancel a run or plan by atomically updating its durable run state.',
+      inputSchema: RunTargetInputSchema,
+    },
+    (input) => {
+      if (!repo) return result({ message: 'Run control is unavailable.' }, true);
+      const runs = input.run_id
+        ? [repo.getTaskRun(input.run_id)].filter((run) => run !== null)
+        : repo.listTaskRuns(input.plan_id);
+      const cancelled: string[] = [];
+      for (const run of runs) {
+        if (!CANCELLABLE_TASK_RUN_STATES.has(run.state)) continue;
+        repo.transitionTaskRun({
+          runId: run.run_id,
+          toState: 'CANCELLED',
+          eventType: 'run.cancelled',
+          eventPayload: { requested_by: 'orch-mcp' },
+          updates: { completed_at: new Date().toISOString() },
+        });
+        cancelled.push(run.run_id);
+      }
+      return result({ cancelled });
+    },
+  );
+  server.registerTool(
+    'provider_policy_get',
+    { description: 'Show which Checker providers the Orchestrator may use.', inputSchema: {} },
+    () =>
+      repo
+        ? result({
+            ...repo.getProviderPolicy(),
+            effective_default:
+              'The configured daemon Checker pool; an empty allowlist means automatic selection.',
+            exogeneity:
+              'Only eligible providers outside each diff author set can review; the rule is never relaxed.',
+          })
+        : result({ message: 'Provider policy is unavailable.' }, true),
+  );
+  server.registerTool(
+    'provider_policy_set',
+    {
+      description:
+        'Set allowed, excluded and preferred Checker providers in plain structured choices.',
+      inputSchema: ProviderPolicyInputSchema,
+    },
+    (input) => {
+      if (!repo) return result({ message: 'Provider policy is unavailable.' }, true);
+      const configured = new Set(['openai', 'google']);
+      const requested = new Set(input.allowed_providers);
+      const excluded = new Set(input.excluded_providers);
+      const eligiblePool = [...configured].filter(
+        (provider) => (requested.size === 0 || requested.has(provider)) && !excluded.has(provider),
+      );
+      if (eligiblePool.length === 0) {
+        return result(
+          {
+            message:
+              'This restriction leaves no configured exogenous Checker. Choose Codex (OpenAI) or agy (Google), or use the automatic default. The exogeneity rule will not be relaxed.',
+          },
+          true,
+        );
+      }
+      const policy = repo.setProviderPolicy({
+        allowedProviders: input.allowed_providers,
+        excludedProviders: input.excluded_providers,
+        preferredOrder: input.preferred_order,
+      });
+      return result({
+        ...policy,
+        warning:
+          'For each diff, at least one eligible Checker must be from a provider that did not author it. If the restriction removes every exogenous Checker, the run pauses; this invariant will not be relaxed.',
+      });
+    },
   );
   return server;
 }

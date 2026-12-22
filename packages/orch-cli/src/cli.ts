@@ -13,6 +13,7 @@ import {
 import {
   OrchestratorRunner,
   acquireDaemonLock,
+  daemonStatus,
   PlanSubmissionService,
   evaluateRepositoryLevel2Gate,
   formatMorningDigestCli,
@@ -69,6 +70,7 @@ const VALUE_FLAGS = new Set([
   '--challenge',
   '--channel',
   '--output-dir',
+  '--repo',
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
@@ -214,6 +216,7 @@ function printHelp(io: OrchCliIO): void {
       '  orch plan validate <plan.json|plan.yaml> [--json]',
       '  orch plan request-approval <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch plan submit <plan.json|plan.yaml> --challenge <challenge_id> [--db <path>] [--home <dir>] [--json]',
+      '  orch spec check <id> --repo <dir> [--db <path>] [--home <dir>] [--json]',
       '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch cancel <run_id|plan_id> [--db <path>] [--home <dir>] [--json]',
       '',
@@ -510,10 +513,18 @@ export async function runOrchCli(
         const rawPlan = await loadPlanInputFile(filePath);
         const { dbPath } = resolvePaths(parsed.flags);
         const channelRaw = getStringFlag(parsed.flags, '--channel');
+        if (
+          channelRaw !== undefined &&
+          channelRaw !== 'telegram' &&
+          channelRaw !== 'interactive_verified'
+        ) {
+          io.stderr('[orch] --channel must be telegram or interactive_verified\n');
+          return 2;
+        }
         const requiredChannel =
           channelRaw === 'telegram' || channelRaw === 'interactive_verified'
             ? channelRaw
-            : 'interactive_verified';
+            : 'telegram';
         const handle = openOrchestratorDb({ dbPath });
         try {
           const repo = new OrchestratorRepository(handle.db);
@@ -523,7 +534,7 @@ export async function runOrchCli(
             io.stdout(`${JSON.stringify(req, null, 2)}\n`);
           } else {
             io.stdout(
-              `Created plan approval challenge "${req.challenge.challenge_id}" for "${req.plan_id}" (spec_hash=${req.spec_hash}, expires=${req.challenge.expires_at})\n`,
+              `Created ${req.challenge.required_channel} approval challenge "${req.challenge.challenge_id}" for "${req.plan_id}" (spec_hash=${req.spec_hash}, expires=${req.challenge.expires_at})\n`,
             );
           }
           return 0;
@@ -583,9 +594,66 @@ export async function runOrchCli(
       return 2;
     }
 
+    if (command === 'spec') {
+      const action = parsed.positionals[0];
+      const specId = parsed.positionals[1];
+      const repoPath = getStringFlag(parsed.flags, '--repo');
+      if (action !== 'check' || !specId || !repoPath) {
+        io.stderr(
+          '[orch] Usage: orch spec check <id> --repo <dir> [--db <path>] [--home <dir>] [--json]\n',
+        );
+        return 2;
+      }
+      const { checkBlackboardSpec } = await import('@memorybox/orch-mcp');
+      const { dbPath } = resolvePaths(parsed.flags);
+      const handle = openOrchestratorDb({ dbPath });
+      try {
+        const result = await checkBlackboardSpec(
+          new OrchestratorRepository(handle.db),
+          repoPath,
+          specId,
+        );
+        io.stdout(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `${result.valid ? 'Spec is in sync' : 'Spec needs attention'}: ${result.drift.join(' ')}\n`,
+        );
+        return result.valid ? 0 : 1;
+      } finally {
+        handle.close();
+      }
+    }
+
     if (command === 'run' || command === 'resume') {
       const { orchestratorHome, dbPath } = resolvePaths(parsed.flags);
       const planId = getStringFlag(parsed.flags, '--plan');
+      if (command === 'resume' && daemonStatus(orchestratorHome).state === 'running') {
+        const handle = openOrchestratorDb({ dbPath });
+        try {
+          const repo = new OrchestratorRepository(handle.db);
+          const runs = planId ? repo.listTaskRuns(planId) : repo.listTaskRuns();
+          const resumed: string[] = [];
+          for (const run of runs) {
+            if (run.state !== 'BLOCKED_ON_HUMAN') continue;
+            repo.transitionTaskRun({
+              runId: run.run_id,
+              toState: 'RETRY_QUEUED',
+              eventType: 'run.resume_requested',
+              eventPayload: { requested_by: 'orch-cli' },
+              updates: { blocked_reason: null, last_deny_cause: null },
+            });
+            resumed.push(run.run_id);
+          }
+          io.stdout(
+            asJson
+              ? `${JSON.stringify({ resumed }, null, 2)}\n`
+              : `Requeued ${resumed.length} run(s); the daemon will continue them.\n`,
+          );
+          return 0;
+        } finally {
+          handle.close();
+        }
+      }
       const lock = acquireDaemonLock(orchestratorHome);
       let closeDb: (() => void) | undefined;
       try {

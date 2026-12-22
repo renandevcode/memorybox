@@ -52,7 +52,7 @@ describe('@memorybox/orch-persistence', () => {
     }
   });
 
-  it('opens state.sqlite with WAL, synchronous=FULL, foreign_keys=ON, sqlite_version >= 3.51.3 and all 13 tables', async () => {
+  it('opens state.sqlite with WAL, synchronous=FULL, foreign_keys=ON, required tables, and SQLite >= 3.51.3', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pers-'));
     tempDirs.push(dir);
     const dbPath = path.join(dir, 'state.sqlite');
@@ -60,7 +60,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -137,7 +137,7 @@ describe('@memorybox/orch-persistence', () => {
     const upgraded = openOrchestratorDb({ dbPath });
     try {
       const repo = new OrchestratorRepository(upgraded.db);
-      expect(upgraded.appliedMigrations).toEqual([7]);
+      expect(upgraded.appliedMigrations).toEqual([7, 8, 9]);
       expect(repo.getTaskRun(runId)).toMatchObject({ state: 'CLAIMED', capacity_wait_ms: 0 });
       expect(repo.listAttempts(runId)).toEqual([
         expect.objectContaining({ attempt_id: attemptId }),

@@ -17,6 +17,13 @@ import { redactText } from '@memorybox/redaction';
 import { createOrchMcpServer } from './server.js';
 
 export { createOrchMcpServer };
+export {
+  checkBlackboardSpec,
+  compilePlanMarkdown,
+  factsDigest,
+  loadBlackboardPlan,
+  policyDigest,
+} from './blackboard.js';
 export * from './schemas.js';
 
 function reportError(err: unknown): void {
@@ -63,7 +70,7 @@ export async function runOrchMcp(args: string[]): Promise<number> {
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
       });
-      const server = createOrchMcpServer({ service });
+      const server = createOrchMcpServer({ service, repo });
       const closed = new Promise<void>((resolve) => {
         server.server.onclose = resolve;
       });

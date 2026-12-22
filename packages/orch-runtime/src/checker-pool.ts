@@ -32,6 +32,33 @@ export class CheckerPool {
     }
   }
 
+  withProviderPolicy(input: {
+    readonly allowedProviders: readonly string[];
+    readonly excludedProviders: readonly string[];
+    readonly preferredOrder: readonly string[];
+  }): CheckerPool {
+    const allowed = new Set(input.allowedProviders);
+    const excluded = new Set(input.excludedProviders);
+    const order = new Map(input.preferredOrder.map((provider, index) => [provider, index]));
+    const checkers = [...this.policy.checkers]
+      .filter(
+        (checker) =>
+          (allowed.size === 0 || allowed.has(checker.modelIdentity.model_provider)) &&
+          !excluded.has(checker.modelIdentity.model_provider),
+      )
+      .sort(
+        (a, b) =>
+          (order.get(a.modelIdentity.model_provider) ?? Number.MAX_SAFE_INTEGER) -
+          (order.get(b.modelIdentity.model_provider) ?? Number.MAX_SAFE_INTEGER),
+      );
+    if (checkers.length === 0) {
+      throw new Error(
+        'Provider policy leaves no Checker candidates; the exogenous review invariant cannot be relaxed.',
+      );
+    }
+    return new CheckerPool(this.repo, { version: 1, checkers });
+  }
+
   eligible(diffAuthors: readonly (string | null)[]): readonly CheckerExecutor[] {
     return this.policy.checkers.filter(
       (candidate) =>

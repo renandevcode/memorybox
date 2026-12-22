@@ -545,6 +545,40 @@ FROM attempts a JOIN executions e ON e.attempt_id = a.attempt_id
 WHERE e.adapter IS NOT NULL;
 `;
 
+const MIGRATION_008_SQL = `
+CREATE TABLE provider_policy (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  allowed_providers_json TEXT NOT NULL,
+  excluded_providers_json TEXT NOT NULL,
+  preferred_order_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+const MIGRATION_009_SQL = `
+CREATE TABLE approved_plan_snapshots (
+  challenge_id TEXT PRIMARY KEY REFERENCES plan_approvals(challenge_id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL,
+  spec_id TEXT NOT NULL,
+  plan_digest TEXT NOT NULL,
+  spec_digest TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  facts_digest TEXT NOT NULL,
+  policy_digest TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE acceptance_evidence (
+  plan_id TEXT NOT NULL,
+  criterion_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  evidence_type TEXT NOT NULL CHECK (evidence_type IN ('test', 'lint', 'contract', 'review', 'human')),
+  verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+  source_ref TEXT NOT NULL,
+  details TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, criterion_id, evidence_type)
+);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -578,6 +612,8 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
     sql: MIGRATION_007_SQL,
     rebuildsReferencedTable: true,
   },
+  { version: 8, name: '008_provider_policy', sql: MIGRATION_008_SQL },
+  { version: 9, name: '009_blackboard_snapshots_and_acceptance', sql: MIGRATION_009_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

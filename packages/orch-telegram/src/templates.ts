@@ -46,6 +46,11 @@ export function sanitizeForTelegramTemplate(raw: string): string {
     .map((line) => line.replace(/`[^`]+`/g, '[trecho omitido]').trim());
 
   cleaned = filteredLines.join('\n');
+  cleaned = cleaned
+    .replace(/\[(?:BLOCKED_ON_HUMAN|BLOCKED_ON_DECISION|[A-Z_]{3,})\]/g, '')
+    .replace(/\b(?:run|chl|att|exec)_01[A-Z0-9]+\b/g, '')
+    .replace(/\bsha256:[a-f0-9]{16,}\b/gi, '')
+    .replace(/\s{2,}/g, ' ');
   return redactText(cleaned).redacted;
 }
 
@@ -188,11 +193,6 @@ export interface RenderedTelegramCard {
  * - `callback_data <= 64` bytes guaranteed
  */
 export function renderDecisionCard(input: RenderDecisionCardInput): RenderedTelegramCard {
-  const headerPrefix = input.isSecurityCritical
-    ? '[SEGURANÇA] Decisão obrigatória'
-    : '[Orquestrador] Decisão necessária';
-  const header = input.isResend === true ? `${headerPrefix} (reenvio)` : headerPrefix;
-
   const safeTitle = truncateLine(sanitizeForTelegramTemplate(input.taskTitle), 100);
   const safeQuestion = truncateLine(sanitizeForTelegramTemplate(input.question.question), 200);
 
@@ -248,13 +248,10 @@ export function renderDecisionCard(input: RenderDecisionCardInput): RenderedTele
   ]);
 
   const textLines: string[] = [
-    header,
-    `Tarefa: ${input.planId}/${input.taskId} — ${safeTitle}`,
-    `Risco: Nível ${input.riskLevel}`,
-    `Pergunta: ${safeQuestion}`,
-    'Contexto:',
-    ...safeContextLines.map((l) => `- ${l}`),
-    'Opções:',
+    input.isSecurityCritical ? 'Preciso da sua decisão de segurança' : 'Preciso da sua decisão',
+    safeTitle,
+    safeQuestion,
+    ...safeContextLines,
     ...optionLines,
   ];
 
@@ -314,7 +311,7 @@ export function renderDeniedOrExpiredMessage(input: {
       '[Orquestrador] Decisão não aprovada (DENY)',
       `Tarefa: ${input.planId}/${input.taskId}`,
       `Motivo: ${safeCause}`,
-      'A tarefa permanece pausada em BLOCKED_ON_HUMAN.',
+      'A tarefa continua pausada até uma nova tentativa ser solicitada.',
     ].join('\n'),
   ).redacted;
 
@@ -352,65 +349,23 @@ export interface RenderPlanApprovalCardInput {
   readonly expiresAt: string;
   readonly plan?: PlanSpec | null;
   readonly taskRisks?: readonly TaskRiskAssessment[];
+  readonly providers?: readonly string[];
   readonly isResend?: boolean;
 }
 
 /**
  * Closed Telegram HITL template for out-of-band Plan Approval (`SEC-002`, `SEC-008`):
  * - Zero raw code, diffs, logs, or secrets (sanitized via `sanitizeForTelegramTemplate` + `@memorybox/redaction`)
- * - Binds approval visually to `plan_id` + `spec_hash` and cryptographically via `p:<challenge_id>:ok|no` (`<= 64B`)
+ * - Keeps the human message concise; callback data remains cryptographically bound to the challenge.
  * - Explicit reminder that silence/expiration = DENY (`SEC-007`).
  */
 export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): RenderedTelegramCard {
-  const maxRisk =
-    input.taskRisks !== undefined && input.taskRisks.length > 0
-      ? Math.max(...input.taskRisks.map((r) => r.effective_risk_level))
-      : 1;
-  const headerBase =
-    maxRisk >= 3 ? '[SEGURANÇA] Aprovação de Plano (Nível 3)' : '[Orquestrador] Aprovação de Plano';
-  const header = input.isResend === true ? `${headerBase} (reenvio)` : headerBase;
-
   const safePlanId = truncateLine(sanitizeForTelegramTemplate(input.planId), 80);
-  const shortHash = input.specHash.length > 23 ? `${input.specHash.slice(0, 23)}…` : input.specHash;
-  const versionLabel =
-    input.plan !== undefined && input.plan !== null ? ` (v${input.plan.version})` : '';
-
-  const lines: string[] = [
-    header,
-    `Plano: ${safePlanId}${versionLabel}`,
-    `Spec Hash: ${shortHash}`,
-    `Risco máximo: Nível ${maxRisk}`,
-  ];
-
-  if (input.plan !== undefined && input.plan !== null) {
-    lines.push(`Tarefas: ${input.plan.tasks.length}`);
-    const riskByTask = new Map<string, number>();
-    for (const r of input.taskRisks ?? []) {
-      riskByTask.set(r.task_id, r.effective_risk_level);
-    }
-    for (const task of input.plan.tasks.slice(0, 5)) {
-      const safeTitle = truncateLine(sanitizeForTelegramTemplate(task.title), 70);
-      const lvl = riskByTask.get(task.id) ?? 1;
-      lines.push(
-        `- ${truncateLine(sanitizeForTelegramTemplate(task.id), 50)} [Nível ${lvl}]: ${safeTitle}`,
-      );
-    }
-    if (input.plan.tasks.length > 5) {
-      lines.push(`- (+${input.plan.tasks.length - 5} tarefa(s) adicionais)`);
-    }
-    const effects = Array.from(
-      new Set([
-        ...input.plan.authorized_effects,
-        ...input.plan.tasks.flatMap((t) => t.authorized_effects),
-      ]),
-    );
-    if (effects.length > 0) {
-      lines.push(`Efeitos autorizados: ${truncateLine(effects.join(', '), 100)}`);
-    }
-  }
-
-  lines.push(`Expira em: ${input.expiresAt}`);
-  lines.push('Silêncio ou expiração equivale a DENY (plano não será executado).');
+  const taskCount = input.plan?.tasks.length ?? 0;
+  const providerSummary = input.providers?.length
+    ? input.providers.join(' e ')
+    : 'padrão automático';
+  const lines = [`Plano: ${safePlanId}`, `${taskCount} tarefa(s); revisão: ${providerSummary}.`];
 
   return {
     text: redactText(lines.join('\n')).redacted,
@@ -418,13 +373,13 @@ export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): Rend
       inline_keyboard: [
         [
           {
-            text: 'Aprovar plano',
+            text: 'Aprovar',
             callback_data: encodePlanApprovalCallbackData(input.challengeId, 'approve'),
           },
         ],
         [
           {
-            text: 'Rejeitar plano',
+            text: 'Recusar',
             callback_data: encodePlanApprovalCallbackData(input.challengeId, 'deny'),
           },
         ],
@@ -441,22 +396,18 @@ export function renderPlanApprovalResolvedMessage(input: {
   readonly taskCount?: number;
 }): RenderedTelegramCard {
   const safePlanId = truncateLine(sanitizeForTelegramTemplate(input.planId), 80);
-  const shortHash = input.specHash.length > 23 ? `${input.specHash.slice(0, 23)}…` : input.specHash;
-
   const lines: string[] =
     input.status === 'APPROVED'
       ? [
-          '[Orquestrador] Plano aprovado fora de banda',
-          `Plano: ${safePlanId}`,
-          `Spec Hash: ${shortHash}`,
-          ...(input.taskCount !== undefined ? [`Tarefas enfileiradas: ${input.taskCount}`] : []),
+          `Plano ${safePlanId} aprovado.`,
+          ...(input.taskCount !== undefined
+            ? [`${input.taskCount} tarefa(s) enfileirada(s).`]
+            : []),
         ]
       : [
-          `[Orquestrador] Plano não aprovado (${input.status} = DENY)`,
-          `Plano: ${safePlanId}`,
-          `Spec Hash: ${shortHash}`,
+          `Plano ${safePlanId} não aprovado.`,
           `Motivo: ${truncateLine(sanitizeForTelegramTemplate(input.cause ?? 'timeout_expired_deny'), 120)}`,
-          'Nenhuma tarefa foi enfileirada ou executada.',
+          'Nenhuma tarefa foi iniciada.',
         ];
 
   return {
@@ -517,32 +468,25 @@ export interface MorningDigestTelegramInput {
  * (zero raw code, zero raw logs, zero secrets).
  */
 export function renderMorningDigestMessage(report: MorningDigestTelegramInput): string {
-  const scopeLabel = report.plan_id !== null ? report.plan_id : 'todos os planos';
-  const fpLabel =
-    report.summary.first_pass_provisional_rate !== null
-      ? `${(report.summary.first_pass_provisional_rate * 100).toFixed(0)}% (${report.summary.first_pass_provisional_count}/${report.summary.outcomes_recorded})`
-      : 'n/a';
-
+  const firstPass =
+    report.summary.first_pass_provisional_rate === null
+      ? 'indisponível'
+      : `${(report.summary.first_pass_provisional_rate * 100).toFixed(0)}% (${report.summary.first_pass_provisional_count}/${report.summary.outcomes_recorded})`;
   const lines: string[] = [
-    `[Orquestrador] Digest Matinal (${truncateLine(sanitizeForTelegramTemplate(scopeLabel), 60)})`,
-    `Resumo: ${report.summary.approved}/${report.summary.total_runs} aprovadas | pausadas=${report.summary.blocked_on_human} | falhas=${report.summary.failed_terminal} | quota=${report.summary.waiting_quota}`,
-    `First-pass provisório: ${fpLabel}`,
-    `Consumo: ${report.summary.total_input_tokens} in / ${report.summary.total_output_tokens} out | est=$${report.summary.total_cost_usd.toFixed(4)}`,
-    `Decisões: abertas=${report.decisions.open}, aprovadas=${report.decisions.approved}, negadas=${report.decisions.denied}, expiradas=${report.decisions.expired}`,
-    `Outbox: enviadas=${report.outbox.SENT}, pendentes=${report.outbox.PENDING}, retry=${report.outbox.FAILED_RETRYABLE}, falha=${report.outbox.FAILED_PERMANENT}`,
+    'Resumo do Orquestrador',
+    `${report.summary.approved} concluída(s), ${report.summary.blocked_on_human} aguardando decisão, ${report.summary.failed_terminal} com falha.`,
+    `Primeira tentativa: ${firstPass}`,
   ];
 
   if (report.approved_tasks.length > 0) {
     lines.push('Aprovadas:');
     for (const item of report.approved_tasks.slice(0, 12)) {
-      const sha = item.integrated_commit !== null ? item.integrated_commit.slice(0, 8) : 'n/a';
-      const safeRef = truncateLine(sanitizeForTelegramTemplate(item.target_ref), 80);
       const safeConcerns = item.concerns
         .map((c) => truncateLine(sanitizeForTelegramTemplate(c), 80))
         .filter((c) => c.length > 0);
       const concernTag =
         safeConcerns.length > 0 ? ` | CONCERNS: ${safeConcerns.slice(0, 2).join('; ')}` : '';
-      lines.push(`- ${item.task_id}: ${safeRef} @ ${sha}${concernTag}`);
+      lines.push(`- Uma tarefa foi concluída${concernTag}`);
     }
   }
 
@@ -551,7 +495,7 @@ export function renderMorningDigestMessage(report: MorningDigestTelegramInput): 
     for (const item of report.attention_tasks.slice(0, 10)) {
       const rawReason = item.blocked_reason ?? item.last_deny_cause ?? 'aguardando revisão';
       const safeReason = truncateLine(sanitizeForTelegramTemplate(rawReason), 100);
-      lines.push(`- ${item.task_id} [${item.state}]: ${safeReason}`);
+      lines.push(`- Aguardando atenção: ${safeReason}`);
     }
   }
 

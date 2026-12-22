@@ -633,9 +633,11 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
         decisions: { total: 1, open: 0, approved: 1, denied: 0, expired: 0 },
         outbox: { PENDING: 0, SENT: 3, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
       });
-      expect(digestMsg).toContain('[Orquestrador] Digest Matinal');
-      expect(digestMsg).toContain('2/2 aprovadas');
+      expect(digestMsg).toContain('Resumo do Orquestrador');
+      expect(digestMsg).toContain('2 concluída(s)');
       expect(digestMsg).toContain('Revisar cobertura');
+      expect(digestMsg).not.toContain('[BLOCKED_ON_HUMAN]');
+      expect(digestMsg).not.toContain('run_01');
       expect(digestMsg).not.toContain('```');
       expect(digestMsg).not.toContain('ghp_1234567890');
 
@@ -708,6 +710,15 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
         expiresAt: new Date(clockMs + 72 * 60 * 60 * 1000).toISOString(),
         nowIso: new Date(clockMs).toISOString(),
       });
+      const interactiveChallenge = repo.createPlanApprovalChallenge({
+        planId: `${lint1.plan!.plan_id}-interactive`,
+        specHash: lint1.spec_hash!,
+        requiredChannel: 'interactive_verified',
+        specJson: JSON.stringify(lint1.plan!),
+        taskRisksJson: JSON.stringify(lint1.task_risks),
+        expiresAt: new Date(clockMs + 72 * 60 * 60 * 1000).toISOString(),
+        nowIso: new Date(clockMs).toISOString(),
+      });
 
       // Before approval, zero plans or task_runs exist in SQLite
       expect(repo.listPlans()).toHaveLength(0);
@@ -715,10 +726,17 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
 
       const sent1 = await bot.sendPendingPlanApprovalCards();
       expect(sent1.sentChallengeIds).toEqual([challenge1.challenge_id]);
+      expect(sent1.sentChallengeIds).not.toContain(interactiveChallenge.challenge_id);
       expect(api.sentMessages).toHaveLength(1);
 
       const cardMsg = api.sentMessages[0]!;
-      expect(cardMsg.text).toContain('[Orquestrador] Aprovação de Plano');
+      expect(cardMsg.text).toContain('Plano: plan-tg-approve');
+      expect(cardMsg.text).not.toContain('Spec Hash');
+      expect(cardMsg.text).not.toContain(challenge1.challenge_id);
+      expect(cardMsg.reply_markup?.inline_keyboard.flat().map((button) => button.text)).toEqual([
+        'Aprovar',
+        'Recusar',
+      ]);
       expect(cardMsg.text).not.toContain('ghp_1234567890');
       expect(cardMsg.text).not.toContain('```');
       for (const row of cardMsg.reply_markup?.inline_keyboard ?? []) {
@@ -830,7 +848,9 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
 
       clockMs += 50 * 60 * 60 * 1000;
       const expired = await bot.sweepExpiredPlanApprovals();
-      expect(expired.map((e) => e.challenge_id)).toEqual([challenge3.challenge_id]);
+      expect(expired.map((e) => e.challenge_id)).toEqual(
+        expect.arrayContaining([challenge3.challenge_id, interactiveChallenge.challenge_id]),
+      );
       expect(repo.getPlanApprovalChallenge(challenge3.challenge_id)?.status).toBe('EXPIRED');
       expect(repo.getPlanApprovalChallenge(challenge3.challenge_id)?.last_deny_cause).toBe(
         'timeout_expired_deny',

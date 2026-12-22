@@ -1,10 +1,14 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { PlanSubmissionService } from '@memorybox/orch-runtime';
+import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import { createOrchMcpServer } from '../src/index.js';
 
-export async function connectPlanner(service: PlanSubmissionService) {
-  const server = createOrchMcpServer({ service });
+export async function connectPlanner(
+  service: PlanSubmissionService,
+  repo?: OrchestratorRepository,
+) {
+  const server = createOrchMcpServer({ service, repo });
   const client = new Client({ name: 'planner-test', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);

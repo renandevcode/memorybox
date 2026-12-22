@@ -216,6 +216,19 @@ export class TelegramHitlBot {
         approval.task_risks_json !== null
           ? (JSON.parse(approval.task_risks_json) as readonly TaskRiskAssessment[])
           : undefined;
+      const policy = this.repo.getProviderPolicy();
+      const configured =
+        policy.allowed_providers.length > 0 ? policy.allowed_providers : ['openai', 'google'];
+      const providers = configured
+        .filter((provider) => !policy.excluded_providers.includes(provider))
+        .sort(
+          (a, b) =>
+            (policy.preferred_order.indexOf(a) < 0 ? 999 : policy.preferred_order.indexOf(a)) -
+            (policy.preferred_order.indexOf(b) < 0 ? 999 : policy.preferred_order.indexOf(b)),
+        )
+        .map((provider) =>
+          provider === 'openai' ? 'Codex' : provider === 'google' ? 'agy' : provider,
+        );
 
       const rendered = renderPlanApprovalCard({
         challengeId: approval.challenge_id,
@@ -224,6 +237,7 @@ export class TelegramHitlBot {
         expiresAt: approval.expires_at,
         plan: parsedPlan,
         taskRisks: parsedRisks,
+        providers,
         isResend: isStaleForResend,
       });
 

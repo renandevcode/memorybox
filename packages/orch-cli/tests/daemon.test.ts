@@ -139,6 +139,20 @@ it('uses a live-PID daemon lock, recovers a run after SIGKILL, and stops cleanly
     expect(repo.listEvents(run.run_id).map((event) => event.event_type)).toContain(
       'run.recovering',
     );
+    expect(
+      await runOrchCli([
+        'resume',
+        '--plan',
+        'daemon-recovery',
+        '--home',
+        home,
+        '--db',
+        path.join(home, 'state.sqlite'),
+      ]),
+    ).toBe(0);
+    expect(repo.listEvents(run.run_id).map((event) => event.event_type)).toContain(
+      'run.resume_requested',
+    );
     const restartedExit = once(restarted, 'exit');
     expect(await runOrchCli(['daemon', 'stop', '--home', home])).toBe(0);
     expect((await restartedExit)[0]).toBe(0);

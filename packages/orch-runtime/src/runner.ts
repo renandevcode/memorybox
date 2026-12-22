@@ -343,7 +343,8 @@ export class OrchestratorRunner {
   private readonly orchestratorHome: string;
   private readonly maker: MakerExecutor;
   private readonly checker?: CheckerExecutor;
-  private readonly checkerPool?: CheckerPool;
+  private checkerPool?: CheckerPool;
+  private readonly baseCheckerPoolPolicy?: CheckerPoolPolicy;
   private readonly onOperationalAlert?: OrchestratorRunnerOptions['onOperationalAlert'];
   private readonly contextClient?: ContextCompilerPort;
   private readonly processingPolicy?: ProcessingPolicy;
@@ -377,6 +378,7 @@ export class OrchestratorRunner {
     this.orchestratorHome = options.orchestratorHome;
     this.maker = options.maker;
     this.checker = options.checker;
+    this.baseCheckerPoolPolicy = options.checkerPool;
     this.checkerPool = options.checkerPool && new CheckerPool(options.repo, options.checkerPool);
     this.onOperationalAlert = options.onOperationalAlert;
     this.contextClient = options.contextClient;
@@ -404,6 +406,17 @@ export class OrchestratorRunner {
     this.allowDirectIntegration = options.allowDirectIntegration ?? false;
     this.decisionTtlMs = options.decisionTtlMs ?? DEFAULT_DECISION_TTL_MS;
     this.hooks = options.hooks;
+  }
+
+  setCheckerProviderPolicy(input: {
+    readonly allowedProviders: readonly string[];
+    readonly excludedProviders: readonly string[];
+    readonly preferredOrder: readonly string[];
+  }): void {
+    if (!this.baseCheckerPoolPolicy) return;
+    this.checkerPool = new CheckerPool(this.repo, this.baseCheckerPoolPolicy).withProviderPolicy(
+      input,
+    );
   }
 
   private buildContextRequest(input: {
