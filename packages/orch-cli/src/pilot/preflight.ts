@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   buildExecutorSandboxCommand,
@@ -159,6 +159,106 @@ function setupReason(error: string, code: number | null) {
   return `offline setup exit ${code}`;
 }
 
+export interface PnpmCommand {
+  readonly executable: string;
+  readonly prefixArgs: readonly string[];
+}
+
+export async function resolvePnpmCommand(
+  cwd: string,
+  env: NodeJS.ProcessEnv = offlineEnv(),
+): Promise<PnpmCommand | null> {
+  const candidates: readonly PnpmCommand[] = [
+    { executable: 'pnpm', prefixArgs: [] },
+    { executable: 'corepack', prefixArgs: ['pnpm'] },
+  ];
+  for (const candidate of candidates) {
+    try {
+      const probe = await command(
+        candidate.executable,
+        [...candidate.prefixArgs, '--version'],
+        cwd,
+        { env, timeoutMs: 15_000 },
+      );
+      if (probe.code === 0) return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return null;
+}
+
+export async function hydrateOfflineBetterSqlite3(
+  dir: string,
+  prebuildsDir = process.env['HOME'] ? path.join(process.env['HOME'], '.npm', '_prebuilds') : null,
+): Promise<void> {
+  if (!prebuildsDir) return;
+  const pnpmDir = path.join(dir, 'node_modules', '.pnpm');
+  let entries: string[];
+  try {
+    entries = await readdir(pnpmDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  let archives: string[];
+  try {
+    archives = await readdir(prebuildsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const targetMember = 'build/Release/better_sqlite3.node';
+  for (const entry of entries) {
+    const match = /^better-sqlite3@([^_+/]+)/.exec(entry);
+    if (!match?.[1]) continue;
+    const pkgDir = path.join(pnpmDir, entry, 'node_modules', 'better-sqlite3');
+    const binding = path.join(pkgDir, targetMember);
+    const prebuilds = path.join(pkgDir, 'prebuilds');
+    const [hasBinding, hasPrebuilds] = await Promise.all([
+      access(binding).then(
+        () => true,
+        () => false,
+      ),
+      access(prebuilds).then(
+        () => true,
+        () => false,
+      ),
+    ]);
+    if (hasBinding || hasPrebuilds) continue;
+    const suffix = `-better-sqlite3-v${match[1]}-node-v${process.versions.modules}-${process.platform}-${process.arch}.tar.gz`;
+    const archiveName = archives.find((name) => name.endsWith(suffix));
+    if (!archiveName) continue;
+    const archivePath = path.join(prebuildsDir, archiveName);
+    const listed = await command('tar', ['-tzf', archivePath], dir, { timeoutMs: 10_000 });
+    const members = listed.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (listed.code !== 0 || members.length !== 1 || members[0] !== targetMember) continue;
+    await command(
+      'tar',
+      ['-xzf', archivePath, '--no-same-owner', '-C', pkgDir, targetMember],
+      dir,
+      { timeoutMs: 15_000 },
+    );
+  }
+}
+
+export async function installOfflineDependencies(
+  dir: string,
+  pnpmCmd: PnpmCommand,
+): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+  const setup = await command(
+    pnpmCmd.executable,
+    [...pnpmCmd.prefixArgs, 'install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
+    dir,
+    { env: offlineEnv(), timeoutMs: 120_000 },
+  );
+  if (setup.code === 0) await hydrateOfflineBetterSqlite3(dir);
+  return setup;
+}
+
 async function calibrateSide(
   task: Task,
   dir: string,
@@ -166,15 +266,12 @@ async function calibrateSide(
   source: string,
   output: string,
   fixtures: readonly Fixture[],
+  pnpmCmd: PnpmCommand | null,
 ) {
+  if (!pnpmCmd) return { setup: 'pnpm unavailable', gates: [] };
   let setup;
   try {
-    setup = await command(
-      'pnpm',
-      ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
-      dir,
-      { env: offlineEnv(), timeoutMs: 90_000 },
-    );
+    setup = await installOfflineDependencies(dir, pnpmCmd);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT')
       return { setup: 'pnpm unavailable', gates: [] };
@@ -186,7 +283,7 @@ async function calibrateSide(
   const sandbox = (args: readonly string[]) =>
     buildExecutorSandboxCommand({
       worktreeDir: dir,
-      command: ['pnpm', ...args],
+      command: [pnpmCmd.executable, ...pnpmCmd.prefixArgs, ...args],
       emptyRoDir: empty,
       maskDirs: [source],
       networkDisabled: true,
@@ -198,7 +295,7 @@ async function calibrateSide(
     const spec = sandbox(gate.argv);
     const result = await command(spec.executable, spec.argv, dir, {
       env: spec.env,
-      timeoutMs: 60_000,
+      timeoutMs: 180_000,
     });
     gates.push({ id: gate.id, exitCode: result.code });
     if (result.code !== 0) break;
@@ -206,11 +303,36 @@ async function calibrateSide(
   return { setup: 'passed', gates };
 }
 
+function calibrationFailureReason(
+  task: Task,
+  base: CalibratedSide,
+  reference: CalibratedSide,
+): string {
+  const parts: string[] = [];
+  if (base.setup !== 'passed') {
+    parts.push(`base setup: ${base.setup}`);
+  } else if (!base.gates.some((g) => g.exitCode === 1 && g.id.endsWith('-tests'))) {
+    const summary = base.gates.map((g) => `${g.id}=${String(g.exitCode)}`).join(', ');
+    parts.push(`base did not fail expected test gate (${summary || 'no gates'})`);
+  }
+  if (reference.setup !== 'passed') {
+    parts.push(`reference setup: ${reference.setup}`);
+  } else if (
+    reference.gates.length !== task.gates.length ||
+    !reference.gates.every((g) => g.exitCode === 0)
+  ) {
+    const summary = reference.gates.map((g) => `${g.id}=${String(g.exitCode)}`).join(', ');
+    parts.push(`reference did not pass all gates (${summary || 'no gates'})`);
+  }
+  return parts.join('; ');
+}
+
 async function calibrate(
   task: Task,
   source: string,
   output: string,
   sandboxReady: boolean,
+  pnpmCmd: PnpmCommand | null,
 ): Promise<Calibration> {
   const work = await mkdtemp(path.join(output, 'calibration-'));
   const base = path.join(work, 'base');
@@ -233,25 +355,33 @@ async function calibrate(
       };
     await isolatedRepo(source, reference, task.reference);
     const fixtures = await freezeVerifiers(source, output, task);
-    const [baseResult, referenceResult] = await Promise.all([
-      calibrateSide(task, base, empty, source, output, fixtures),
-      calibrateSide(task, reference, empty, source, output, fixtures),
-    ]);
+    const baseResult = await calibrateSide(task, base, empty, source, output, fixtures, pnpmCmd);
+    const referenceResult = await calibrateSide(
+      task,
+      reference,
+      empty,
+      source,
+      output,
+      fixtures,
+      pnpmCmd,
+    );
     const baseFails =
       baseResult.setup === 'passed' &&
       baseResult.gates.some((g) => g.exitCode === 1 && g.id.endsWith('-tests'));
     const refPasses =
       referenceResult.gates.length === task.gates.length &&
       referenceResult.gates.every((g) => g.exitCode === 0);
+    const ok = baseFails && refPasses;
     return {
       id: task.id,
       isolated,
       base: baseResult,
       reference: referenceResult,
-      calibrated: baseFails && refPasses,
+      calibrated: ok,
       fixtures,
       baseSha: task.base,
       referenceSha: task.reference,
+      ...(ok ? {} : { reason: calibrationFailureReason(task, baseResult, referenceResult) }),
     };
   } catch (error) {
     if (
@@ -312,10 +442,13 @@ export async function estimate(
       model: policy.codexModel ?? null,
     })),
   ]);
+  const pnpmCmd = sandboxReady ? await resolvePnpmCommand(output) : null;
   const calibrated: Calibration[] = [];
-  for (let index = 0; index < tasks.length; index += 4) {
+  for (let index = 0; index < tasks.length; index += 2) {
     const batch = await Promise.all(
-      tasks.slice(index, index + 4).map((task) => calibrate(task, source, output, sandboxReady)),
+      tasks
+        .slice(index, index + 2)
+        .map((task) => calibrate(task, source, output, sandboxReady, pnpmCmd)),
     );
     calibrated.push(...batch);
     await persist(path.join(output, 'estimate-progress.json'), calibrated);

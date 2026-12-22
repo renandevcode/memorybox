@@ -27,17 +27,20 @@ import type { Slot, Task } from './manifest.js';
 import {
   assertReferenceAbsent,
   command,
+  installOfflineDependencies,
   isolatedRepo,
+  resolvePnpmCommand,
   version,
   type estimate,
   type PilotPolicy,
+  type PnpmCommand,
 } from './preflight.js';
 import { markdown, report, type Observation } from './report.js';
 import { verifierBindings, type Fixture } from './verifiers.js';
 
 type Estimate = Awaited<ReturnType<typeof estimate>>;
 
-function catalogFor(task: Task): GateCatalog {
+function catalogFor(task: Task, pnpmCmd: PnpmCommand): GateCatalog {
   return extendGateCatalog(
     Object.fromEntries(
       task.gates.map((g) => [
@@ -47,7 +50,10 @@ function catalogFor(task: Task): GateCatalog {
           kind: 'command',
           description: g.argv.join(' '),
           defaultTimeoutMs: 180_000,
-          buildCommand: () => ({ executable: 'pnpm', argv: g.argv }),
+          buildCommand: () => ({
+            executable: pnpmCmd.executable,
+            argv: [...pnpmCmd.prefixArgs, ...g.argv],
+          }),
         },
       ]),
     ),
@@ -211,16 +217,17 @@ async function executeSlot(input: {
   corpus?: Corpus;
   fixtures?: readonly Fixture[];
   policy: PilotPolicy;
+  pnpmCmd: PnpmCommand;
   resume: boolean;
   confirmRetry: boolean;
 }) {
-  const { slot, output, source, offline, corpus, policy } = input;
+  const { slot, output, source, offline, corpus, policy, pnpmCmd } = input;
   const home = path.join(output, 'runs', slot.key);
   const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
   try {
     const repository = new OrchestratorRepository(handle.db);
     const plan = makePlan(slot, input.repoPath, input.workItemId, offline);
-    const catalog = catalogFor(slot.task);
+    const catalog = catalogFor(slot.task, pnpmCmd);
     const lint = lintPlanSpec(plan, { catalog });
     if (!lint.valid || !lint.spec_hash)
       throw new Error(`Invalid pilot PlanSpec for ${slot.task.id}`);
@@ -331,21 +338,7 @@ async function executeSlot(input: {
           provider: claude.provider,
           billingMode: claude.billingMode,
           execute: async (ctx) => {
-            const setup = await command(
-              'pnpm',
-              ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
-              ctx.worktreePath,
-              {
-                env: {
-                  PATH: process.env['PATH'],
-                  HOME: process.env['HOME'],
-                  CI: '1',
-                  COREPACK_ENABLE_NETWORK: '0',
-                  npm_config_offline: 'true',
-                },
-                timeoutMs: 90_000,
-              },
-            );
+            const setup = await installOfflineDependencies(ctx.worktreePath, pnpmCmd);
             if (setup.code !== 0) throw new Error('Offline pilot dependency setup failed');
             return claude.execute(ctx);
           },
@@ -437,7 +430,11 @@ export async function runPilot(input: {
     const tasks = [...new Map(slots.map((slot) => [slot.task.id, slot.task])).values()];
     let corpus: Corpus | undefined;
     let estimateReceipt: Estimate | undefined;
+    let pnpmCmd: PnpmCommand = { executable: 'pnpm', prefixArgs: [] };
     if (!offline) {
+      const resolvedPnpm = await resolvePnpmCommand(output);
+      if (!resolvedPnpm) throw new Error('Live requires pnpm or corepack pnpm on PATH');
+      pnpmCmd = resolvedPnpm;
       estimateReceipt = JSON.parse(
         await readFile(path.join(output, 'estimate.json'), 'utf8'),
       ) as Estimate;
@@ -520,6 +517,7 @@ export async function runPilot(input: {
         repoPath,
         workItemId: corpus?.workItems[slot.task.id] ?? '01ARZ3NDEKTSV4RRFFQ69G5FAV',
         corpus,
+        pnpmCmd,
         fixtures: estimateReceipt?.tasks.find((t) => t.id === slot.task.id)?.fixtures,
       });
       state.observations = state.observations.filter((row) => row.key !== slot.key);
