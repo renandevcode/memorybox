@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { PlanSpec, WorkerQuestion } from '@memorybox/contracts';
 import type { TaskRiskAssessment } from '@memorybox/orch-core';
 import type {
@@ -236,6 +237,7 @@ export class TelegramHitlBot {
         specHash: approval.spec_hash,
         expiresAt: approval.expires_at,
         plan: parsedPlan,
+        planTitle: parsedPlan?.tasks.length === 1 ? parsedPlan.tasks[0]?.title : undefined,
         taskRisks: parsedRisks,
         providers,
         isResend: isStaleForResend,
@@ -321,6 +323,7 @@ export class TelegramHitlBot {
 
       const run = this.repo.getTaskRun(dec.run_id);
       const task = run !== null ? this.repo.getTask(run.plan_id, run.task_id) : null;
+      const plan = run !== null ? this.repo.getPlan(run.plan_id) : null;
       const question = JSON.parse(dec.question_json) as WorkerQuestion;
 
       const rendered = renderDecisionCard({
@@ -328,6 +331,7 @@ export class TelegramHitlBot {
         planId: run?.plan_id ?? 'unknown',
         taskId: run?.task_id ?? dec.run_id,
         taskTitle: task?.title ?? run?.task_id ?? dec.run_id,
+        projectTitle: plan ? path.basename(plan.repo_path) : undefined,
         riskLevel: dec.risk_level,
         isSecurityCritical: isSecurityBypass,
         question,
@@ -629,7 +633,7 @@ export class TelegramHitlBot {
 
       await answer({
         callback_query_id: cq.id,
-        text: 'Tarefa mantida pausada (Adiar = DENY).',
+        text: 'Tudo bem. A tarefa ficará pausada.',
       });
       return;
     }
@@ -778,7 +782,20 @@ export class TelegramHitlBot {
   async sendMorningDigest(
     report: MorningDigestTelegramInput,
   ): Promise<{ readonly messageId: number; readonly text: string }> {
-    const text = renderMorningDigestMessage(report);
+    const enriched: MorningDigestTelegramInput = {
+      ...report,
+      approved_tasks: report.approved_tasks.map((item) => ({
+        ...item,
+        plan_title: this.repo.getPlan(item.plan_id)?.plan_id,
+        task_title: this.repo.getTask(item.plan_id, item.task_id)?.title,
+      })),
+      attention_tasks: report.attention_tasks.map((item) => ({
+        ...item,
+        plan_title: this.repo.getPlan(item.plan_id)?.plan_id,
+        task_title: this.repo.getTask(item.plan_id, item.task_id)?.title,
+      })),
+    };
+    const text = renderMorningDigestMessage(enriched);
     const sent = await this.api.sendMessage({
       chat_id: this.allowedPrivateChatId,
       text,

@@ -224,7 +224,7 @@ describe('@memorybox/orch-cli', () => {
     expect(digestJson.telegram_sent).toBe(true);
     expect(digestJson.telegram_message_id).toBe(901);
     expect(sentMessages).toHaveLength(1);
-    expect(sentMessages[0]!.text).toContain('Resumo do Orquestrador');
+    expect(sentMessages[0]!.text).toContain('📋 Resumo do dia');
 
     // 8. orch plan validate / request-approval / submit (SEC-002)
     const plan2: PlanSpec = { ...plan, plan_id: 'plan-cli-approved', tasks: [plan.tasks[0]!] };

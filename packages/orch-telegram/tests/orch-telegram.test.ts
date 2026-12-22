@@ -15,6 +15,7 @@ import {
   encodeRuleProposalCallbackData,
   renderDecisionCard,
   renderMorningDigestMessage,
+  renderPlanApprovalCard,
   type AnswerCallbackQueryParams,
   type EditMessageReplyMarkupParams,
   type EditMessageTextParams,
@@ -206,13 +207,14 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       planId: 'plan-1',
       taskId: 't1',
       taskTitle: 'Auth update',
+      projectTitle: 'Expense CLI',
       riskLevel: 3,
       isSecurityCritical: true,
       question: {
         question_id: 'q-sec',
         execution_id: 'exec-1',
         category: 'risk',
-        question: `Usar token ${fakeSecret} no fluxo?\n\`\`\`ts\nconst secret = "${fakeSecret}";\n\`\`\``,
+        question: `Usar token ${fakeSecret} no fluxo? [BLOCKED_ON_HUMAN]\n\`\`\`ts\nconst secret = "${fakeSecret}";\n\`\`\``,
         options: [
           {
             id: 'a_very_long_option_identifier_that_exceeds_telegram_sixty_four_byte_limit',
@@ -239,11 +241,16 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
     expect(card.text).not.toContain('diff --git');
     expect(card.text).not.toContain('at runTask');
     expect(card.text).not.toContain('Linha 4 deve ser cortada');
-    expect(card.text).toContain('(Recomendada)');
+    expect(card.text).toContain('(recomendada)');
+    expect(card.text.startsWith('🤔 Preciso da sua decisão\n\nExpense CLI · Auth update')).toBe(
+      true,
+    );
+    expect(card.text).not.toContain('[BLOCKED_ON_HUMAN]');
 
     // Every callback_data MUST be <= 64 bytes
     const buttons = card.replyMarkup.inline_keyboard.flat();
-    expect(buttons.length).toBe(3); // 2 options + Adiar
+    expect(buttons.length).toBe(3); // 2 options + Depois
+    expect(buttons[2]?.text).toBe('Depois');
     for (const btn of buttons) {
       expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(
         MAX_TELEGRAM_CALLBACK_BYTES,
@@ -252,6 +259,115 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
     expect(encodeDecisionCallbackData(decisionId, 'short', 0)).toBe(`d:${decisionId}:short`);
     expect(encodeDeferCallbackData(decisionId)).toBe(`d:${decisionId}:__defer`);
     expect(encodeRuleProposalCallbackData(decisionId)).toBe(`r:${decisionId}`);
+  });
+
+  it('renders a concise Portuguese plan approval with a real title, task count and predicted providers', () => {
+    const plan = makeSimplePlan('/tmp/expense-cli', 'a'.repeat(40), 'plan-expense-cli');
+    const card = renderPlanApprovalCard({
+      challengeId: 'chl_01MAF7H7W8KQ7WCTW2D02V9SQX',
+      planId: plan.plan_id,
+      planTitle: 'Fluxo de despesas',
+      specHash: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      expiresAt: '2026-12-25T00:00:00.000Z',
+      plan,
+      providers: ['Codex', 'agy'],
+    });
+    expect(card.text).toBe('🚀 Novo plano pronto\n\nFluxo de despesas\n2 tarefas · Codex + agy');
+    expect(card.text).not.toContain('sha256:');
+    expect(card.text).not.toContain('chl_');
+    expect(card.text).not.toContain('run_');
+    expect(card.replyMarkup.inline_keyboard.flat().map((button) => button.text)).toEqual([
+      '✅ Aprovar',
+      '❌ Recusar',
+    ]);
+  });
+
+  it('uses Portuguese pluralization, readable task names, and groups translated attention causes', () => {
+    const text = renderMorningDigestMessage({
+      generated_at: '2026-12-22T12:00:00.000Z',
+      plan_id: null,
+      summary: {
+        total_runs: 8,
+        approved: 1,
+        blocked_on_human: 7,
+        failed_terminal: 0,
+        waiting_quota: 0,
+        outcomes_recorded: 0,
+        first_pass_provisional_count: 0,
+        first_pass_provisional_rate: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0,
+      },
+      approved_tasks: [
+        {
+          plan_id: 'plan-expense-cli',
+          task_id: 'version',
+          plan_title: 'Controle de despesas',
+          task_title: 'Adicionar módulo de versão',
+          target_ref: 'refs/orchestrator/plans/internal/run_01ABC/version',
+          integrated_commit: null,
+          concerns: [],
+          repair_count: 0,
+        },
+      ],
+      attention_tasks: [
+        ...Array.from({ length: 4 }, (_, index) => ({
+          plan_id: 'plan-expense-cli',
+          task_id: `checker-${index}`,
+          state: 'BLOCKED_ON_HUMAN',
+          blocked_reason: 'Checker unavailable (CLI_ERROR): retry required',
+          last_deny_cause: null,
+        })),
+        {
+          plan_id: 'plan-expense-cli',
+          task_id: 'auth',
+          state: 'BLOCKED_ON_HUMAN',
+          blocked_reason: 'AUTH_ERROR: authentication failure',
+          last_deny_cause: null,
+        },
+        {
+          plan_id: 'plan-expense-cli',
+          task_id: 'quota',
+          state: 'BLOCKED_ON_HUMAN',
+          blocked_reason: 'QUOTA_EXHAUSTED',
+          last_deny_cause: null,
+        },
+        {
+          plan_id: 'plan-expense-cli',
+          task_id: 'repair',
+          state: 'BLOCKED_ON_HUMAN',
+          blocked_reason: 'repair_budget exhausted',
+          last_deny_cause: null,
+        },
+        {
+          plan_id: 'plan-expense-cli',
+          task_id: 'human',
+          state: 'BLOCKED_ON_HUMAN',
+          blocked_reason: 'BLOCKED_ON_HUMAN',
+          last_deny_cause: null,
+        },
+      ],
+      decisions: { total: 0, open: 0, approved: 0, denied: 0, expired: 0 },
+      outbox: { PENDING: 0, SENT: 0, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
+    });
+    expect(text).toContain('📋 Resumo do dia');
+    expect(text).toContain('1 tarefa concluída');
+    expect(text).toContain('Controle de despesas · Adicionar módulo de versão');
+    expect(text).toContain('4 tarefas pausadas: revisor indisponível');
+    expect(text).toContain('1 tarefa pausada: login expirado');
+    expect(text).toContain('1 tarefa pausada: aguardando cota');
+    expect(text).toContain('1 tarefa pausada: limite de tentativas atingido');
+    expect(text).toContain('1 tarefa pausada: aguardando sua decisão');
+    for (const jargon of [
+      'CLI_ERROR',
+      'repair_budget',
+      'BLOCKED_ON_HUMAN',
+      'concluída(s)',
+      'run_01',
+    ]) {
+      expect(text).not.toContain(jargon);
+    }
   });
 
   it('advances the durable cursor after resolving a decision even when Telegram refuses the UI response', async () => {
@@ -621,6 +737,8 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
           {
             plan_id: 'plan-tg-e2e',
             task_id: 't1',
+            plan_title: 'Despesas',
+            task_title: 'Escolher cobrança',
             target_ref: 'refs/orchestrator/plans/plan-tg-e2e/t1',
             integrated_commit: 'abcdef1234567890',
             concerns: [
@@ -633,11 +751,13 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
         decisions: { total: 1, open: 0, approved: 1, denied: 0, expired: 0 },
         outbox: { PENDING: 0, SENT: 3, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
       });
-      expect(digestMsg).toContain('Resumo do Orquestrador');
-      expect(digestMsg).toContain('2 concluída(s)');
-      expect(digestMsg).toContain('Revisar cobertura');
+      expect(digestMsg).toContain('📋 Resumo do dia');
+      expect(digestMsg).toContain('2 tarefas concluídas');
+      expect(digestMsg).toContain('Despesas · Escolher cobrança');
       expect(digestMsg).not.toContain('[BLOCKED_ON_HUMAN]');
       expect(digestMsg).not.toContain('run_01');
+      expect(digestMsg).not.toContain('concluída(s)');
+      expect(digestMsg).not.toContain('Primeira tentativa');
       expect(digestMsg).not.toContain('```');
       expect(digestMsg).not.toContain('ghp_1234567890');
 
@@ -657,12 +777,31 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
           total_output_tokens: 200,
           total_cost_usd: 0.02,
         },
-        approved_tasks: [],
+        approved_tasks: [
+          {
+            plan_id: 'plan-tg-e2e',
+            task_id: 't1',
+            target_ref: 'internal',
+            integrated_commit: null,
+            concerns: [],
+            repair_count: 0,
+          },
+          {
+            plan_id: 'plan-tg-e2e',
+            task_id: 't2',
+            target_ref: 'internal',
+            integrated_commit: null,
+            concerns: [],
+            repair_count: 0,
+          },
+        ],
         attention_tasks: [],
         decisions: { total: 1, open: 0, approved: 1, denied: 0, expired: 0 },
         outbox: { PENDING: 0, SENT: 3, FAILED_RETRYABLE: 0, FAILED_PERMANENT: 0 },
       });
       expect(sentDigest.messageId).toBeGreaterThan(0);
+      expect(sentDigest.text).toContain('Tg e2e · Choose billing flow');
+      expect(sentDigest.text).toContain('Tg e2e · Independent companion task');
     } finally {
       handle.close();
     }
@@ -730,12 +869,13 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       expect(api.sentMessages).toHaveLength(1);
 
       const cardMsg = api.sentMessages[0]!;
-      expect(cardMsg.text).toContain('Plano: plan-tg-approve');
+      expect(cardMsg.text).toContain('🚀 Novo plano pronto\n\nTg approve');
+      expect(cardMsg.text).toContain('2 tarefas · Codex + agy');
       expect(cardMsg.text).not.toContain('Spec Hash');
       expect(cardMsg.text).not.toContain(challenge1.challenge_id);
       expect(cardMsg.reply_markup?.inline_keyboard.flat().map((button) => button.text)).toEqual([
-        'Aprovar',
-        'Recusar',
+        '✅ Aprovar',
+        '❌ Recusar',
       ]);
       expect(cardMsg.text).not.toContain('ghp_1234567890');
       expect(cardMsg.text).not.toContain('```');

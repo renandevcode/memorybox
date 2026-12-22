@@ -60,6 +60,25 @@ function truncateLine(line: string, maxLen: number): string {
   return `${single.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
+function humanizeIdentifier(value: string): string {
+  return humanizeName(sanitizeForTelegramTemplate(value).replace(/^(?:plan|run|task)[_-]/i, ''));
+}
+
+function humanizeName(value: string): string {
+  const cleaned = value
+    .replace(/[._-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Plano';
+  return (cleaned[0]!.toLocaleUpperCase('pt-BR') + cleaned.slice(1)).replace(/\bcli\b/gi, 'CLI');
+}
+
+function formatTaskCount(count: number, participle: 'concluída' | 'pausada'): string {
+  const noun = count === 1 ? 'tarefa' : 'tarefas';
+  const adjective = count === 1 ? participle : `${participle}s`;
+  return `${count} ${noun} ${adjective}`;
+}
+
 /**
  * Encodes `d:<decision_id>:<opt>` strictly within Telegram's 64-byte `callback_data` limit.
  * Falls back deterministically to `d:<decision_id>:#<optionIndex>` when `optionId` is too long.
@@ -172,6 +191,7 @@ export interface RenderDecisionCardInput {
   readonly planId: string;
   readonly taskId: string;
   readonly taskTitle: string;
+  readonly projectTitle?: string;
   readonly riskLevel: RiskLevel;
   readonly isSecurityCritical: boolean;
   readonly question: WorkerQuestion;
@@ -194,25 +214,10 @@ export interface RenderedTelegramCard {
  */
 export function renderDecisionCard(input: RenderDecisionCardInput): RenderedTelegramCard {
   const safeTitle = truncateLine(sanitizeForTelegramTemplate(input.taskTitle), 100);
+  const safeProject = input.projectTitle
+    ? truncateLine(humanizeName(sanitizeForTelegramTemplate(input.projectTitle)), 70)
+    : undefined;
   const safeQuestion = truncateLine(sanitizeForTelegramTemplate(input.question.question), 200);
-
-  const rawContext =
-    input.contextLines !== undefined && input.contextLines.length > 0
-      ? [...input.contextLines]
-      : [
-          `Categoria informada: ${input.question.category}`,
-          input.question.affected_paths.length > 0
-            ? `Escopo afetado: ${input.question.affected_paths.slice(0, 3).join(', ')}`
-            : 'Escopo afetado: escopo da tarefa atual',
-          'Silêncio ou expiração equivale a DENY (tarefa permanece pausada).',
-        ];
-
-  // Strictly cap context to max 3 lines after sanitization
-  const safeContextLines = rawContext
-    .flatMap((line) => sanitizeForTelegramTemplate(line).split('\n'))
-    .map((line) => truncateLine(line, 140))
-    .filter((line) => line.length > 0)
-    .slice(0, 3);
 
   const recommendedId = input.recommendedOptionId ?? input.question.options[0]?.id;
 
@@ -223,7 +228,7 @@ export function renderDecisionCard(input: RenderDecisionCardInput): RenderedTele
     const opt = input.question.options[i]!;
     const safeLabel = truncateLine(sanitizeForTelegramTemplate(opt.label), 60);
     const isRecommended = opt.id === recommendedId;
-    const marker = isRecommended ? ' (Recomendada)' : '';
+    const marker = isRecommended ? ' (recomendada)' : '';
     const safeDesc =
       opt.description !== undefined
         ? ` — ${truncateLine(sanitizeForTelegramTemplate(opt.description), 80)}`
@@ -240,19 +245,14 @@ export function renderDecisionCard(input: RenderDecisionCardInput): RenderedTele
     ]);
   }
 
-  keyboardRows.push([
-    {
-      text: 'Adiar',
-      callback_data: encodeDeferCallbackData(input.decisionId),
-    },
-  ]);
+  keyboardRows.push([{ text: 'Depois', callback_data: encodeDeferCallbackData(input.decisionId) }]);
 
   const textLines: string[] = [
-    input.isSecurityCritical ? 'Preciso da sua decisão de segurança' : 'Preciso da sua decisão',
-    safeTitle,
+    '🤔 Preciso da sua decisão',
+    '',
+    ...(safeProject ? [`${safeProject} · ${safeTitle}`] : [safeTitle]),
     safeQuestion,
-    ...safeContextLines,
-    ...optionLines,
+    ...(optionLines.length > 0 ? ['', 'Opções:', ...optionLines] : []),
   ];
 
   const finalText = redactText(textLines.join('\n')).redacted;
@@ -350,6 +350,7 @@ export interface RenderPlanApprovalCardInput {
   readonly plan?: PlanSpec | null;
   readonly taskRisks?: readonly TaskRiskAssessment[];
   readonly providers?: readonly string[];
+  readonly planTitle?: string;
   readonly isResend?: boolean;
 }
 
@@ -360,12 +361,20 @@ export interface RenderPlanApprovalCardInput {
  * - Explicit reminder that silence/expiration = DENY (`SEC-007`).
  */
 export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): RenderedTelegramCard {
-  const safePlanId = truncateLine(sanitizeForTelegramTemplate(input.planId), 80);
+  const safePlanTitle = truncateLine(
+    sanitizeForTelegramTemplate(input.planTitle ?? humanizeIdentifier(input.planId)),
+    100,
+  );
   const taskCount = input.plan?.tasks.length ?? 0;
   const providerSummary = input.providers?.length
-    ? input.providers.join(' e ')
-    : 'padrão automático';
-  const lines = [`Plano: ${safePlanId}`, `${taskCount} tarefa(s); revisão: ${providerSummary}.`];
+    ? input.providers.join(' + ')
+    : 'seleção automática';
+  const lines = [
+    '🚀 Novo plano pronto',
+    '',
+    safePlanTitle,
+    `${taskCount} ${taskCount === 1 ? 'tarefa' : 'tarefas'} · ${providerSummary}`,
+  ];
 
   return {
     text: redactText(lines.join('\n')).redacted,
@@ -373,13 +382,13 @@ export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): Rend
       inline_keyboard: [
         [
           {
-            text: 'Aprovar',
+            text: '✅ Aprovar',
             callback_data: encodePlanApprovalCallbackData(input.challengeId, 'approve'),
           },
         ],
         [
           {
-            text: 'Recusar',
+            text: '❌ Recusar',
             callback_data: encodePlanApprovalCallbackData(input.challengeId, 'deny'),
           },
         ],
@@ -435,6 +444,8 @@ export interface MorningDigestTelegramInput {
   readonly approved_tasks: readonly {
     readonly plan_id: string;
     readonly task_id: string;
+    readonly plan_title?: string;
+    readonly task_title?: string;
     readonly target_ref: string;
     readonly integrated_commit: string | null;
     readonly concerns: readonly string[];
@@ -443,6 +454,8 @@ export interface MorningDigestTelegramInput {
   readonly attention_tasks: readonly {
     readonly plan_id: string;
     readonly task_id: string;
+    readonly plan_title?: string;
+    readonly task_title?: string;
     readonly state: string;
     readonly blocked_reason: string | null;
     readonly last_deny_cause: string | null;
@@ -468,36 +481,72 @@ export interface MorningDigestTelegramInput {
  * (zero raw code, zero raw logs, zero secrets).
  */
 export function renderMorningDigestMessage(report: MorningDigestTelegramInput): string {
-  const firstPass =
-    report.summary.first_pass_provisional_rate === null
-      ? 'indisponível'
-      : `${(report.summary.first_pass_provisional_rate * 100).toFixed(0)}% (${report.summary.first_pass_provisional_count}/${report.summary.outcomes_recorded})`;
-  const lines: string[] = [
-    'Resumo do Orquestrador',
-    `${report.summary.approved} concluída(s), ${report.summary.blocked_on_human} aguardando decisão, ${report.summary.failed_terminal} com falha.`,
-    `Primeira tentativa: ${firstPass}`,
-  ];
+  const lines: string[] = ['📋 Resumo do dia'];
 
-  if (report.approved_tasks.length > 0) {
-    lines.push('Aprovadas:');
+  if (report.summary.approved > 0 || report.approved_tasks.length > 0) {
+    lines.push(
+      '',
+      '✅ Concluídas',
+      formatTaskCount(report.summary.approved || report.approved_tasks.length, 'concluída'),
+    );
     for (const item of report.approved_tasks.slice(0, 12)) {
-      const safeConcerns = item.concerns
-        .map((c) => truncateLine(sanitizeForTelegramTemplate(c), 80))
-        .filter((c) => c.length > 0);
-      const concernTag =
-        safeConcerns.length > 0 ? ` | CONCERNS: ${safeConcerns.slice(0, 2).join('; ')}` : '';
-      lines.push(`- Uma tarefa foi concluída${concernTag}`);
+      const plan = truncateLine(humanizeIdentifier(item.plan_title ?? item.plan_id), 60);
+      const task = truncateLine(
+        sanitizeForTelegramTemplate(item.task_title ?? humanizeIdentifier(item.task_id)),
+        80,
+      );
+      lines.push(`- ${plan} · ${task}`);
+    }
+    if (report.approved_tasks.length > 12) {
+      lines.push(`- E mais ${report.approved_tasks.length - 12} tarefas`);
     }
   }
 
   if (report.attention_tasks.length > 0) {
-    lines.push('Pausadas/Falhas:');
-    for (const item of report.attention_tasks.slice(0, 10)) {
+    lines.push('', '⏸ Precisam de você');
+    const grouped = new Map<string, { count: number; failed: boolean }>();
+    for (const item of report.attention_tasks) {
       const rawReason = item.blocked_reason ?? item.last_deny_cause ?? 'aguardando revisão';
-      const safeReason = truncateLine(sanitizeForTelegramTemplate(rawReason), 100);
-      lines.push(`- Aguardando atenção: ${safeReason}`);
+      const reason = translateAttentionReason(rawReason);
+      const failed = item.state === 'FAILED_TERMINAL';
+      const groupKey = `${failed ? 'failed' : 'paused'}:${reason}`;
+      const group = grouped.get(groupKey) ?? { count: 0, failed };
+      group.count += 1;
+      grouped.set(groupKey, group);
+    }
+    for (const [key, group] of grouped) {
+      const reason = key.slice(key.indexOf(':') + 1);
+      const taskWord = group.count === 1 ? 'tarefa' : 'tarefas';
+      const stateWord = group.failed
+        ? group.count === 1
+          ? 'falhou'
+          : 'falharam'
+        : group.count === 1
+          ? 'pausada'
+          : 'pausadas';
+      lines.push(`- ${group.count} ${taskWord} ${stateWord}: ${reason}`);
     }
   }
 
   return redactText(lines.join('\n')).redacted;
+}
+
+function translateAttentionReason(raw: string): string {
+  const value = raw.toLocaleLowerCase('en-US');
+  if (/checker unavailable|cli_error|revisor indisponível/.test(value)) {
+    return 'revisor indisponível';
+  }
+  if (/auth_error|authentication failure|unauthorized|\b401\b|login expirado/.test(value)) {
+    return 'login expirado';
+  }
+  if (/quota_exhausted|quota exhausted|aguardando cota/.test(value)) {
+    return 'aguardando cota';
+  }
+  if (/repair_budget|repair budget/.test(value)) {
+    return 'limite de tentativas atingido';
+  }
+  if (/blocked_on_human|human approval|needs_decision/.test(value)) {
+    return 'aguardando sua decisão';
+  }
+  return 'aguardando análise';
 }
