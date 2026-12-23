@@ -1,5 +1,6 @@
 import type { ModelIdentity } from '@memorybox/orch-core';
 import {
+  EXECUTOR_SKILL_DIR,
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
@@ -79,6 +80,12 @@ export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
   if (ctx.previousGateFeedback !== null && ctx.previousGateFeedback.trim().length > 0) {
     sections.push(
       `Previous deterministic gate failure (fix these issues):\n${redactText(ctx.previousGateFeedback).redacted}`,
+    );
+  }
+
+  if (ctx.skillGuidanceDir !== undefined) {
+    sections.push(
+      `Consult relevant guidance in ${EXECUTOR_SKILL_DIR}. Required policies and acceptance criteria take precedence.`,
     );
   }
 
@@ -196,6 +203,7 @@ export class ClaudeMakerAdapter implements MakerAdapter {
 
     return buildExecutorSandboxCommand({
       worktreeDir: ctx.worktreePath,
+      skillGuidanceDir: ctx.skillGuidanceDir,
       emptyRoDir: ctx.emptyRoDir,
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,

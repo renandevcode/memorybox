@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "pack_id": "engineering",
+  "version": "0.1.0",
+  "release_sequence": 1,
+  "scope": "corporate",
+  "compatible_agents": ["claude", "codex", "agy"],
+  "skills": [
+    {
+      "id": "engineering-conventions",
+      "path": "skills/engineering-conventions.md",
+      "sha256": "b85a9343d873b75ff21ec8d90ffda6a5f5bc86088dcaae2d32977c925d2e1979"
+    },
+    {
+      "id": "planning",
+      "path": "skills/planning.md",
+      "sha256": "4eaa25b79d66b8fa8245db61df33083f125fa9c7b66337d1ec7de5de42990c18"
+    },
+    {
+      "id": "validation-testing",
+      "path": "skills/validation-testing.md",
+      "sha256": "ef98015e7d42f8b22f7b7020155ccd39840a1399a1fbea78b68065fc626bb558"
+    }
+  ],
+  "expires_at": "2099-01-01T00:00:00Z",
+  "signing_key_id": "engineering-release",
+  "revoked_versions": []
+}

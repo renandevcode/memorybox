@@ -3,6 +3,7 @@ import type BetterSqlite3 from 'better-sqlite3';
 import {
   ApprovalChallengeSchema,
   CheckerResultSchema,
+  ContentHashSchema,
   MemoryExposureSchema,
   OutboxEventEnvelopeSchema,
   PlanSpecSchema,
@@ -157,6 +158,7 @@ export type ExecutionStatus =
 
 export interface ExecutionRecord {
   readonly execution_id: string;
+  readonly skill_pack_digests: string;
   readonly attempt_id: string;
   readonly run_id: string;
   readonly provider: string;
@@ -1669,6 +1671,7 @@ export class OrchestratorRepository {
 
   recordExecutionSpawned(input: {
     readonly executionId?: string;
+    readonly skillPackDigests?: readonly string[];
     readonly attemptId: string;
     readonly runId: string;
     readonly provider: string;
@@ -1690,8 +1693,8 @@ export class OrchestratorRepository {
         `INSERT INTO executions (
           execution_id, attempt_id, run_id, provider, model, cli_version, billing_mode,
           adapter, model_provider, model_id, quota_pool_id, identity_verified, contributed_diff,
-          status, pid, pgid, proc_start_time, stdout_path, stderr_path, started_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SPAWNED', ?, ?, ?, ?, ?, ?)`,
+          status, pid, pgid, proc_start_time, stdout_path, stderr_path, started_at, skill_pack_digests
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SPAWNED', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         executionId,
@@ -1713,6 +1716,9 @@ export class OrchestratorRepository {
         input.stdoutPath ?? null,
         input.stderrPath ?? null,
         now,
+        JSON.stringify(
+          (input.skillPackDigests ?? []).map((digest) => ContentHashSchema.parse(digest)),
+        ),
       );
     return this.db
       .prepare('SELECT * FROM executions WHERE execution_id = ?')

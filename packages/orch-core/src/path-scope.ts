@@ -1,4 +1,4 @@
-import type { AuthorizedEffect, PlanTask } from '@memorybox/contracts';
+import { SKILL_LOCK_FILENAME, type AuthorizedEffect, type PlanTask } from '@memorybox/contracts';
 
 export type FileChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed';
 
@@ -226,7 +226,14 @@ export function pathPatternsOverlap(patternA: string, patternB: string): boolean
 export function isAgentInstructionPath(filePath: string): boolean {
   const segments = filePath.split('/');
   return segments.some((segment) =>
-    ['AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', '.agents', '.claude'].includes(segment),
+    [
+      'AGENTS.md',
+      'AGENTS.override.md',
+      'CLAUDE.md',
+      '.agents',
+      '.claude',
+      SKILL_LOCK_FILENAME,
+    ].includes(segment),
   );
 }
 

@@ -97,8 +97,9 @@ export function sendNdjsonOverUds(input: {
       socket.write(`${input.payloadLine}\n`, 'utf8');
     });
 
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
       if (Buffer.byteLength(buffer, 'utf8') > MAX_RESPONSE_BYTES) {
         finish(new Error('UDS response exceeded 2 MiB framing limit'));
         return;

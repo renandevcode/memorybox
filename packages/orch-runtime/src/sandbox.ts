@@ -1,3 +1,4 @@
+import { EXECUTOR_SKILL_DIR } from './skill-packs.js';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -81,6 +82,7 @@ export const AGY_RUNTIME_HOME = '/tmp/memorybox-agy';
 export const CHECKER_REVIEW_DIR = '/tmp/memorybox-review';
 
 export interface ExecutorSandboxConfig {
+  readonly skillGuidanceDir?: string;
   readonly agyRuntime?: {
     readonly reviewSource: string;
     readonly tokenFiles: readonly { readonly source: string; readonly name: string }[];
@@ -282,6 +284,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
       '--chdir',
       config.worktreeDir,
     );
+  }
+
+  if (config.skillGuidanceDir !== undefined) {
+    args.push('--ro-bind', config.skillGuidanceDir, EXECUTOR_SKILL_DIR);
   }
 
   for (const file of config.readonlyFiles ?? []) {

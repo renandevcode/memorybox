@@ -1,3 +1,4 @@
+import { SkillPackCache } from '@memorybox/core';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { err, ok, type DaemonRequest, type DaemonResponse, type Result } from '@memorybox/core';
@@ -188,6 +189,7 @@ export class MemoryBoxDaemon {
     this.telemetryService = telemetryService;
 
     this.toolRouter = new ToolRouter({
+      skillPackCache: new SkillPackCache(path.dirname(path.resolve(this.options.dbPath)), nowFn),
       storage: storageResult.value,
       codeIndex: this.codeIndex,
       repoPaths: this.options.repoPaths,

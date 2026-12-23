@@ -1,3 +1,5 @@
+import { SkillResolveRequestSchema, SkillResolveResponseSchema } from '@memorybox/contracts';
+import { redactText } from '@memorybox/redaction';
 import type { KeyObject } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import {
@@ -26,6 +28,7 @@ import {
   SessionTaintInputSchema,
   SessionUntaintInputSchema,
   SyncRunInputSchema,
+  resolveSkills,
   TEAM_NOTIFY_DEFAULT_TTL_MS,
   TEAM_NOTIFY_MAX_TTL_MS,
   TelemetrySetInputSchema,
@@ -69,6 +72,7 @@ import {
   type ReviewQueueLifecycle,
   type ReviewRejectOutput,
   type Scope,
+  type SkillPackCache,
   type SessionStatusOutput,
   type SessionTaintOutput,
   type SessionTaintState,
@@ -92,6 +96,7 @@ import * as path from 'node:path';
 import {
   assertAgentIdentity,
   assertCanWriteScope,
+  assertHasCapability,
   assertOrchestratorMethodAllowed,
   assertProjectAllowed,
   deriveWriteOrigin,
@@ -182,6 +187,7 @@ export interface ToolRouterOptions {
   readonly taintTracker?: SessionTaintTracker;
   readonly handoffMetadataProvider?: HandoffMetadataProvider;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
+  readonly skillPackCache?: SkillPackCache;
   readonly corporateCache?: CorporateCache;
   readonly leaseGuard?: LeaseGuard;
   readonly syncClient?: SyncClient;
@@ -206,6 +212,7 @@ export class ToolRouter {
   private readonly taintTracker: SessionTaintTracker;
   private readonly passiveHandoffEngine: PassiveHandoffEngine;
   private readonly contextCompiler: ContextCompiler;
+  private readonly skillPackCache?: SkillPackCache;
   private readonly corporateCache?: CorporateCache;
   private readonly leaseGuard: LeaseGuard;
   private readonly syncClient?: SyncClient;
@@ -230,6 +237,7 @@ export class ToolRouter {
     this.now = options.now ?? (() => new Date());
     this.clockMs = options.clockMs;
     this.taintTracker = options.taintTracker ?? new SessionTaintTracker();
+    this.skillPackCache = options.skillPackCache;
     this.corporateCache = options.corporateCache;
     if (options.hubPublicKeyPem !== undefined && options.hubPublicKeyPem !== null) {
       let parsedKey: KeyObject | null = null;
@@ -389,6 +397,8 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() =>
           handleNotesCapture(this.getV2Context(), session, params),
         );
+      case 'skills.resolve':
+        return this.handleSkillsResolve(session, params);
       case 'context.compile':
         return handleContextCompile(
           {
@@ -404,6 +414,37 @@ export class ToolRouter {
           session,
           params,
         );
+    }
+  }
+
+  private async handleSkillsResolve(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<unknown, DaemonError>> {
+    if (session.client_kind !== 'orchestrator') {
+      return err(new DaemonError('FORBIDDEN', 'Skill resolution requires an Orchestrator session'));
+    }
+    const capability = assertHasCapability(session, 'context:compile');
+    if (!capability.ok) return capability;
+    const request = SkillResolveRequestSchema.safeParse(params);
+    if (!request.success)
+      return err(new DaemonError('INVALID_REQUEST', 'Invalid Skill Pack lock or agent'));
+    try {
+      if (this.skillPackCache === undefined) throw new Error('Skill Pack cache unavailable');
+      const packs = await this.skillPackCache.selected(request.data.lock);
+      const skills = Array.from(resolveSkills(packs, request.data.agent), ([id, [winner]]) => ({
+        id,
+        pack: winner!.pack,
+        text: winner!.text,
+      }));
+      return ok(SkillResolveResponseSchema.parse({ skills }));
+    } catch (error) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          redactText(error instanceof Error ? error.message : String(error)).redacted,
+        ),
+      );
     }
   }
 

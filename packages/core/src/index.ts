@@ -533,3 +533,20 @@ export {
   type WorkLinkInput,
   type WorkLinkOutput,
 } from './schemas/index.js';
+
+export {
+  SKILL_LOCK_FILENAME,
+  SKILL_SCOPE_ORDER,
+  SkillAgentSchema,
+  SkillIdentifierSchema,
+  SkillLockSchema,
+  SkillPackManifestSchema,
+} from '@memorybox/contracts';
+export {
+  SkillPackCache,
+  readSkillJson,
+  resolveSkills,
+  skillSigningPayload,
+  validateSkillText,
+  type SkillPackBundle,
+} from './skill-packs.js';

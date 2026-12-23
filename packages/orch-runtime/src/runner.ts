@@ -73,6 +73,11 @@ import {
   runShadowConsultation,
   type ShadowArchitectPort,
 } from './shadow-resolver.js';
+import {
+  prepareSkillGuidance,
+  releaseSkillGuidance,
+  type PreparedSkillGuidance,
+} from './skill-packs.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
 
@@ -116,6 +121,7 @@ export interface MakerInvocationContext {
   readonly emptyRoDir: string;
   readonly baseSha: string;
   readonly compiledBriefing?: string;
+  readonly skillGuidanceDir?: string;
   readonly snapshotId?: string;
   readonly previousGateFeedback: string | null;
   readonly previousDecisionFeedback: string | null;
@@ -183,6 +189,8 @@ export interface CheckerInvocationContext {
   readonly emptyRoDir: string;
   readonly baseSha: string;
   readonly compiledBriefing?: string;
+  readonly skillGuidanceDir?: string;
+  readonly validationGuidance?: string;
   readonly snapshotId?: string;
   readonly changes: readonly WorktreeFileChange[];
   readonly diffRedacted: string;
@@ -791,6 +799,31 @@ export class OrchestratorRunner {
     return processedRuns;
   }
 
+  private prepareExecutionSkills(plan: PlanSpec, adapter: string, executionId: string) {
+    return prepareSkillGuidance({
+      plan,
+      adapter,
+      contextClient: this.contextClient,
+      directory: path.join(this.orchestratorHome, 'skill-mounts', executionId),
+    });
+  }
+
+  private blockOnSkillError(runId: string, fencingToken: number, error: unknown): TaskRunRecord {
+    this.repo.releaseLease(runId, fencingToken);
+    return this.repo.transitionTaskRun({
+      runId,
+      toState: 'BLOCKED_ON_HUMAN',
+      expectedFencingToken: fencingToken,
+      eventType: 'skills.resolution_blocked',
+      updates: {
+        blocked_reason: redactText(
+          'Skill Pack verification failed: ' +
+            (error instanceof Error ? error.message : String(error)),
+        ).redacted,
+      },
+    });
+  }
+
   private async runMaker(input: {
     readonly runId: string;
     readonly plan: PlanSpec;
@@ -889,6 +922,17 @@ export class OrchestratorRunner {
     }
 
     // 3. EXECUTING (Maker)
+    let skillGuidance: PreparedSkillGuidance | undefined;
+    try {
+      skillGuidance = await this.prepareExecutionSkills(
+        plan,
+        this.maker.modelIdentity.adapter,
+        plannedMakerExecutionId,
+      );
+    } catch (error) {
+      return this.blockOnSkillError(runId, fencingToken, error);
+    }
+
     const attempt = this.repo.createAttempt({
       runId,
       role: 'maker',
@@ -949,47 +993,52 @@ export class OrchestratorRunner {
     );
 
     let spawnedExecutionId: string | null = null;
-    const makerResult = await this.maker.execute({
-      orchestratorHome: this.orchestratorHome,
-      plan,
-      task,
-      runId,
-      attemptId: attempt.attempt_id,
-      attemptNumber: attempt.attempt_number,
-      worktreePath,
-      artifactDir: attemptArtifactDir,
-      emptyRoDir,
-      baseSha: effectiveBaseSha,
-      ...(compiledMakerContext !== null
-        ? {
-            compiledBriefing: compiledMakerContext.briefing,
-            snapshotId: compiledMakerContext.snapshot_id,
-          }
-        : {}),
-      previousGateFeedback: claimedRun.last_gate_feedback,
-      previousDecisionFeedback: claimedRun.last_decision_feedback,
-      wallTimeoutMs: budgets.max_wall_ms,
-      idleTimeoutMs: budgets.max_idle_ms,
-      supervisor: this.supervisor,
-      onSpawned: (identity) => {
-        const rec = this.repo.recordExecutionSpawned({
-          executionId: plannedMakerExecutionId,
-          attemptId: attempt.attempt_id,
-          runId,
-          provider: this.maker.provider,
-          modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
-          billingMode: this.maker.billingMode,
-          pid: identity.pid,
-          pgid: identity.pgid,
-          procStartTime: identity.procStartTime,
-        });
-        spawnedExecutionId = rec.execution_id;
-      },
-    });
+    const makerResult = await this.maker
+      .execute({
+        orchestratorHome: this.orchestratorHome,
+        plan,
+        task,
+        runId,
+        attemptId: attempt.attempt_id,
+        attemptNumber: attempt.attempt_number,
+        worktreePath,
+        artifactDir: attemptArtifactDir,
+        emptyRoDir,
+        baseSha: effectiveBaseSha,
+        skillGuidanceDir: skillGuidance?.directory,
+        ...(compiledMakerContext !== null
+          ? {
+              compiledBriefing: compiledMakerContext.briefing,
+              snapshotId: compiledMakerContext.snapshot_id,
+            }
+          : {}),
+        previousGateFeedback: claimedRun.last_gate_feedback,
+        previousDecisionFeedback: claimedRun.last_decision_feedback,
+        wallTimeoutMs: budgets.max_wall_ms,
+        idleTimeoutMs: budgets.max_idle_ms,
+        supervisor: this.supervisor,
+        onSpawned: (identity) => {
+          const rec = this.repo.recordExecutionSpawned({
+            executionId: plannedMakerExecutionId,
+            skillPackDigests: skillGuidance?.digests,
+            attemptId: attempt.attempt_id,
+            runId,
+            provider: this.maker.provider,
+            modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
+            billingMode: this.maker.billingMode,
+            pid: identity.pid,
+            pgid: identity.pgid,
+            procStartTime: identity.procStartTime,
+          });
+          spawnedExecutionId = rec.execution_id;
+        },
+      })
+      .finally(() => releaseSkillGuidance(skillGuidance));
 
     if (spawnedExecutionId === null) {
       const rec = this.repo.recordExecutionSpawned({
         executionId: plannedMakerExecutionId,
+        skillPackDigests: skillGuidance?.digests,
         attemptId: attempt.attempt_id,
         runId,
         provider: this.maker.provider,
@@ -1480,6 +1529,23 @@ export class OrchestratorRunner {
       }
     }
 
+    let skillGuidance: PreparedSkillGuidance | undefined;
+    try {
+      skillGuidance = await this.prepareExecutionSkills(
+        plan,
+        checker.modelIdentity.adapter,
+        plannedCheckerExecutionId,
+      );
+    } catch (error) {
+      this.repo.finishAttempt({
+        attemptId: attempt.attempt_id,
+        status: 'COMPLETED',
+        diffHash: gateResult.diffHash,
+        countedAgainstRepair: false,
+      });
+      return this.blockOnSkillError(runId, fencingToken, error);
+    }
+
     const preReviewRun = this.repo.getTaskRun(runId)!;
     const checkerAttempt = this.repo.createAttempt({
       runId,
@@ -1554,6 +1620,8 @@ export class OrchestratorRunner {
         artifactDir: checkerArtifactDir,
         emptyRoDir,
         baseSha: effectiveBaseSha,
+        skillGuidanceDir: skillGuidance?.directory,
+        validationGuidance: skillGuidance?.validationGuidance,
         ...(compiledCheckerContext !== null
           ? {
               compiledBriefing: compiledCheckerContext.briefing,
@@ -1569,6 +1637,7 @@ export class OrchestratorRunner {
         onSpawned: (identity) => {
           const rec = this.repo.recordExecutionSpawned({
             executionId: plannedCheckerExecutionId,
+            skillPackDigests: skillGuidance?.digests,
             attemptId: checkerAttempt.attempt_id,
             runId,
             provider: checker.provider,
@@ -1581,6 +1650,7 @@ export class OrchestratorRunner {
           checkerExecutionId = rec.execution_id;
         },
       })
+      .finally(() => releaseSkillGuidance(skillGuidance))
       .catch((error: unknown): CheckerInvocationResult => {
         if (!(error instanceof SandboxUnavailableError)) throw error;
         return {
@@ -1602,6 +1672,7 @@ export class OrchestratorRunner {
     if (checkerExecutionId === null) {
       const rec = this.repo.recordExecutionSpawned({
         executionId: plannedCheckerExecutionId,
+        skillPackDigests: skillGuidance?.digests,
         attemptId: checkerAttempt.attempt_id,
         runId,
         provider: checker.provider,

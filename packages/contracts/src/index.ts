@@ -195,3 +195,22 @@ export {
   type MemoryExposureMode,
   type VerifiedOutcome,
 } from './outcomes.js';
+
+export {
+  SKILL_LOCK_FILENAME,
+  SKILL_SCOPE_ORDER,
+  SKILL_TEXT_MAX_BYTES,
+  SkillAgentSchema,
+  SkillIdentifierSchema,
+  SkillLockSchema,
+  SkillPackManifestSchema,
+  SkillPackPinSchema,
+  SkillResolveRequestSchema,
+  SkillResolveResponseSchema,
+  SkillScopeSchema,
+  type SkillAgent,
+  type SkillLock,
+  type SkillPackManifest,
+  type SkillPackPin,
+  type SkillResolveResponse,
+} from './skill-pack.js';

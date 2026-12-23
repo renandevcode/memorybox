@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
+import { SkillPackCache } from '@memorybox/core';
 import type { ClientKind, LeaseStatusSummary } from '@memorybox/core';
 import { loadSyncConfig, loadTelemetryConfig } from '@memorybox/daemon';
 import {
@@ -31,6 +32,7 @@ import {
 } from '../setup/index.js';
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from '../types.js';
 import { resolveCliToken } from '../uds-client.js';
+import { loadProjectSkillLock, safeSkillError } from './skills.js';
 
 const DOCTOR_HELP = `Usage: mb doctor [options]
 
@@ -794,6 +796,29 @@ export async function runDoctorCommand(args: readonly string[], io: CliIo): Prom
         keystore_backend: keystoreBackend,
         leases: leaseSummaries,
       },
+    });
+  }
+
+  try {
+    const cache = new SkillPackCache(daemonPaths.baseDir);
+    const installed = await cache.selected();
+    const lock = await loadProjectSkillLock(io.cwd);
+    if (lock !== undefined) await cache.selected(lock);
+    checks.push({
+      id: 'skill_packs',
+      label: 'Skill Pack integrity',
+      status: 'pass',
+      message:
+        installed.length === 0
+          ? 'No installed packs'
+          : `Verified ${installed.length} active pack(s)`,
+    });
+  } catch (error) {
+    checks.push({
+      id: 'skill_packs',
+      label: 'Skill Pack integrity',
+      status: 'fail',
+      message: safeSkillError(error),
     });
   }
 

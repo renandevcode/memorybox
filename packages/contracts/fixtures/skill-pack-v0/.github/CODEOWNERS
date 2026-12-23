@@ -1,0 +1,3 @@
+# Replace these example owners with your publishing team's reviewers.
+/pack/ @your-org/skill-pack-maintainers
+/.github/CODEOWNERS @your-org/skill-pack-maintainers

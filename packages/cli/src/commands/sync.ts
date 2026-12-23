@@ -1,3 +1,4 @@
+import { safeSkillError, syncSkillPacks } from './skills.js';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import type { SyncRunOutput } from '@memorybox/core';
@@ -14,6 +15,9 @@ renews the Ed25519 7-day offline lease. On 403 LEASE_REVOKED / UNAUTHORIZED_REVO
 immediately purges the tenant DEK and corporate cache while preserving the personal vault.
 
 Options:
+      --skills-only             Verify the offline Skill Pack cache or install --skills-source
+      --skills-source <git>     Install a signed release from a local or HTTPS Git repository
+      --skills-ref <branch/tag> Select a Git branch or tag (default: remote HEAD)
       --tenant-id <id>          Corporate tenant_id override (default: session / env / sync.json)
       --hub-url <url>           Sync Hub base URL override (https:// or loopback http://)
       --hub-token-file <file>   0600 file containing Sync Hub session Bearer JWT
@@ -69,6 +73,9 @@ export async function runSyncCommand(args: readonly string[], io: CliIo): Promis
       strict: true,
       allowPositionals: false,
       options: {
+        'skills-only': { type: 'boolean' },
+        'skills-source': { type: 'string' },
+        'skills-ref': { type: 'string' },
         'tenant-id': { type: 'string' },
         'hub-url': { type: 'string' },
         'hub-token-file': { type: 'string' },
@@ -115,6 +122,37 @@ export async function runSyncCommand(args: readonly string[], io: CliIo): Promis
   }
 
   const defaults = resolveDaemonPaths(io, { baseDirFlag });
+  const skillsOnly = values['skills-only'] === true;
+  const skillSource =
+    typeof values['skills-source'] === 'string' ? values['skills-source'] : undefined;
+  const skillRef = typeof values['skills-ref'] === 'string' ? values['skills-ref'] : undefined;
+  if (skillRef !== undefined && skillSource === undefined) {
+    return emitError(io, jsonOutput, 'INVALID_REQUEST', '--skills-ref requires --skills-source');
+  }
+  let skillPacks;
+  if (skillsOnly || skillSource !== undefined) {
+    if (io.env['MEMORYBOX_ROLE'] === 'executor') {
+      return emitError(io, jsonOutput, 'FORBIDDEN', 'Skill Pack sync is unavailable to executors');
+    }
+    try {
+      skillPacks = await syncSkillPacks({
+        source: skillSource,
+        ref: skillRef,
+        baseDir: defaults.baseDir,
+        io,
+      });
+    } catch (error) {
+      return emitError(io, jsonOutput, 'SKILL_PACK_INVALID', safeSkillError(error));
+    }
+    if (skillsOnly) {
+      io.stdout(
+        jsonOutput
+          ? JSON.stringify({ ok: true, skill_packs: skillPacks }) + '\n'
+          : 'Verified Skill Packs: ' + skillPacks.length + '\n',
+      );
+      return EXIT_OK;
+    }
+  }
   const socketPath =
     socketFlag !== undefined ? path.resolve(io.cwd, socketFlag) : defaults.socketPath;
 
@@ -172,6 +210,7 @@ export async function runSyncCommand(args: readonly string[], io: CliIo): Promis
         {
           ok: report.status === 'synced',
           report,
+          ...(skillPacks === undefined ? {} : { skill_packs: skillPacks }),
         },
         null,
         2,
@@ -179,6 +218,7 @@ export async function runSyncCommand(args: readonly string[], io: CliIo): Promis
     );
   } else {
     io.stdout(formatHumanSyncOutput(report));
+    if (skillPacks !== undefined) io.stdout('Verified Skill Packs: ' + skillPacks.length + '\n');
   }
 
   return report.status === 'synced' ? EXIT_OK : EXIT_FAILURE;

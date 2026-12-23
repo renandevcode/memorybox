@@ -168,12 +168,14 @@ export class AgyCheckerAdapter implements CheckerAdapter {
     maskDirs: readonly string[],
     patch?: string,
     tokenFiles?: Awaited<ReturnType<AgyCheckerAdapter['credentials']>>,
+    skillGuidanceDir?: string,
   ) {
     const probe = (this.options.probeBwrap ?? probeBwrapAvailability)(this.options.bwrapBinary);
     if (!probe.available)
       throw new SandboxUnavailableError(probe.reason ?? 'bwrap required for agy');
     return buildExecutorSandboxCommand({
       worktreeDir: root,
+      skillGuidanceDir,
       emptyRoDir,
       worktreeReadOnly: true,
       bwrapBinary: this.options.bwrapBinary,
@@ -310,6 +312,7 @@ export class AgyCheckerAdapter implements CheckerAdapter {
         ],
         patch,
         tokenFiles,
+        ctx.skillGuidanceDir,
       );
       const run = await ctx.supervisor.run({
         executable: sandbox.executable,

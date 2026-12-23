@@ -7,7 +7,9 @@ import { PlanSpecSchema, type PlanSpec } from '@memorybox/contracts';
 import { AgyCheckerAdapter, CodexCheckerAdapter } from '@memorybox/orch-adapters';
 import { generateUlid, type WorktreeFileChange } from '@memorybox/orch-core';
 import {
+  ContextCompilerClient,
   ProcessSupervisor,
+  prepareSkillGuidance,
   resolveSandboxEmptyDir,
   runGit,
   type CheckerExecutor,
@@ -76,7 +78,11 @@ function snapshot(value: unknown): { readonly snapshotId?: string; readonly brie
   return { briefing: '' };
 }
 
-async function reviewOne(input: { readonly run: ReplayRun; readonly checker: CheckerExecutor }) {
+async function reviewOne(input: {
+  readonly run: ReplayRun;
+  readonly checker: CheckerExecutor;
+  readonly skillClient?: ContextCompilerClient;
+}) {
   if (
     !input.run.repo_path ||
     !input.run.task_id ||
@@ -130,8 +136,29 @@ async function reviewOne(input: { readonly run: ReplayRun; readonly checker: Che
       ).stdout,
     );
     const context = snapshot(input.run.context_snapshot);
+    const acceptance = input.run.acceptance.map(({ id, evidence }) => `- [${id}] ${evidence}`);
+    const briefing =
+      acceptance.length === 0
+        ? context.briefing
+        : redactText([context.briefing, 'Frozen acceptance criteria', ...acceptance].join('\n'))
+            .redacted;
+    const frozenPlan = { ...plan, repo_path: repoPath };
+    const skills =
+      input.skillClient === undefined
+        ? undefined
+        : await prepareSkillGuidance({
+            plan: frozenPlan,
+            adapter: input.checker.modelIdentity.adapter,
+            contextClient: input.skillClient,
+            directory: path.join(root, 'skill-guidance'),
+          });
+    if (input.skillClient !== undefined && skills === undefined) {
+      throw new Error('Replay requires an eligible Skill Pack pinned in the frozen base commit');
+    }
     const result = await input.checker.review({
-      plan: { ...plan, repo_path: repoPath },
+      plan: frozenPlan,
+      skillGuidanceDir: skills?.directory,
+      validationGuidance: skills?.validationGuidance,
       task,
       runId: input.run.run_id,
       attemptId: `replay_${generateUlid()}`,
@@ -139,7 +166,7 @@ async function reviewOne(input: { readonly run: ReplayRun; readonly checker: Che
       artifactDir,
       emptyRoDir: resolveSandboxEmptyDir(root),
       baseSha: input.run.base_commit,
-      compiledBriefing: context.briefing,
+      compiledBriefing: briefing,
       snapshotId: context.snapshotId,
       changes,
       diffRedacted: diff,
@@ -160,6 +187,7 @@ async function reviewOne(input: { readonly run: ReplayRun; readonly checker: Che
         : null,
       summary: redactText(result.summary).redacted,
       duration_ms: result.durationMs,
+      skill_pack_digests: skills?.digests ?? [],
       input_tokens: result.inputTokens,
       output_tokens: result.outputTokens,
     };
@@ -196,6 +224,7 @@ export async function runOrchEvalCommand(
         'base-commit': { type: 'string' },
         output: { type: 'string' },
         checker: { type: 'string' },
+        'with-skills': { type: 'boolean' },
       },
       strict: true,
     });
@@ -296,6 +325,16 @@ export async function runOrchEvalCommand(
     const checkerName = values.checker ?? 'auto';
     if (checkerName !== 'auto' && checkerName !== 'codex' && checkerName !== 'agy')
       throw new Error('Checker must be auto, codex, or agy');
+    const contextToken = values['with-skills'] ? process.env['ORCH_CONTEXT_TOKEN'] : undefined;
+    if (values['with-skills'] && !contextToken) {
+      throw new Error('Replay with Skill Packs requires ORCH_CONTEXT_TOKEN');
+    }
+    const skillClient = contextToken
+      ? new ContextCompilerClient({
+          token: contextToken,
+          socketPath: process.env['MEMORYBOX_SOCKET_PATH'],
+        })
+      : undefined;
     const checkerNames: readonly ('codex' | 'agy')[] =
       checkerName === 'auto' ? ['codex', 'agy'] : [checkerName];
     const checkers = checkerNames.map(createChecker);
@@ -306,7 +345,7 @@ export async function runOrchEvalCommand(
       let tokens = 0;
       for (const checker of checkers) {
         try {
-          const result = await reviewOne({ run, checker });
+          const result = await reviewOne({ run, checker, skillClient });
           checkerResults.push(result);
           tokens += result.input_tokens + result.output_tokens;
           if (result.verdict && result.verdict !== 'UNAVAILABLE') {

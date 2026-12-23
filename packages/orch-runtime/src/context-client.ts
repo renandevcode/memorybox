@@ -2,12 +2,17 @@ import * as crypto from 'node:crypto';
 import {
   PrepareContextRequestSchema,
   PrepareContextResponseSchema,
+  SkillResolveRequestSchema,
+  SkillResolveResponseSchema,
+  type SkillAgent,
+  type SkillLock,
   type PlanSpec,
   type PlanTask,
   type PrepareContextRequest,
   type PrepareContextResponse,
   type UdsOrchestratorCapability,
 } from '@memorybox/contracts';
+import type { ResolveSkillsPort } from './skill-packs.js';
 import { generateUlid } from '@memorybox/orch-core';
 import { redactText } from '@memorybox/redaction';
 import {
@@ -26,6 +31,7 @@ export interface ContextCompileFallbackInput {
 }
 
 export interface ContextCompilerPort {
+  readonly resolveSkills?: ResolveSkillsPort;
   compile(
     request: PrepareContextRequest,
     fallback: ContextCompileFallbackInput,
@@ -121,6 +127,29 @@ export class ContextCompilerClient implements ContextCompilerPort {
       'context:compile',
     );
     this.transportTimeoutMs = Math.max(200, Math.floor(options.transportTimeoutMs ?? 1_500));
+  }
+
+  async resolveSkills(lock: SkillLock, agent: SkillAgent) {
+    const id = generateUlid();
+    const response = await sendNdjsonOverUds({
+      socketPath: this.socketPath,
+      timeoutMs: this.transportTimeoutMs,
+      payloadLine: JSON.stringify({
+        id,
+        token: this.token,
+        method: 'skills.resolve',
+        params: SkillResolveRequestSchema.parse({ lock, agent }),
+      }),
+    });
+    const parsed = JSON.parse(response) as UdsJsonResponse;
+    if (parsed.id !== id || parsed.ok !== true) {
+      throw new Error(
+        typeof parsed.error?.message === 'string'
+          ? redactText(parsed.error.message).redacted
+          : 'Memory Box skill resolution failed',
+      );
+    }
+    return SkillResolveResponseSchema.parse(parsed.result);
   }
 
   async compile(

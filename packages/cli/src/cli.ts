@@ -14,6 +14,7 @@ import { runReceiptsCommand } from './commands/receipts.js';
 import { runReindexCommand } from './commands/reindex.js';
 import { runApproveCommand, runRejectCommand, runReviewCommand } from './commands/review.js';
 import { runSessionCommand } from './commands/session.js';
+import { runSkillsCommand } from './commands/skills.js';
 import { runSpecCommand } from './commands/spec.js';
 import { runSummaryCommand } from './commands/summary.js';
 import { runSyncCommand } from './commands/sync.js';
@@ -52,6 +53,7 @@ Commands:
   spec       Check blackboard integrity and acceptance evidence (check <id>)
   eval       Replay frozen historical runs and compare checker quality/cost (replay | compare)
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
+  skills     Explain verified Skill Pack guidance or pin releases for the project
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
 
 Global Options:
@@ -137,6 +139,8 @@ export async function runCli(
       return runSessionCommand(rest, io);
     case 'spec':
       return runSpecCommand(rest, io);
+    case 'skills':
+      return runSkillsCommand(rest, io);
     case 'sync':
       return runSyncCommand(rest, io);
     case 'reindex':

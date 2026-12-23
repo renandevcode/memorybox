@@ -12,6 +12,7 @@ import {
 } from '@memorybox/orch-persistence';
 import {
   OrchestratorRunner,
+  ContextCompilerClient,
   acquireDaemonLock,
   daemonStatus,
   PlanSubmissionService,
@@ -672,7 +673,16 @@ export async function runOrchCli(
           parsed.flags,
           options.checkerOverride,
         );
+        const contextToken = process.env['ORCH_CONTEXT_TOKEN'];
         const runner = new OrchestratorRunner({
+          ...(contextToken
+            ? {
+                contextClient: new ContextCompilerClient({
+                  token: contextToken,
+                  socketPath: process.env['MEMORYBOX_SOCKET_PATH'],
+                }),
+              }
+            : {}),
           repo,
           orchestratorHome,
           maker,

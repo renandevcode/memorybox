@@ -822,6 +822,7 @@ export const DAEMON_METHODS = [
   'work.checkpoint',
   'notes.capture',
   'context.compile',
+  'skills.resolve',
 ] as const;
 export const DaemonMethodSchema = z.enum(DAEMON_METHODS);
 export type DaemonMethod = z.infer<typeof DaemonMethodSchema>;

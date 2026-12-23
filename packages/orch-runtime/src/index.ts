@@ -154,3 +154,5 @@ export * from './checker-pool.js';
 export { CouncilService, type CouncilModel, type CouncilRunResult } from './council.js';
 
 export * from './daemon-lock.js';
+
+export { EXECUTOR_SKILL_DIR, prepareSkillGuidance } from './skill-packs.js';

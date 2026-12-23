@@ -70,6 +70,7 @@ export async function runEvalCommand(
         baseline: { type: 'string' },
         candidate: { type: 'string' },
         checker: { type: 'string' },
+        'with-skills': { type: 'boolean' },
         corpus: { type: 'string' },
         repo: { type: 'string' },
         'base-commit': { type: 'string' },
@@ -95,7 +96,7 @@ export async function runEvalCommand(
       if (!['auto', 'codex', 'agy'].includes(checker))
         throw new Error('Checker must be auto, codex, or agy');
       let artifact: ReplayArtifact;
-      if (source && !values.checker) {
+      if (source && !values.checker && !values['with-skills']) {
         artifact = {
           ...source,
           source_digest: digest(source),
@@ -127,6 +128,13 @@ export async function runEvalCommand(
           LANG: io.env['LANG'] ?? 'C.UTF-8',
         };
         const replayArgs = ['eval', 'replay'];
+        if (values['with-skills']) {
+          const token = io.env['ORCH_CONTEXT_TOKEN'];
+          if (token !== undefined) safeEnv['ORCH_CONTEXT_TOKEN'] = token;
+          const socket = io.env['MEMORYBOX_SOCKET_PATH'];
+          if (socket !== undefined) safeEnv['MEMORYBOX_SOCKET_PATH'] = socket;
+          replayArgs.push('--with-skills');
+        }
         if (inputPath) replayArgs.push('--input', inputPath);
         if (corpusPath && values.repo)
           replayArgs.push('--corpus', corpusPath, '--repo', path.resolve(io.cwd, values.repo));
@@ -142,7 +150,10 @@ export async function runEvalCommand(
       }
       io.stdout(
         JSON.stringify({
-          status: values.checker || values.corpus ? 'candidate-recorded' : 'replayed',
+          status:
+            values.checker || values.corpus || values['with-skills']
+              ? 'candidate-recorded'
+              : 'replayed',
           runs: artifact.runs.length,
           output: values.output,
           preserved: [

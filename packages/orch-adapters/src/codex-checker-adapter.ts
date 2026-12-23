@@ -113,6 +113,12 @@ export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext, includeDi
     ].join('\n'),
   );
 
+  if (ctx.validationGuidance !== undefined) {
+    sections.push(
+      `Optional validation guidance. Required policies and acceptance criteria take precedence.\n${ctx.validationGuidance}`,
+    );
+  }
+
   return redactText(sections.join('\n\n')).redacted;
 }
 
@@ -263,6 +269,7 @@ export class CodexCheckerAdapter implements CheckerAdapter {
 
     return buildExecutorSandboxCommand({
       worktreeDir: ctx.worktreePath,
+      skillGuidanceDir: ctx.skillGuidanceDir,
       emptyRoDir: ctx.emptyRoDir,
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,

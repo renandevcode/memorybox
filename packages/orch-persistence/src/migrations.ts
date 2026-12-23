@@ -625,6 +625,20 @@ CREATE TABLE council_resolutions (
 );
 `;
 
+const MIGRATION_012_SQL = `
+ALTER TABLE executions ADD COLUMN skill_pack_digests TEXT NOT NULL DEFAULT '[]'
+  CHECK (json_valid(skill_pack_digests) AND json_type(skill_pack_digests) = 'array');
+DROP VIEW attempt_receipts;
+CREATE VIEW attempt_receipts AS
+SELECT a.attempt_id, a.run_id, e.execution_id, a.role, e.adapter, e.model_provider,
+       e.model_id, e.quota_pool_id, e.gate_first_pass, e.repair_count,
+       e.input_tokens AS tokens_in, e.output_tokens AS tokens_out,
+       e.duration_ms AS wall_ms, e.capacity_wait_ms, e.failover_count,
+       COALESCE(e.invocation_outcome, e.status) AS outcome, e.skill_pack_digests
+FROM attempts a JOIN executions e ON e.attempt_id = a.attempt_id
+WHERE e.adapter IS NOT NULL;
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -662,6 +676,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   { version: 9, name: '009_blackboard_snapshots_and_acceptance', sql: MIGRATION_009_SQL },
   { version: 10, name: '010_council_sessions', sql: MIGRATION_010_SQL },
   { version: 11, name: '011_council_resolutions', sql: MIGRATION_011_SQL },
+  { version: 12, name: '012_skill_pack_receipts', sql: MIGRATION_012_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {
