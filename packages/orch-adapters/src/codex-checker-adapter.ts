@@ -128,7 +128,7 @@ export function buildCodexCheckerPrompt(ctx: CheckerInvocationContext, includeDi
 export function buildCodexCheckerArgv(
   worktreePath: string,
   prompt: string,
-  options?: Pick<CodexCheckerAdapterOptions, 'model'>,
+  options?: Pick<CodexCheckerAdapterOptions, 'model'> & { readonly maker?: boolean },
 ): readonly string[] {
   const argv: string[] = [
     'exec',
@@ -136,7 +136,7 @@ export function buildCodexCheckerArgv(
     '--ignore-rules',
     '--ephemeral',
     '-s',
-    'read-only',
+    options?.maker ? 'workspace-write' : 'read-only',
     '--skip-git-repo-check',
     '--json',
     '-c',

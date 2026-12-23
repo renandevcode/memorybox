@@ -12,7 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:sandbox": "REQUIRE_SANDBOX_TESTS=1 vitest run tests/spikes/sandbox-isolation.test.ts tests/spikes/sandbox-orchestrator-home.test.ts",
+    "test:sandbox": "REQUIRE_SANDBOX_TESTS=1 vitest run tests/spikes/sandbox-isolation.test.ts tests/spikes/sandbox-orchestrator-home.test.ts tests/spikes/sandbox-parallel-worktrees.test.ts",
     "test:recovery": "vitest run tests/recovery/orchestrator-recovery.test.ts",
     "test:sync-hub:pg": "REQUIRE_POSTGRES_TESTS=1 vitest run packages/sync-hub/tests/postgres.integration.test.ts",
     "test:rls": "vitest run --config vitest.rls.config.ts",

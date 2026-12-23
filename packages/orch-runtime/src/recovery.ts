@@ -5,6 +5,7 @@ import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import {
   preserveWorktreeArtifacts,
   resolveRefSha,
+  withRepositoryIntegrationLock,
   type PreservedWorktreeManifest,
 } from './git-worktree.js';
 import { terminateProcessGroup } from './proc-identity.js';
@@ -127,94 +128,96 @@ export async function recoverOrchestratorState(
     let reconciledIntentOutcome: RecoveredRunReport['reconciledIntentOutcome'] = null;
 
     if (openIntents.length > 0 && plan !== null) {
-      // Inspect the latest open intent
-      const intent = openIntents[openIntents.length - 1]!;
-      reconciledIntentId = intent.integration_id;
-      const actualRefSha = await resolveRefSha(plan.repo_path, intent.target_ref);
+      await withRepositoryIntegrationLock(plan.repo_path, async () => {
+        // Inspect the latest open intent
+        const intent = openIntents[openIntents.length - 1]!;
+        reconciledIntentId = intent.integration_id;
+        const actualRefSha = await resolveRefSha(plan.repo_path, intent.target_ref);
 
-      if (actualRefSha === intent.candidate_commit) {
-        // Git update-ref already succeeded before the crash -> confirm APPROVED without duplicate commit!
-        const stream = `run:${recoveringRun.run_id}`;
-        const seq = repo.peekNextStreamSeq(stream);
-        const outboxEnvelope: OutboxEventEnvelope = {
-          schema_version: 1,
-          event_id: generateUlid(),
-          source_id: sourceId,
-          stream,
-          seq,
-          epoch: null,
-          occurred_at: new Date().toISOString(),
-          fencing_token: intent.fencing_token,
-          provenance: {
-            origin: 'system',
-            integrity: 'verified',
-            taint: 'clean',
-            review: 'unreviewed',
-            channel: 'uds_orchestrator',
-          },
-          event_type: 'integration.finished',
-          payload: {
-            integration_id: intent.integration_id,
-            expected_head: intent.expected_head,
-            candidate_commit: intent.candidate_commit,
-            target_ref: intent.target_ref,
-            status: 'integrated',
-          },
-        };
-        repo.commitIntegrationAndApprove({
-          integrationId: intent.integration_id,
-          runId: recoveringRun.run_id,
-          candidateCommit: intent.candidate_commit,
-          outboxEnvelope,
-        });
-        reconciledIntentOutcome = 'COMMITTED';
-        finalState = 'APPROVED';
-      } else {
-        const refUnchanged =
-          (intent.ref_existed === 0 && actualRefSha === null) ||
-          (intent.ref_existed === 1 && actualRefSha === intent.expected_head);
-
-        if (refUnchanged) {
-          repo.updateIntegrationIntentStatus({
-            integrationId: intent.integration_id,
-            status: 'ABORTED',
-            errorDetail: 'Crash occurred before git update-ref; safe to retry integration',
-          });
-          reconciledIntentOutcome = 'ABORTED';
-          // Fall through to requeue without consuming repair_budget
-        } else {
-          repo.updateIntegrationIntentStatus({
-            integrationId: intent.integration_id,
-            status: 'CONFLICT',
-            errorDetail: `Target ref "${intent.target_ref}" diverged: expected ${intent.ref_existed === 1 ? intent.expected_head : '<absent>'}, actual ${actualRefSha ?? '<absent>'}`,
-          });
-          repo.transitionTaskRun({
-            runId: recoveringRun.run_id,
-            toState: 'BLOCKED_ON_HUMAN',
-            eventType: 'recovery.integration_conflict',
-            eventPayload: {
+        if (actualRefSha === intent.candidate_commit) {
+          // Git update-ref already succeeded before the crash -> confirm APPROVED without duplicate commit!
+          const stream = `run:${recoveringRun.run_id}`;
+          const seq = repo.peekNextStreamSeq(stream);
+          const outboxEnvelope: OutboxEventEnvelope = {
+            schema_version: 1,
+            event_id: generateUlid(),
+            source_id: sourceId,
+            stream,
+            seq,
+            epoch: null,
+            occurred_at: new Date().toISOString(),
+            fencing_token: intent.fencing_token,
+            provenance: {
+              origin: 'system',
+              integrity: 'verified',
+              taint: 'clean',
+              review: 'unreviewed',
+              channel: 'uds_orchestrator',
+            },
+            event_type: 'integration.finished',
+            payload: {
               integration_id: intent.integration_id,
-              target_ref: intent.target_ref,
               expected_head: intent.expected_head,
-              actual_ref_sha: actualRefSha,
+              candidate_commit: intent.candidate_commit,
+              target_ref: intent.target_ref,
+              status: 'integrated',
             },
-            updates: {
-              blocked_reason: `Integration ref "${intent.target_ref}" diverged during crash recovery (actual=${actualRefSha ?? 'absent'})`,
-            },
+          };
+          repo.commitIntegrationAndApprove({
+            integrationId: intent.integration_id,
+            runId: recoveringRun.run_id,
+            candidateCommit: intent.candidate_commit,
+            outboxEnvelope,
           });
-          reconciledIntentOutcome = 'CONFLICT';
-          finalState = 'BLOCKED_ON_HUMAN';
-        }
-      }
+          reconciledIntentOutcome = 'COMMITTED';
+          finalState = 'APPROVED';
+        } else {
+          const refUnchanged =
+            (intent.ref_existed === 0 && actualRefSha === null) ||
+            (intent.ref_existed === 1 && actualRefSha === intent.expected_head);
 
-      // Abort any older superseded intents on the same run
-      for (const older of openIntents.slice(0, -1)) {
-        repo.updateIntegrationIntentStatus({
-          integrationId: older.integration_id,
-          status: 'ABORTED',
-          errorDetail: 'Superseded during boot recovery',
-        });
-      }
+          if (refUnchanged) {
+            repo.updateIntegrationIntentStatus({
+              integrationId: intent.integration_id,
+              status: 'ABORTED',
+              errorDetail: 'Crash occurred before git update-ref; safe to retry integration',
+            });
+            reconciledIntentOutcome = 'ABORTED';
+            // Fall through to requeue without consuming repair_budget
+          } else {
+            repo.updateIntegrationIntentStatus({
+              integrationId: intent.integration_id,
+              status: 'CONFLICT',
+              errorDetail: `Target ref "${intent.target_ref}" diverged: expected ${intent.ref_existed === 1 ? intent.expected_head : '<absent>'}, actual ${actualRefSha ?? '<absent>'}`,
+            });
+            repo.transitionTaskRun({
+              runId: recoveringRun.run_id,
+              toState: 'BLOCKED_ON_HUMAN',
+              eventType: 'recovery.integration_conflict',
+              eventPayload: {
+                integration_id: intent.integration_id,
+                target_ref: intent.target_ref,
+                expected_head: intent.expected_head,
+                actual_ref_sha: actualRefSha,
+              },
+              updates: {
+                blocked_reason: `Integration ref "${intent.target_ref}" diverged during crash recovery (actual=${actualRefSha ?? 'absent'})`,
+              },
+            });
+            reconciledIntentOutcome = 'CONFLICT';
+            finalState = 'BLOCKED_ON_HUMAN';
+          }
+        }
+
+        // Abort any older superseded intents on the same run
+        for (const older of openIntents.slice(0, -1)) {
+          repo.updateIntegrationIntentStatus({
+            integrationId: older.integration_id,
+            status: 'ABORTED',
+            errorDetail: 'Superseded during boot recovery',
+          });
+        }
+      });
     }
 
     // 4. Requeue crashed runs without consuming repair_budget (while enforcing model_budget!)

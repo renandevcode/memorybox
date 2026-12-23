@@ -37,7 +37,8 @@ import {
   TelegramHitlBot,
   type TelegramBotApiClient,
 } from '@memorybox/orch-telegram';
-import { runDaemonCommand } from './daemon.js';
+import { loadDaemonPolicy } from './daemon-policy.js';
+import { DaemonGateSupervisor, runDaemonCommand } from './daemon.js';
 import { runOrchEvalCommand } from './eval.js';
 import { loadPlanInputFile } from './plan-loader.js';
 
@@ -213,7 +214,7 @@ function printHelp(io: OrchCliIO): void {
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch daemon start|stop|status|run-foreground|systemd-unit [--home <dir>] [--db <path>] [--policy <path>]',
-      '  orch run [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
+      '  orch run [--plan <plan_id>] [--policy <path>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
       '  orch digest [--plan <plan_id>] [--since <iso>] [--db <path>] [--home <dir>] [--json] [--send-telegram]',
       '  orch plan validate <plan.json|plan.yaml> [--json]',
@@ -668,7 +669,12 @@ export async function runOrchCli(
         const handle = openOrchestratorDb({ dbPath });
         closeDb = handle.close;
         const repo = new OrchestratorRepository(handle.db);
-        const maker = buildMakerFromFlags(parsed.flags, options.makerOverride);
+        const policyPath = getStringFlag(parsed.flags, '--policy');
+        const policy = policyPath
+          ? await loadDaemonPolicy(orchestratorHome, policyPath)
+          : undefined;
+        const maker = options.makerOverride ?? policy?.maker ?? buildMakerFromFlags(parsed.flags);
+
         const { checker, allowDirectIntegration } = buildCheckerFromFlags(
           parsed.flags,
           options.checkerOverride,
@@ -687,7 +693,20 @@ export async function runOrchCli(
           orchestratorHome,
           maker,
           checker,
-          allowDirectIntegration,
+          allowDirectIntegration: policy === undefined && allowDirectIntegration,
+          ...(policy === undefined
+            ? {}
+            : {
+                makers: options.makerOverride ? undefined : policy.makers,
+                checkerPool: options.checkerOverride ? undefined : policy.checkerPool,
+                processingPolicy: policy.processingPolicy,
+                concurrency: policy.concurrency,
+                affinity: policy.affinity,
+                gateSupervisor: new DaemonGateSupervisor(
+                  orchestratorHome,
+                  new AbortController().signal,
+                ),
+              }),
         });
         const summary = await runner.runAll({ planId });
         if (asJson) {

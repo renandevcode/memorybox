@@ -864,6 +864,45 @@ export class OrchestratorRepository {
     return record;
   }
 
+  listAffinityReceipts(repoPath: string): Array<{
+    readonly role: 'maker' | 'checker';
+    readonly model_provider: string;
+    readonly model_id: string;
+    readonly quota_pool_id: string;
+    readonly plan_id: string;
+    readonly task_id: string;
+    readonly finished_at: string;
+    readonly cost_usd: number;
+    readonly first_pass: 0 | 1;
+  }> {
+    return this.db
+      .prepare(
+        `
+      SELECT a.role, a.model_provider, a.model_id, a.quota_pool_id,
+             r.plan_id, r.task_id, e.finished_at, e.cost_usd,
+             CASE WHEN a.role = 'maker' THEN
+                    CASE WHEN r.state = 'APPROVED' AND r.repair_attempts_used = 0 AND a.gate_first_pass = 1
+                    THEN 1 ELSE 0 END
+                  WHEN a.outcome = 'APPROVED' THEN 1 ELSE 0 END AS first_pass
+      FROM attempt_receipts a
+      JOIN executions e ON e.execution_id = a.execution_id
+      JOIN task_runs r ON r.run_id = a.run_id
+      JOIN plans p ON p.plan_id = r.plan_id
+      WHERE p.repo_path = ? AND e.identity_verified = 1 AND e.finished_at IS NOT NULL
+        AND e.repair_count = 0 AND e.failover_count = 0
+        AND ((a.role = 'maker' AND a.gate_first_pass IS NOT NULL AND r.state IN ('APPROVED', 'FAILED_TERMINAL'))
+          OR (a.role = 'checker' AND a.outcome IN ('APPROVED', 'REJECTED_WITH_EVIDENCE', 'CONCERNS')))
+        AND a.attempt_id = (
+          SELECT first.attempt_id FROM attempts first
+          WHERE first.run_id = r.run_id AND first.role = a.role
+          ORDER BY first.attempt_number LIMIT 1
+        )
+      ORDER BY e.finished_at DESC, e.execution_id DESC LIMIT 5000
+    `,
+      )
+      .all(repoPath) as ReturnType<OrchestratorRepository['listAffinityReceipts']>;
+  }
+
   getProviderPolicy(): ProviderPolicyRecord {
     const row = this.db.prepare('SELECT * FROM provider_policy WHERE singleton = 1').get() as
       | {

@@ -137,7 +137,7 @@ export class AgyCheckerAdapter implements CheckerAdapter {
     };
   }
 
-  private async credentials(): Promise<readonly { source: string; name: string }[]> {
+  async credentials(): Promise<readonly { source: string; name: string }[]> {
     const home = this.options.credentialHome ?? this.options.homeDir ?? os.homedir();
     const files = [];
     for (const name of [

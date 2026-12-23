@@ -358,7 +358,7 @@ async function executeSlot(input: {
         };
     const checker = offline
       ? new FakeCheckerAdapter({
-          provider: 'codex',
+          provider: 'fake-checker',
           handler: () => ({
             result: {
               verdict: 'APPROVED',
@@ -385,7 +385,7 @@ async function executeSlot(input: {
       contextClient,
       repoId: `memorybox-p3c:${slot.task.id}`,
       processingPolicy: {
-        allowed_providers: ['claude-code', 'codex'],
+        allowed_providers: offline ? [maker.provider, checker.provider] : ['claude-code', 'codex'],
         local_only: offline,
         external_transmission_allowed: !offline,
       },

@@ -1,3 +1,6 @@
+import * as os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { tryExclusiveFileLock } from './daemon-lock.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -8,6 +11,8 @@ import type { ContentHash } from '@memorybox/contracts';
 import {
   computeDiffHash,
   isGateConfigPath,
+  isAgentInstructionPath,
+  isProtectedTestPath,
   type FileChangeStatus,
   type WorktreeFileChange,
 } from '@memorybox/orch-core';
@@ -487,4 +492,94 @@ export async function updateRefConditional(input: {
 
   const oldValue = input.refExisted ? input.expectedHead : ZERO_GIT_OID;
   await runGit(input.repoPath, ['update-ref', input.targetRef, input.candidateCommit, oldValue]);
+}
+
+/** Linked worktrees and symlinked checkouts of a repository share the same lock inode. */
+export async function withRepositoryIntegrationLock<T>(
+  repoPath: string,
+  integrate: () => Promise<T>,
+): Promise<T> {
+  const common = (
+    await runGit(repoPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+  ).stdout.trim();
+  const directory = await fs.realpath(common);
+  const handle = await fs.open(
+    path.join(directory, 'memorybox-integration.lock'),
+    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    while (!tryExclusiveFileLock(handle.fd)) await delay(50);
+    return await integrate();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Lift an accepted patch over disjoint upstream changes. Overlap requires a fresh review. */
+export async function rebaseDisjointCandidate(input: {
+  readonly worktreePath: string;
+  readonly baseSha: string;
+  readonly expectedHead: string;
+  readonly candidateCommit: string;
+  readonly changedPaths: readonly string[];
+}): Promise<boolean> {
+  const { worktreePath, baseSha, expectedHead, candidateCommit, changedPaths } = input;
+  const ancestry = await runGit(
+    worktreePath,
+    ['merge-base', '--is-ancestor', baseSha, expectedHead],
+    {
+      allowFailure: true,
+    },
+  );
+  if (ancestry.exitCode === 1) return false;
+  if (ancestry.exitCode !== 0) {
+    throw new GitCommandError(worktreePath, ['merge-base', '--is-ancestor'], ancestry.stderr);
+  }
+  const upstream = (
+    await runGit(worktreePath, [
+      'diff',
+      '--no-ext-diff',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      baseSha,
+      expectedHead,
+    ])
+  ).stdout
+    .split('\0')
+    .filter(Boolean);
+  if (
+    upstream.some(
+      (file) => isGateConfigPath(file) || isAgentInstructionPath(file) || isProtectedTestPath(file),
+    )
+  ) {
+    return false;
+  }
+  if (
+    changedPaths.some((file) =>
+      upstream.some(
+        (other) => file === other || file.startsWith(other + '/') || other.startsWith(file + '/'),
+      ),
+    )
+  )
+    return false;
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-integration-index-'));
+  try {
+    // The temporary index performs the three-way tree composition without checkout
+    // filters, hooks, or changes to the reviewed worktree until composition succeeds.
+    const options = { env: { GIT_INDEX_FILE: path.join(temporary, 'index') } };
+    await runGit(
+      worktreePath,
+      ['read-tree', '-i', '-m', baseSha, expectedHead, candidateCommit],
+      options,
+    );
+    const merged = (await runGit(worktreePath, ['write-tree'], options)).stdout.trim();
+    if (!/^[0-9a-f]{40}$/.test(merged)) throw new Error('Unexpected rebased Git tree');
+    await runGit(worktreePath, ['reset', '--hard', expectedHead]);
+    await runGit(worktreePath, ['read-tree', '--reset', '-u', merged]);
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+  return true;
 }

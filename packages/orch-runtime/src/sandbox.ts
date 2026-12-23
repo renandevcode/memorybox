@@ -1,3 +1,4 @@
+import { resolveWorktreesRoot } from './git-worktree.js';
 import { EXECUTOR_SKILL_DIR } from './skill-packs.js';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -85,10 +86,12 @@ export interface ExecutorSandboxConfig {
   readonly skillGuidanceDir?: string;
   readonly agyRuntime?: {
     readonly reviewSource: string;
+    readonly access?: 'maker';
     readonly tokenFiles: readonly { readonly source: string; readonly name: string }[];
   };
   readonly codexRuntime?: {
     readonly reviewSource: string;
+    readonly access?: 'maker';
     readonly credentialsFile?: string;
   };
   readonly worktreeDir: string;
@@ -180,11 +183,29 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
 
   const codexRuntime = config.codexRuntime;
   const agyRuntime = config.agyRuntime;
-  if (agyRuntime && (config.worktreeReadOnly !== true || codexRuntime || config.allowlistedEnv)) {
+  if (
+    agyRuntime &&
+    (codexRuntime ||
+      config.allowlistedEnv ||
+      (agyRuntime.access !== 'maker' && config.worktreeReadOnly !== true))
+  ) {
     throw new Error('agy requires a dedicated read-only Checker sandbox without extra environment');
   }
-  if (codexRuntime !== undefined && config.worktreeReadOnly !== true) {
+  if (
+    codexRuntime !== undefined &&
+    codexRuntime.access !== 'maker' &&
+    config.worktreeReadOnly !== true
+  ) {
     throw new Error('Codex Checker runtime requires a read-only worktree');
+  }
+  for (const runtime of [agyRuntime, codexRuntime]) {
+    if (
+      runtime?.access === 'maker' &&
+      (config.worktreeReadOnly === true ||
+        path.resolve(runtime.reviewSource) !== path.resolve(config.worktreeDir))
+    ) {
+      throw new Error('A writable provider mount must be the assigned Maker worktree');
+    }
   }
   const args: string[] = [
     '--unshare-user',
@@ -230,6 +251,26 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     readOnlyMasks.push(directory);
   }
 
+  // A private tmpfs provides mount points below the hidden worktree root. Once the
+  // current worktree is mounted, make the parent read-only without changing that mount.
+  const worktree = path.resolve(config.worktreeDir);
+  const worktreeRoots = new Set(
+    [
+      path.join(realHome, '.orchestrator'),
+      path.join(effectiveHome, '.orchestrator'),
+      ...(config.maskDirs ?? []),
+    ].map(resolveWorktreesRoot),
+  );
+  if (path.basename(path.dirname(worktree)).endsWith('-worktrees')) {
+    worktreeRoots.add(path.dirname(worktree));
+  }
+  const hiddenWorktreeRoots = [...worktreeRoots].filter(
+    (root) =>
+      pathExistsSync(root) &&
+      !readOnlyMasks.some((mask) => root === mask || root.startsWith(mask + '/')),
+  );
+  for (const root of hiddenWorktreeRoots) args.push('--tmpfs', root);
+
   if (codexRuntime !== undefined) {
     for (const dir of ['home', 'tmp', 'run', 'state']) {
       args.push('--perms', '0700', '--dir', path.join(CODEX_RUNTIME_HOME, dir));
@@ -238,7 +279,7 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
 
   if (codexRuntime !== undefined) {
     args.push(
-      '--ro-bind',
+      codexRuntime.access === 'maker' ? '--bind' : '--ro-bind',
       codexRuntime.reviewSource,
       CHECKER_REVIEW_DIR,
       '--chdir',
@@ -263,7 +304,7 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
       path.join(AGY_RUNTIME_HOME, '.config'),
       '--dir',
       path.join(AGY_RUNTIME_HOME, 'credentials'),
-      '--ro-bind',
+      agyRuntime.access === 'maker' ? '--bind' : '--ro-bind',
       agyRuntime.reviewSource,
       CHECKER_REVIEW_DIR,
       '--chdir',
@@ -285,6 +326,8 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
       config.worktreeDir,
     );
   }
+
+  for (const root of hiddenWorktreeRoots) args.push('--remount-ro', root);
 
   if (config.skillGuidanceDir !== undefined) {
     args.push('--ro-bind', config.skillGuidanceDir, EXECUTOR_SKILL_DIR);

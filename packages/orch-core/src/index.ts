@@ -141,3 +141,10 @@ export {
   type PlanDraftResult,
   type PlanDraftTaskInput,
 } from './plan-draft.js';
+
+export {
+  affinityModelKey,
+  affinityPreference,
+  routingTaskClass,
+  type AffinitySample,
+} from './affinity.js';

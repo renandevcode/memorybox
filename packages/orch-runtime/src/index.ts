@@ -156,3 +156,5 @@ export { CouncilService, type CouncilModel, type CouncilRunResult } from './coun
 export * from './daemon-lock.js';
 
 export { EXECUTOR_SKILL_DIR, prepareSkillGuidance } from './skill-packs.js';
+
+export { validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';

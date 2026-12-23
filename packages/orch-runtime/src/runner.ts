@@ -1,3 +1,4 @@
+import { QuotaSlots, validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
 import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
@@ -16,6 +17,10 @@ import {
   type WorkerQuestion,
 } from '@memorybox/contracts';
 import {
+  affinityModelKey,
+  affinityPreference,
+  routingTaskClass,
+  type AffinitySample,
   canConsumeRepairAttempt,
   checkPreExecutionBudgets,
   classifyDecisionLevel,
@@ -64,6 +69,8 @@ import {
   resolveRefSha,
   resolveWorktreesRoot,
   updateRefConditional,
+  withRepositoryIntegrationLock,
+  rebaseDisjointCandidate,
 } from './git-worktree.js';
 import type { ProcessIdentity } from './proc-identity.js';
 import type { OutboxDrainer } from './outbox-drainer.js';
@@ -155,6 +162,7 @@ export interface MakerExecutor {
   readonly name: string;
   readonly provider: Provider;
   readonly billingMode: string;
+  inspectQuota?(): Promise<QuotaAvailability>;
   execute(ctx: MakerInvocationContext): Promise<MakerInvocationResult>;
 }
 
@@ -266,6 +274,12 @@ export interface OrchestratorRunnerOptions {
   readonly repo: OrchestratorRepository;
   readonly orchestratorHome: string;
   readonly maker: MakerExecutor;
+  readonly makers?: readonly MakerExecutor[];
+  readonly concurrency?: ConcurrencyLimits;
+  readonly affinity?: {
+    readonly enabled: boolean;
+    readonly replaySamples?: readonly AffinitySample[];
+  };
   readonly checker?: CheckerExecutor;
   readonly checkerPool?: CheckerPoolPolicy;
   readonly onOperationalAlert?: (message: string) => void | Promise<void>;
@@ -339,7 +353,7 @@ function toRiskLevel(value: number | undefined): RiskLevel {
 }
 
 /**
- * Sequential Orchestrator Runner (P1B default flow):
+ * Each dispatched worker follows the durable task state machine:
  * `RECOVERING (boot) -> QUEUED/RETRY_QUEUED -> CLAIMED -> PREPARING -> EXECUTING`
  *   -> `NEEDS_DECISION` -> `BLOCKED_ON_DECISION` -> Deterministic Resolver (`RETRY_QUEUED`) or `BLOCKED_ON_HUMAN`
  *   -> `GATE_RUNNING` -> `REVIEWING` (Exogenous Checker, SEC-006) -> `INTEGRATING` -> `APPROVED`.
@@ -350,9 +364,20 @@ export class OrchestratorRunner {
   private readonly repo: OrchestratorRepository;
   private readonly orchestratorHome: string;
   private readonly maker: MakerExecutor;
+  private readonly makers: readonly MakerExecutor[];
+  private readonly flexibleMakers: boolean;
+  private readonly concurrency: ConcurrencyLimits;
+  private readonly quotaSlots: QuotaSlots;
+  private readonly affinity: OrchestratorRunnerOptions['affinity'];
+  private readonly inFlight = new Set<string>();
+  private dispatching?: Promise<readonly string[]>;
+  private providerOverride?: {
+    readonly allowedProviders: readonly string[];
+    readonly excludedProviders: readonly string[];
+    readonly preferredOrder: readonly string[];
+  };
   private readonly checker?: CheckerExecutor;
-  private checkerPool?: CheckerPool;
-  private readonly baseCheckerPoolPolicy?: CheckerPoolPolicy;
+  private readonly checkerPool?: CheckerPool;
   private readonly onOperationalAlert?: OrchestratorRunnerOptions['onOperationalAlert'];
   private readonly contextClient?: ContextCompilerPort;
   private readonly processingPolicy?: ProcessingPolicy;
@@ -385,8 +410,13 @@ export class OrchestratorRunner {
     this.repo = options.repo;
     this.orchestratorHome = options.orchestratorHome;
     this.maker = options.maker;
+    this.makers = options.makers ?? [options.maker];
+    this.flexibleMakers = options.makers !== undefined;
+    if (this.makers.length === 0) throw new Error('Maker pool must not be empty');
+    this.concurrency = validateConcurrency(options.concurrency ?? { global: 1, perQuotaPool: 1 });
+    this.quotaSlots = new QuotaSlots(this.concurrency);
+    this.affinity = options.affinity;
     this.checker = options.checker;
-    this.baseCheckerPoolPolicy = options.checkerPool;
     this.checkerPool = options.checkerPool && new CheckerPool(options.repo, options.checkerPool);
     this.onOperationalAlert = options.onOperationalAlert;
     this.contextClient = options.contextClient;
@@ -421,9 +451,67 @@ export class OrchestratorRunner {
     readonly excludedProviders: readonly string[];
     readonly preferredOrder: readonly string[];
   }): void {
-    if (!this.baseCheckerPoolPolicy) return;
-    this.checkerPool = new CheckerPool(this.repo, this.baseCheckerPoolPolicy).withProviderPolicy(
-      input,
+    this.providerOverride = input;
+  }
+
+  private refreshProviderPolicy(): void {
+    const policy = this.repo.getProviderPolicy();
+    if (policy.updated_at !== null) {
+      this.setCheckerProviderPolicy({
+        allowedProviders: policy.allowed_providers,
+        excludedProviders: policy.excluded_providers,
+        preferredOrder: policy.preferred_order,
+      });
+    }
+  }
+
+  private overrideAllows(executor: MakerExecutor | CheckerExecutor): boolean {
+    const provider = executor.modelIdentity.model_provider;
+    const override = this.providerOverride;
+    return (
+      override === undefined ||
+      ((override.allowedProviders.length === 0 || override.allowedProviders.includes(provider)) &&
+        !override.excludedProviders.includes(provider))
+    );
+  }
+
+  private orderProviders<T extends MakerExecutor | CheckerExecutor>(
+    items: readonly T[],
+    context?: {
+      readonly role: AffinitySample['role'];
+      readonly plan: PlanSpec;
+      readonly task: PlanTask;
+    },
+  ): T[] {
+    const order = this.providerOverride?.preferredOrder ?? [];
+    const rank = (item: T) => {
+      const index = order.indexOf(item.modelIdentity.model_provider);
+      return index < 0 ? order.length : index;
+    };
+    const ordered = [...items].sort((a, b) => rank(a) - rank(b));
+    if (!this.affinity?.enabled || context === undefined || ordered.length < 2) return ordered;
+    const live: AffinitySample[] = this.repo
+      .listAffinityReceipts(context.plan.repo_path)
+      .map((row) => ({
+        role: row.role,
+        taskClass: routingTaskClass(this.repo.getPlanTask(row.plan_id, row.task_id)),
+        modelKey: affinityModelKey(row),
+        completedAt: row.finished_at,
+        firstPass: row.first_pass === 1,
+        costUsd: row.cost_usd > 0 ? row.cost_usd : null,
+      }));
+    const unranked = ordered.filter((item) => rank(item) === order.length);
+    const winner = affinityPreference({
+      role: context.role,
+      taskClass: routingTaskClass(context.task),
+      modelKeys: unranked.map((item) => affinityModelKey(item.modelIdentity)),
+      samples: [...live, ...(this.affinity.replaySamples ?? [])],
+    });
+    return ordered.sort(
+      (a, b) =>
+        rank(a) - rank(b) ||
+        Number(affinityModelKey(b.modelIdentity) === winner) -
+          Number(affinityModelKey(a.modelIdentity) === winner),
     );
   }
 
@@ -532,79 +620,183 @@ export class OrchestratorRunner {
     return plan.base_sha;
   }
 
-  private async findNextReadyRun(planId?: string): Promise<TaskRunRecord | null> {
+  private readyRuns(planId?: string): TaskRunRecord[] {
     const runs = this.repo.listTaskRuns(planId);
-    const byPlan = new Map<string, TaskRunRecord[]>();
+    const approved = new Map<string, Set<string>>();
     for (const run of runs) {
-      const list = byPlan.get(run.plan_id) ?? [];
-      list.push(run);
-      byPlan.set(run.plan_id, list);
+      if (run.state !== 'APPROVED') continue;
+      const tasks = approved.get(run.plan_id) ?? new Set<string>();
+      tasks.add(run.task_id);
+      approved.set(run.plan_id, tasks);
+    }
+    return runs.filter((run) => {
+      if (
+        this.inFlight.has(run.run_id) ||
+        !['QUEUED', 'RETRY_QUEUED', 'WAITING_CAPACITY', 'WAITING_QUOTA'].includes(run.state)
+      )
+        return false;
+      return this.repo
+        .getPlanTask(run.plan_id, run.task_id)
+        .depends_on.every((depId) => approved.get(run.plan_id)?.has(depId) === true);
+    });
+  }
+
+  private eligibleMakers(run: TaskRunRecord): MakerExecutor[] {
+    return this.orderProviders(
+      this.makers.filter(
+        (maker) =>
+          this.providerAllowed(maker) &&
+          (!this.flexibleMakers || this.overrideAllows(maker)) &&
+          (this.allowDirectIntegration ||
+            this.checkerPool === undefined ||
+            this.checkerCandidates(this.prospectiveDiffAuthors(run, maker)).length > 0),
+      ),
+      {
+        role: 'maker',
+        plan: this.repo.getPlanSpec(run.plan_id),
+        task: this.repo.getPlanTask(run.plan_id, run.task_id),
+      },
+    );
+  }
+
+  private poolCoolingDown(pool: string, now = Date.now()): boolean {
+    const resumeAt = this.repo.getProviderHealth('quota-pool:' + pool)?.resume_at;
+    return resumeAt != null && Date.parse(resumeAt) > now;
+  }
+
+  private async makerAvailable(maker: MakerExecutor): Promise<boolean> {
+    const pool = maker.modelIdentity.quota_pool_id;
+    if (!this.quotaSlots.available(pool)) return false;
+    const key = 'quota-pool:' + pool;
+    const now = Date.now();
+    if (this.poolCoolingDown(pool, now)) return false;
+    const legacy = this.flexibleMakers ? null : this.repo.getProviderHealth(maker.provider);
+    if (legacy?.resume_at && Date.parse(legacy.resume_at) > now) return false;
+    const quota = await maker.inspectQuota?.();
+    if (quota?.status !== 'exhausted') return true;
+    this.repo.recordProviderFailure({
+      provider: key,
+      errorKind: 'QUOTA_EXHAUSTED',
+      cooldownMs: Math.max(1_000, (quota.resetAt ?? now + 60_000) - now),
+    });
+    return false;
+  }
+
+  private async dispatchWorker(run: TaskRunRecord): Promise<
+    | {
+        readonly maker: MakerExecutor;
+        readonly release: () => void;
+      }
+    | undefined
+  > {
+    const waiting = run.state === 'WAITING_QUOTA' || run.state === 'WAITING_CAPACITY';
+    if (run.pending_review_hash !== null) {
+      const candidates = this.checkerCandidates(this.repo.listDiffAuthors(run.run_id));
+      if (candidates.length > 0 && !(await this.hasCheckerCapacity(candidates))) return undefined;
+      if (this.repo.getTaskRun(run.run_id)?.state !== run.state) return undefined;
+      this.resumeCapacity(run);
+      return { maker: this.maker, release: () => undefined };
     }
 
-    for (const run of runs) {
-      // Non-idle scheduler: skips BLOCKED_ON_HUMAN, WAITING_QUOTA, APPROVED, etc.,
-      // picking the next ready independent task whose dependencies are all APPROVED.
-      if (!['QUEUED', 'RETRY_QUEUED', 'WAITING_CAPACITY', 'WAITING_QUOTA'].includes(run.state)) {
-        continue;
-      }
-      const planRuns = byPlan.get(run.plan_id) ?? [];
-      const task = this.repo.getPlanTask(run.plan_id, run.task_id);
-      const depsSatisfied = task.depends_on.every((depId) =>
-        planRuns.some((r) => r.task_id === depId && r.state === 'APPROVED'),
-      );
-      if (!depsSatisfied) continue;
-      if (run.state === 'WAITING_QUOTA') {
-        if (!this.checkerPool) continue;
-        return this.repo.transitionTaskRun({
+    const candidates = this.eligibleMakers(run);
+    if (candidates.length === 0) {
+      if (waiting) this.resumeCapacity(run);
+      if (
+        this.repo.getTaskRun(run.run_id)?.state ===
+        (waiting ? (run.capacity_resume_state ?? 'RETRY_QUEUED') : run.state)
+      ) {
+        this.repo.transitionTaskRun({
           runId: run.run_id,
-          toState: 'RETRY_QUEUED',
-          eventType: 'run.quota_available',
+          toState: 'BLOCKED_ON_HUMAN',
+          eventType: 'workers.ineligible',
           updates: {
-            blocked_reason: null,
-            capacity_wait_ms:
-              run.capacity_wait_ms + Math.max(0, Date.now() - Date.parse(run.updated_at)),
+            blocked_reason: 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
+            last_deny_cause: this.makers.some((maker) => this.providerAllowed(maker))
+              ? null
+              : 'AUTHORIZATION_UNAVAILABLE',
           },
         });
       }
-      if (run.state !== 'WAITING_CAPACITY') return run;
-      if (this.checkerPool === undefined) continue;
-      const candidates = this.checkerCandidates(this.prospectiveDiffAuthors(run));
-      let eligible = candidates.length === 0;
-      for (const candidate of candidates) {
-        if (await this.checkerPool.available(candidate)) {
-          eligible = true;
-          break;
-        }
-      }
-      if (!eligible) continue;
-      const current = this.repo.getTaskRun(run.run_id);
-      if (current?.state !== 'WAITING_CAPACITY') continue;
-      return this.repo.transitionTaskRun({
+      return undefined;
+    }
+    for (const maker of candidates) {
+      if (!(await this.makerAvailable(maker))) continue;
+      if (
+        this.checkerPool &&
+        !this.allowDirectIntegration &&
+        !(await this.hasCheckerCapacity(
+          this.checkerCandidates(this.prospectiveDiffAuthors(run, maker)),
+          false,
+        ))
+      )
+        continue;
+      if (this.repo.getTaskRun(run.run_id)?.state !== run.state) return undefined;
+      this.refreshProviderPolicy();
+      if (
+        (this.flexibleMakers && !this.overrideAllows(maker)) ||
+        this.poolCoolingDown(maker.modelIdentity.quota_pool_id)
+      )
+        continue;
+      const release = this.quotaSlots.reserve(maker.modelIdentity.quota_pool_id);
+      if (release === undefined) continue;
+      this.resumeCapacity(run);
+      return { maker, release };
+    }
+    if (!waiting && this.repo.getTaskRun(run.run_id)?.state === run.state) {
+      this.repo.transitionTaskRun({
         runId: run.run_id,
-        toState: current.capacity_resume_state ?? 'RETRY_QUEUED',
-        eventType: 'checker.capacity_restored',
+        toState: 'WAITING_CAPACITY',
+        eventType: 'workers.waiting_capacity',
         updates: {
-          capacity_resume_state: null,
-          capacity_wait_ms:
-            current.capacity_wait_ms + Math.max(0, Date.now() - Date.parse(current.updated_at)),
-          blocked_reason: null,
+          capacity_resume_state: run.state === 'QUEUED' ? 'QUEUED' : 'RETRY_QUEUED',
         },
       });
     }
+    return undefined;
+  }
 
-    return null;
+  private resumeCapacity(run: TaskRunRecord): void {
+    if (run.state !== 'WAITING_CAPACITY' && run.state !== 'WAITING_QUOTA') return;
+    this.repo.transitionTaskRun({
+      runId: run.run_id,
+      toState: run.capacity_resume_state ?? 'RETRY_QUEUED',
+      eventType: 'workers.capacity_restored',
+      updates: {
+        capacity_resume_state: null,
+        capacity_wait_ms:
+          run.capacity_wait_ms + Math.max(0, Date.now() - Date.parse(run.updated_at)),
+        blocked_reason: null,
+      },
+    });
+  }
+
+  private async hasCheckerCapacity(
+    candidates: readonly CheckerExecutor[],
+    requireSlot = true,
+  ): Promise<boolean> {
+    for (const candidate of candidates) {
+      if (
+        (!requireSlot || this.quotaSlots.available(candidate.modelIdentity.quota_pool_id)) &&
+        (this.checkerPool === undefined || (await this.checkerPool.available(candidate)))
+      )
+        return true;
+    }
+    return false;
   }
 
   private checkerCandidates(diffAuthors: readonly (string | null)[]): readonly CheckerExecutor[] {
     const candidates =
       this.checkerPool?.eligible(diffAuthors) ?? (this.checker ? [this.checker] : []);
-    return candidates.filter(
-      (candidate) =>
-        (this.checkerPool === undefined || this.providerAllowed(candidate)) &&
-        validateExogenousChecker({
-          candidate: sanitizeModelIdentity(candidate.modelIdentity),
-          diffAuthors,
-        }).eligible,
+    return this.orderProviders(
+      candidates.filter(
+        (candidate) =>
+          this.overrideAllows(candidate) &&
+          this.providerAllowed(candidate) &&
+          validateExogenousChecker({
+            candidate: sanitizeModelIdentity(candidate.modelIdentity),
+            diffAuthors,
+          }).eligible,
+      ),
     );
   }
 
@@ -625,10 +817,10 @@ export class OrchestratorRunner {
     );
   }
 
-  private prospectiveDiffAuthors(run: TaskRunRecord): (string | null)[] {
+  private prospectiveDiffAuthors(run: TaskRunRecord, maker: MakerExecutor): (string | null)[] {
     const authors = this.repo.listDiffAuthors(run.run_id);
     if (run.pending_review_hash !== null) return [...authors];
-    const makerIdentity = sanitizeModelIdentity(this.maker.modelIdentity);
+    const makerIdentity = sanitizeModelIdentity(maker.modelIdentity);
     return [...authors, makerIdentity.identity_verified ? makerIdentity.model_provider : null];
   }
 
@@ -768,35 +960,75 @@ export class OrchestratorRunner {
     };
   }
 
-  async dispatchQueue(options?: {
+  dispatchQueue(options?: {
     readonly planId?: string;
     readonly maxIterations?: number;
     readonly signal?: AbortSignal;
   }): Promise<readonly string[]> {
-    const processedRuns: string[] = [];
-    const maxIterations = options?.maxIterations ?? 100;
+    this.dispatching ??= this.dispatchBatch(options).finally(() => {
+      this.dispatching = undefined;
+    });
+    return this.dispatching;
+  }
 
-    for (let iter = 0; iter < maxIterations && !options?.signal?.aborted; iter += 1) {
-      const providerHealth = this.repo.getProviderHealth(this.maker.provider);
-      if (
-        providerHealth?.status === 'COOLDOWN' &&
-        providerHealth.resume_at !== null &&
-        Date.parse(providerHealth.resume_at) > Date.now()
-      ) {
-        break;
+  private async dispatchBatch(options?: {
+    readonly planId?: string;
+    readonly maxIterations?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<readonly string[]> {
+    const processed: string[] = [];
+    const workers = new Map<string, Promise<void>>();
+    const errors: unknown[] = [];
+    const max = options?.maxIterations ?? 100;
+    let completed = 0;
+    try {
+      while (!options?.signal?.aborted && errors.length === 0 && processed.length < max) {
+        const initialCompletions = completed;
+        this.refreshProviderPolicy();
+        for (const run of this.readyRuns(options?.planId)) {
+          if (
+            workers.size >= this.concurrency.global ||
+            processed.length >= max ||
+            options?.signal?.aborted ||
+            errors.length > 0
+          )
+            break;
+          const worker = await this.dispatchWorker(run);
+          if (worker === undefined) continue;
+          if (options?.signal?.aborted || errors.length > 0) {
+            worker.release();
+            break;
+          }
+          this.inFlight.add(run.run_id);
+          processed.push(run.run_id);
+          const pending = this.executeSingleAttemptCycle(run.run_id, worker)
+            .then(
+              () => undefined,
+              (error: unknown) => {
+                errors.push(error);
+              },
+            )
+            .finally(() => {
+              worker.release();
+              this.inFlight.delete(run.run_id);
+              workers.delete(run.run_id);
+              completed++;
+            });
+          workers.set(run.run_id, pending);
+        }
+        if (workers.size > 0) {
+          await Promise.race(workers.values());
+        } else if (completed === initialCompletions) {
+          break;
+        }
       }
-
-      const nextRun = await this.findNextReadyRun(options?.planId);
-      if (nextRun === null) {
-        break;
-      }
-      processedRuns.push(nextRun.run_id);
-      await this.executeSingleAttemptCycle(nextRun.run_id);
+    } finally {
+      await Promise.all(workers.values());
+      await this.flushPendingShadowConsultations();
     }
-
-    await this.flushPendingShadowConsultations();
-
-    return processedRuns;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Parallel task execution failed');
+    return processed;
   }
 
   private prepareExecutionSkills(plan: PlanSpec, adapter: string, executionId: string) {
@@ -825,6 +1057,7 @@ export class OrchestratorRunner {
   }
 
   private async runMaker(input: {
+    readonly maker: MakerExecutor;
     readonly runId: string;
     readonly plan: PlanSpec;
     readonly task: PlanTask;
@@ -844,6 +1077,7 @@ export class OrchestratorRunner {
       }
   > {
     const {
+      maker,
       runId,
       plan,
       task,
@@ -882,7 +1116,7 @@ export class OrchestratorRunner {
         executionId: plannedMakerExecutionId,
         baseSha: effectiveBaseSha,
         role: 'maker',
-        provider: this.maker.provider,
+        provider: maker.provider,
         tokenBudget: this.makerTokenBudget,
       });
 
@@ -926,7 +1160,7 @@ export class OrchestratorRunner {
     try {
       skillGuidance = await this.prepareExecutionSkills(
         plan,
-        this.maker.modelIdentity.adapter,
+        maker.modelIdentity.adapter,
         plannedMakerExecutionId,
       );
     } catch (error) {
@@ -947,7 +1181,7 @@ export class OrchestratorRunner {
       eventPayload: {
         attempt_id: attempt.attempt_id,
         attempt_number: attempt.attempt_number,
-        provider: this.maker.provider,
+        provider: maker.provider,
         ...(compiledMakerContext !== null
           ? {
               snapshot_id: compiledMakerContext.snapshot_id,
@@ -972,7 +1206,7 @@ export class OrchestratorRunner {
         runId,
         executionId: plannedMakerExecutionId,
         role: 'maker',
-        provider: this.maker.provider,
+        provider: maker.provider,
         response: compiledMakerContext,
       });
     }
@@ -993,7 +1227,7 @@ export class OrchestratorRunner {
     );
 
     let spawnedExecutionId: string | null = null;
-    const makerResult = await this.maker
+    const makerResult = await maker
       .execute({
         orchestratorHome: this.orchestratorHome,
         plan,
@@ -1023,9 +1257,9 @@ export class OrchestratorRunner {
             skillPackDigests: skillGuidance?.digests,
             attemptId: attempt.attempt_id,
             runId,
-            provider: this.maker.provider,
-            modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
-            billingMode: this.maker.billingMode,
+            provider: maker.provider,
+            modelIdentity: sanitizeModelIdentity(maker.modelIdentity),
+            billingMode: maker.billingMode,
             pid: identity.pid,
             pgid: identity.pgid,
             procStartTime: identity.procStartTime,
@@ -1041,8 +1275,8 @@ export class OrchestratorRunner {
         skillPackDigests: skillGuidance?.digests,
         attemptId: attempt.attempt_id,
         runId,
-        provider: this.maker.provider,
-        modelIdentity: sanitizeModelIdentity(this.maker.modelIdentity),
+        provider: maker.provider,
+        modelIdentity: sanitizeModelIdentity(maker.modelIdentity),
         model: makerResult.model ?? null,
         cliVersion: makerResult.cliVersion ?? null,
         billingMode: makerResult.billingMode,
@@ -1350,7 +1584,7 @@ export class OrchestratorRunner {
     if (makerResult.outcome === 'QUOTA_EXHAUSTED') {
       const cooldownMs = makerResult.retryAfterMs ?? 60_000;
       this.repo.recordProviderFailure({
-        provider: makerResult.provider,
+        provider: 'quota-pool:' + maker.modelIdentity.quota_pool_id,
         errorKind: 'QUOTA_EXHAUSTED',
         cooldownMs,
       });
@@ -1362,7 +1596,7 @@ export class OrchestratorRunner {
       this.repo.releaseLease(runId, fencingToken);
       return this.repo.transitionTaskRun({
         runId,
-        toState: 'WAITING_QUOTA',
+        toState: this.flexibleMakers ? 'WAITING_CAPACITY' : 'WAITING_QUOTA',
         expectedFencingToken: fencingToken,
         eventType: 'attempt.waiting_quota',
         eventPayload: {
@@ -2067,7 +2301,11 @@ export class OrchestratorRunner {
     return 'INTEGRATE';
   }
 
-  async executeSingleAttemptCycle(runId: string): Promise<TaskRunRecord> {
+  async executeSingleAttemptCycle(
+    runId: string,
+    selected?: { readonly maker: MakerExecutor; readonly release: () => void },
+  ): Promise<TaskRunRecord> {
+    const assignedMaker = selected?.maker ?? this.maker;
     const initial = this.repo.getTaskRun(runId);
     if (initial === null) {
       throw new Error(`TaskRun not found: ${runId}`);
@@ -2105,9 +2343,11 @@ export class OrchestratorRunner {
       !this.allowDirectIntegration &&
       (initial.state === 'QUEUED' || initial.state === 'RETRY_QUEUED')
     ) {
-      const candidates = this.checkerCandidates(this.prospectiveDiffAuthors(initial));
+      const candidates = this.checkerCandidates(
+        this.prospectiveDiffAuthors(initial, assignedMaker),
+      );
       const currentState = initial.state;
-      if (candidates.length === 0 || !this.providerAllowed(this.maker)) {
+      if (candidates.length === 0 || !this.providerAllowed(assignedMaker)) {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'BLOCKED_ON_HUMAN',
@@ -2232,6 +2472,7 @@ export class OrchestratorRunner {
       attemptArtifactDir = path.join(this.orchestratorHome, 'artifacts', runId, attempt.attempt_id);
     } else {
       const maker = await this.runMaker({
+        maker: assignedMaker,
         runId,
         plan,
         task,
@@ -2242,7 +2483,7 @@ export class OrchestratorRunner {
         effectiveBaseSha,
         worktreePath,
         emptyRoDir,
-      });
+      }).finally(() => selected?.release());
       if ('state' in maker) return maker;
       ({ attempt, executionId, attemptArtifactDir } = maker);
     }
@@ -2448,8 +2689,13 @@ export class OrchestratorRunner {
 
     // 5. REVIEWING (Exogenous Checker, default P1B flow; skipped only on explicit allowDirectIntegration opt-in)
     if (!this.allowDirectIntegration) {
+      this.refreshProviderPolicy();
       const diffAuthors = this.repo.listDiffAuthors(runId);
-      const candidates = this.checkerCandidates(diffAuthors);
+      const candidates = this.orderProviders(this.checkerCandidates(diffAuthors), {
+        role: 'checker',
+        plan,
+        task,
+      });
       if (candidates.length === 0) {
         this.repo.finishAttempt({
           attemptId: attempt.attempt_id,
@@ -2477,6 +2723,14 @@ export class OrchestratorRunner {
       let reviewAccepted = false;
       for (const checker of candidates) {
         if (this.checkerPool && !(await this.checkerPool.available(checker))) continue;
+        this.refreshProviderPolicy();
+        if (
+          !this.overrideAllows(checker) ||
+          this.poolCoolingDown(checker.modelIdentity.quota_pool_id)
+        )
+          continue;
+        const release = this.quotaSlots.reserve(checker.modelIdentity.quota_pool_id);
+        if (release === undefined) continue;
         const reviewed = await this.reviewCandidate({
           checker,
           failoverCount,
@@ -2492,7 +2746,7 @@ export class OrchestratorRunner {
           effectiveBaseSha,
           worktreePath,
           emptyRoDir,
-        });
+        }).finally(release);
         if (reviewed === 'FAILOVER') {
           failoverCount += 1;
           continue;
@@ -2524,124 +2778,181 @@ export class OrchestratorRunner {
     }
 
     // 6. INTEGRATING
-    this.repo.transitionTaskRun({
-      runId,
-      toState: 'INTEGRATING',
-      expectedFencingToken: fencingToken,
-      transitionOptions: { allowDirectIntegration: this.allowDirectIntegration },
-      eventType: 'integration.started',
-      eventPayload: { attempt_id: attempt.attempt_id, diff_hash: gateResult.diffHash },
-      updates: {
-        last_diff_hash: gateResult.diffHash,
-        last_gate_feedback: null,
-      },
-    });
-
-    await this.hooks?.onStageEntered?.({
-      stage: 'INTEGRATING',
-      runId,
-      taskId: task.id,
-      attemptId: attempt.attempt_id,
-      worktreePath,
-    });
-
-    const integrationChanges = await collectWorktreeChanges(worktreePath, effectiveBaseSha);
-    if (integrationChanges.diffHash !== gateResult.diffHash) {
-      this.repo.releaseLease(runId, fencingToken);
-      return this.repo.transitionTaskRun({
+    return withRepositoryIntegrationLock(plan.repo_path, async () => {
+      this.repo.transitionTaskRun({
         runId,
-        toState: 'BLOCKED_ON_HUMAN',
+        toState: 'INTEGRATING',
         expectedFencingToken: fencingToken,
-        eventType: 'integration.candidate_changed',
-        updates: { blocked_reason: 'Candidate diff changed after deterministic validation' },
+        transitionOptions: { allowDirectIntegration: this.allowDirectIntegration },
+        eventType: 'integration.started',
+        eventPayload: { attempt_id: attempt.attempt_id, diff_hash: gateResult.diffHash },
+        updates: {
+          last_diff_hash: gateResult.diffHash,
+          last_gate_feedback: null,
+        },
       });
-    }
 
-    const currentRun = this.repo.getTaskRun(runId)!;
-    const existingRefSha = await resolveRefSha(plan.repo_path, currentRun.target_ref);
-    const refExisted = existingRefSha !== null;
-    const expectedHead = existingRefSha ?? effectiveBaseSha;
+      await this.hooks?.onStageEntered?.({
+        stage: 'INTEGRATING',
+        runId,
+        taskId: task.id,
+        attemptId: attempt.attempt_id,
+        worktreePath,
+      });
 
-    const candidateCommit = await createCandidateCommit({
-      worktreePath,
-      expectedHead,
-      message: `orch(${plan.plan_id}/${task.id}): ${task.title}`,
+      const integrationChanges = await collectWorktreeChanges(worktreePath, effectiveBaseSha);
+      if (integrationChanges.diffHash !== gateResult.diffHash) {
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'integration.candidate_changed',
+          updates: { blocked_reason: 'Candidate diff changed after deterministic validation' },
+        });
+      }
+
+      const currentRun = this.repo.getTaskRun(runId)!;
+      const existingRefSha = await resolveRefSha(plan.repo_path, currentRun.target_ref);
+      const refExisted = existingRefSha !== null;
+      const expectedHead = existingRefSha ?? effectiveBaseSha;
+
+      const message = `orch(${plan.plan_id}/${task.id}): ${task.title}`;
+      let candidateCommit = await createCandidateCommit({
+        worktreePath,
+        expectedHead: effectiveBaseSha,
+        message,
+      });
+      if (expectedHead !== effectiveBaseSha) {
+        const rebased = await rebaseDisjointCandidate({
+          worktreePath,
+          baseSha: effectiveBaseSha,
+          expectedHead,
+          candidateCommit,
+          changedPaths: integrationChanges.changes.flatMap(({ path, oldPath }) =>
+            oldPath === undefined ? [path] : [oldPath, path],
+          ),
+        });
+        if (!rebased) {
+          this.repo.releaseLease(runId, fencingToken);
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'BLOCKED_ON_HUMAN',
+            expectedFencingToken: fencingToken,
+            eventType: 'integration.rebase_conflict',
+            updates: {
+              blocked_reason: 'Target ref changed incompatibly with the reviewed candidate',
+            },
+          });
+        }
+        const verified = await runDeterministicGates({
+          repo: this.repo,
+          supervisor: this.gateSupervisor,
+          plan,
+          task,
+          runId,
+          attemptId: attempt.attempt_id,
+          makerExecutionId: executionId,
+          fencingToken,
+          worktreePath,
+          baseSha: expectedHead,
+          artifactDir: path.join(attemptArtifactDir, 'integration'),
+          catalog: this.catalog,
+          sourceId: this.sourceId,
+          allowEmptyDiff: this.allowEmptyDiff,
+          onGateProcessSpawned: this.hooks?.onGateProcessSpawned,
+        });
+        if (!verified.passed) {
+          this.repo.releaseLease(runId, fencingToken);
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'BLOCKED_ON_HUMAN',
+            expectedFencingToken: fencingToken,
+            eventType: 'integration.rebase_gate_failed',
+            updates: { blocked_reason: verified.redactedFeedback },
+          });
+        }
+        const finalChanges = await collectWorktreeChanges(worktreePath, expectedHead);
+        if (finalChanges.diffHash !== verified.diffHash)
+          throw new Error('Rebased candidate changed during Gate execution');
+        candidateCommit = await createCandidateCommit({ worktreePath, expectedHead, message });
+      }
+
+      const intent = this.repo.createIntegrationIntent({
+        runId,
+        attemptId: attempt.attempt_id,
+        fencingToken,
+        targetRef: currentRun.target_ref,
+        expectedHead,
+        refExisted,
+        candidateCommit,
+      });
+
+      await this.hooks?.onBeforeUpdateRef?.({
+        runId,
+        integrationId: intent.integration_id,
+        candidateCommit,
+        targetRef: currentRun.target_ref,
+      });
+
+      await updateRefConditional({
+        repoPath: plan.repo_path,
+        targetRef: currentRun.target_ref,
+        candidateCommit,
+        expectedHead,
+        refExisted,
+      });
+
+      await this.hooks?.onAfterUpdateRef?.({
+        runId,
+        integrationId: intent.integration_id,
+        candidateCommit,
+        targetRef: currentRun.target_ref,
+      });
+
+      const intStream = `run:${runId}`;
+      const integrationOutbox: OutboxEventEnvelope = {
+        schema_version: 1,
+        event_id: generateUlid(),
+        source_id: this.sourceId,
+        stream: intStream,
+        seq: this.repo.peekNextStreamSeq(intStream),
+        epoch: null,
+        occurred_at: new Date().toISOString(),
+        fencing_token: fencingToken,
+        provenance: {
+          origin: 'system',
+          integrity: 'verified',
+          taint: 'clean',
+          review: 'unreviewed',
+          channel: 'uds_orchestrator',
+        },
+        event_type: 'integration.finished',
+        payload: {
+          integration_id: intent.integration_id,
+          expected_head: expectedHead,
+          candidate_commit: candidateCommit,
+          target_ref: currentRun.target_ref,
+          status: 'integrated',
+        },
+      };
+
+      this.repo.finishAttempt({
+        attemptId: attempt.attempt_id,
+        status: 'COMPLETED',
+        diffHash: gateResult.diffHash,
+        countedAgainstRepair: false,
+      });
+
+      const approvedRun = this.repo.commitIntegrationAndApprove({
+        integrationId: intent.integration_id,
+        runId,
+        expectedFencingToken: fencingToken,
+        candidateCommit,
+        outboxEnvelope: integrationOutbox,
+      });
+      this.recordTerminalOutcome(approvedRun, executionId);
+      return approvedRun;
     });
-
-    const intent = this.repo.createIntegrationIntent({
-      runId,
-      attemptId: attempt.attempt_id,
-      fencingToken,
-      targetRef: currentRun.target_ref,
-      expectedHead,
-      refExisted,
-      candidateCommit,
-    });
-
-    await this.hooks?.onBeforeUpdateRef?.({
-      runId,
-      integrationId: intent.integration_id,
-      candidateCommit,
-      targetRef: currentRun.target_ref,
-    });
-
-    await updateRefConditional({
-      repoPath: plan.repo_path,
-      targetRef: currentRun.target_ref,
-      candidateCommit,
-      expectedHead,
-      refExisted,
-    });
-
-    await this.hooks?.onAfterUpdateRef?.({
-      runId,
-      integrationId: intent.integration_id,
-      candidateCommit,
-      targetRef: currentRun.target_ref,
-    });
-
-    const intStream = `run:${runId}`;
-    const integrationOutbox: OutboxEventEnvelope = {
-      schema_version: 1,
-      event_id: generateUlid(),
-      source_id: this.sourceId,
-      stream: intStream,
-      seq: this.repo.peekNextStreamSeq(intStream),
-      epoch: null,
-      occurred_at: new Date().toISOString(),
-      fencing_token: fencingToken,
-      provenance: {
-        origin: 'system',
-        integrity: 'verified',
-        taint: 'clean',
-        review: 'unreviewed',
-        channel: 'uds_orchestrator',
-      },
-      event_type: 'integration.finished',
-      payload: {
-        integration_id: intent.integration_id,
-        expected_head: expectedHead,
-        candidate_commit: candidateCommit,
-        target_ref: currentRun.target_ref,
-        status: 'integrated',
-      },
-    };
-
-    this.repo.finishAttempt({
-      attemptId: attempt.attempt_id,
-      status: 'COMPLETED',
-      diffHash: gateResult.diffHash,
-      countedAgainstRepair: false,
-    });
-
-    const approvedRun = this.repo.commitIntegrationAndApprove({
-      integrationId: intent.integration_id,
-      runId,
-      expectedFencingToken: fencingToken,
-      candidateCommit,
-      outboxEnvelope: integrationOutbox,
-    });
-    this.recordTerminalOutcome(approvedRun, executionId);
-    return approvedRun;
   }
 }

@@ -17,7 +17,7 @@ function lockFile(home: string): number {
   );
 }
 
-function tryLock(fd: number): boolean {
+export function tryExclusiveFileLock(fd: number): boolean {
   // flock locks the open file description inherited as fd 0. The lock survives the
   // utility's exit and the kernel releases it when this process closes its fd or dies.
   const result = spawnSync('flock', ['--exclusive', '--nonblock', '0'], {
@@ -25,7 +25,7 @@ function tryLock(fd: number): boolean {
   });
   if (result.status === 0) return true;
   if (result.status === 1 && result.stderr.length === 0) return false;
-  throw result.error ?? new Error('Could not acquire Linux flock for orch daemon.lock');
+  throw result.error ?? new Error('Could not acquire Linux flock for Orchestrator lock');
 }
 
 export function acquireDaemonLock(
@@ -37,7 +37,8 @@ export function acquireDaemonLock(
 } {
   const fd = lockFile(home);
   try {
-    if (!tryLock(fd)) throw new Error('An Orchestrator process already owns daemon.lock');
+    if (!tryExclusiveFileLock(fd))
+      throw new Error('An Orchestrator process already owns daemon.lock');
     const startTime = readProcessIdentity(process.pid)?.procStartTime;
     if (!startTime) throw new Error('Cannot verify daemon PID start time');
     const publish = (isReady: boolean) => {
@@ -64,7 +65,7 @@ export function acquireDaemonLock(
 export function daemonStatus(home: string): DaemonStatus {
   const fd = lockFile(home);
   try {
-    if (tryLock(fd)) return { state: 'stopped' };
+    if (tryExclusiveFileLock(fd)) return { state: 'stopped' };
     let data: unknown;
     try {
       data = JSON.parse(fs.readFileSync(fd, 'utf8'));

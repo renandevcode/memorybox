@@ -59,3 +59,5 @@ export {
 
 export * from './agy-checker-adapter.js';
 export { CouncilCliAdapter, type CouncilCliAdapterOptions } from './council-cli-adapter.js';
+
+export { PooledMakerAdapter, type PooledMakerOptions } from './pooled-maker-adapter.js';

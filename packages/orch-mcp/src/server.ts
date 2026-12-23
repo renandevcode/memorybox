@@ -203,13 +203,13 @@ export function createOrchMcpServer({
   );
   server.registerTool(
     'provider_policy_get',
-    { description: 'Show which Checker providers the Orchestrator may use.', inputSchema: {} },
+    { description: 'Show provider overrides for the configured worker pools.', inputSchema: {} },
     () =>
       repo
         ? result({
             ...repo.getProviderPolicy(),
             effective_default:
-              'The configured daemon Checker pool; an empty allowlist means automatic selection.',
+              'The configured daemon worker pools; an empty allowlist means automatic selection.',
             exogeneity:
               'Only eligible providers outside each diff author set can review; the rule is never relaxed.',
           })
@@ -218,8 +218,7 @@ export function createOrchMcpServer({
   server.registerTool(
     'provider_policy_set',
     {
-      description:
-        'Set allowed, excluded and preferred Checker providers in plain structured choices.',
+      description: 'Set allowed, excluded and preferred providers for the configured worker pools.',
       inputSchema: ProviderPolicyInputSchema,
     },
     (input) => {

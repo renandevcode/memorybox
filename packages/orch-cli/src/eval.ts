@@ -179,6 +179,8 @@ async function reviewOne(input: {
     return {
       provider: input.checker.modelIdentity.model_provider,
       model_id: input.checker.modelIdentity.model_id,
+      quota_pool_id: input.checker.modelIdentity.quota_pool_id,
+      cost_usd: result.costUsd,
       identity_verified: input.checker.modelIdentity.identity_verified,
       outcome: result.outcome,
       verdict: result.result?.verdict ?? null,
