@@ -25,7 +25,16 @@ import type {
 } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 import type { ContextCompilerPort } from './context-client.js';
-import { runGit } from './git-worktree.js';
+import type { DoctorReport } from './doctor.js';
+import { isAccessibleGitRepo, runGit } from './git-worktree.js';
+import {
+  createSafeInitialCommit,
+  inspectRepoPreflight,
+  runBaselineGatePreflight,
+  type BaselineGatePreflightResult,
+  type RepoPreflightReport,
+} from './repo-preflight.js';
+import { resolveGateCatalogAtCommit, resolveGateCatalogForRepo } from './repo-stack.js';
 import { DEFAULT_DECISION_TTL_MS } from './runner.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
 
@@ -50,12 +59,19 @@ export interface RequestPlanApprovalResult {
 export type DraftPlanServiceInput = Omit<PlanDraftInput, 'base_sha'> & {
   readonly base_sha?: string;
   readonly fetch_memory_constraints?: boolean;
+  /**
+   * When `true` on a repository without `HEAD`, creates a safe initial commit (checking
+   * `.gitignore` and scanning with `@memorybox/redaction`, fail-closed on secrets) so planning
+   * can anchor to a real `base_sha`.
+   */
+  readonly create_initial_commit?: boolean;
 };
 
 export interface DraftPlanServiceResult extends PlanDraftResult {
   readonly resolved_base_sha: string;
   readonly memory_context_used: boolean;
   readonly warnings: readonly string[];
+  readonly preflight?: RepoPreflightReport;
 }
 
 export type McpSubmitPlanResult =
@@ -91,9 +107,18 @@ export type McpSubmitPlanResult =
         | 'CHALLENGE_NOT_FOUND'
         | 'SPEC_HASH_MISMATCH'
         | 'APPROVAL_DENIED_OR_EXPIRED'
-        | 'FORBIDDEN_SELF_APPROVAL_FIELD';
+        | 'FORBIDDEN_SELF_APPROVAL_FIELD'
+        | 'PREFLIGHT_FAILED'
+        | 'PREFLIGHT_MISSING_HEAD'
+        | 'PREFLIGHT_UNCOMMITTED_CHANGES'
+        | 'PREFLIGHT_BASELINE_FAILED';
       readonly message: string;
       readonly validation?: ValidatePlanResponse;
+      readonly preflight?: {
+        readonly doctor?: DoctorReport;
+        readonly repo?: RepoPreflightReport;
+        readonly baseline?: BaselineGatePreflightResult;
+      };
     };
 
 export interface PlanStatusQuery {
@@ -190,6 +215,8 @@ export class PlanSubmissionService {
   private readonly repo: OrchestratorRepository;
   private readonly defaultTtlMs: number;
   private readonly contextClient?: ContextCompilerPort;
+  private readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
+  private readonly runBaselineGate: boolean;
   private readonly onPlanApprovalRequested?: (
     approval: PlanApprovalRecord,
   ) => Promise<boolean> | boolean;
@@ -198,11 +225,15 @@ export class PlanSubmissionService {
     readonly repo: OrchestratorRepository;
     readonly defaultTtlMs?: number;
     readonly contextClient?: ContextCompilerPort;
+    readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
+    readonly runBaselineGate?: boolean;
     readonly onPlanApprovalRequested?: (approval: PlanApprovalRecord) => Promise<boolean> | boolean;
   }) {
     this.repo = options.repo;
     this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_DECISION_TTL_MS;
     this.contextClient = options.contextClient;
+    this.preflightChecker = options.preflightChecker;
+    this.runBaselineGate = options.runBaselineGate ?? true;
     this.onPlanApprovalRequested = options.onPlanApprovalRequested;
   }
 
@@ -219,6 +250,72 @@ export class PlanSubmissionService {
     const warnings: string[] = [];
     const baseRef = input.base_ref ?? 'HEAD';
     let resolvedBaseSha = input.base_sha;
+    let preflight: RepoPreflightReport | undefined;
+
+    if (await isAccessibleGitRepo(input.repo_path)) {
+      preflight = await inspectRepoPreflight(input.repo_path);
+      if (
+        !preflight.hasHead &&
+        (resolvedBaseSha === undefined || resolvedBaseSha.trim().length === 0)
+      ) {
+        if (input.create_initial_commit === true) {
+          const initialCommit = await createSafeInitialCommit(input.repo_path);
+          resolvedBaseSha = initialCommit.commitSha;
+          preflight = await inspectRepoPreflight(input.repo_path);
+          warnings.push(
+            `Created safe initial commit ${resolvedBaseSha.slice(0, 10)} (${initialCommit.filesCommitted} file(s), gitignore=${initialCommit.createdGitignore ? 'created' : 'existing'})`,
+          );
+        } else {
+          const proposal = preflight.initialCommitProposal;
+          const allTouches = Array.from(new Set(input.tasks.flatMap((t) => t.touches_paths)));
+          const availableGates = Object.keys(
+            options?.catalog ??
+              resolveGateCatalogForRepo(input.repo_path, {
+                mode: 'planning',
+                touchesPathsHint: allTouches,
+              }).catalog,
+          ).sort();
+          const proposalHint =
+            proposal !== null && !proposal.safeToCommit
+              ? `Secret scan blocked initial commit (${proposal.secretsFoundCount} finding(s): ${proposal.secretSummary ?? 'secrets detected'}). Remove secrets before committing.`
+              : `Repository has no HEAD commit yet (${proposal?.candidateFilesCount ?? 0} file(s), .gitignore=${proposal?.hasGitignore ? 'present' : 'missing'}, secrets=0). Pass create_initial_commit: true or create an initial commit before approval.`;
+          warnings.push(proposalHint);
+          return {
+            draft: {
+              schema_version: 1,
+              plan_id: input.plan_id ?? 'plan-awaiting-initial-commit',
+              version: input.version ?? 1,
+              repo_path: input.repo_path,
+              base_ref: baseRef,
+              tasks: input.tasks,
+            },
+            validation: {
+              valid: false,
+              task_risks: [],
+              errors: [
+                {
+                  code: 'REPO_MISSING_HEAD',
+                  path: 'base_sha',
+                  message: proposalHint,
+                },
+              ],
+              warnings: [],
+            },
+            available_gates: availableGates,
+            resolved_base_sha: '',
+            memory_context_used: false,
+            warnings,
+            preflight,
+          };
+        }
+      }
+
+      if (preflight.isDirty) {
+        warnings.push(
+          `Repository has ${preflight.uncommittedChanges.length} uncommitted change(s): ${redactText(preflight.uncommittedChanges.slice(0, 10).join(', ')).redacted}. Commit or explicitly acknowledge them before approval.`,
+        );
+      }
+    }
 
     if (resolvedBaseSha === undefined || resolvedBaseSha.trim().length === 0) {
       const rev = await runGit(input.repo_path, [
@@ -233,9 +330,17 @@ export class PlanSubmissionService {
     const mergedConstraints: PlanConstraint[] = [...(input.constraints ?? [])];
     let memoryContextUsed = false;
 
+    const allTouches = Array.from(new Set(input.tasks.flatMap((t) => t.touches_paths)));
+    const effectiveCatalog =
+      options?.catalog ??
+      resolveGateCatalogAtCommit(input.repo_path, resolvedBaseSha, {
+        mode: 'planning',
+        touchesPathsHint: allTouches,
+      }).catalog;
+
     const initial = buildPlanDraft(
       { ...input, base_ref: baseRef, base_sha: resolvedBaseSha },
-      { catalog: options?.catalog },
+      { catalog: effectiveCatalog },
     );
     const initialPlan = initial.validation.plan;
     if (
@@ -245,7 +350,6 @@ export class PlanSubmissionService {
       this.contextClient !== undefined
     ) {
       try {
-        const allTouches = Array.from(new Set(input.tasks.flatMap((t) => t.touches_paths)));
         const firstTask = input.tasks[0];
         const ctxResp = await this.contextClient.compile(
           {
@@ -324,7 +428,7 @@ export class PlanSubmissionService {
             base_sha: resolvedBaseSha,
             constraints: mergedConstraints,
           },
-          { catalog: options?.catalog },
+          { catalog: effectiveCatalog },
         );
 
     return {
@@ -332,10 +436,60 @@ export class PlanSubmissionService {
       resolved_base_sha: resolvedBaseSha,
       memory_context_used: memoryContextUsed,
       warnings,
+      ...(preflight !== undefined ? { preflight } : {}),
     };
   }
 
   validate(rawInput: unknown, options?: LintPlanSpecOptions): ValidatePlanResponse {
+    if (options?.catalog !== undefined) {
+      return validatePlan(rawInput, options);
+    }
+    if (rawInput !== null && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+      const candidate = rawInput as {
+        readonly repo_path?: unknown;
+        readonly base_sha?: unknown;
+        readonly tasks?: unknown;
+      };
+      if (typeof candidate.repo_path === 'string' && candidate.repo_path.trim().length > 0) {
+        const touchesHint = Array.isArray(candidate.tasks)
+          ? candidate.tasks.flatMap((t) =>
+              t !== null &&
+              typeof t === 'object' &&
+              Array.isArray((t as { readonly touches_paths?: unknown }).touches_paths)
+                ? ((t as { readonly touches_paths: unknown[] }).touches_paths.filter(
+                    (p): p is string => typeof p === 'string',
+                  ) as string[])
+                : [],
+            )
+          : [];
+        try {
+          const resolved =
+            typeof candidate.base_sha === 'string' && /^[0-9a-f]{40}$/i.test(candidate.base_sha)
+              ? resolveGateCatalogAtCommit(candidate.repo_path, candidate.base_sha, {
+                  mode: 'planning',
+                  touchesPathsHint: touchesHint,
+                })
+              : resolveGateCatalogForRepo(candidate.repo_path, {
+                  mode: 'planning',
+                  touchesPathsHint: touchesHint,
+                });
+          return validatePlan(rawInput, { ...options, catalog: resolved.catalog });
+        } catch (err) {
+          return {
+            valid: false,
+            task_risks: [],
+            errors: [
+              {
+                code: 'INVALID_GATE_CONFIG',
+                path: '.orch/gate.yml',
+                message: redactText(err instanceof Error ? err.message : String(err)).redacted,
+              },
+            ],
+            warnings: [],
+          };
+        }
+      }
+    }
     return validatePlan(rawInput, options);
   }
 
@@ -425,6 +579,7 @@ export class PlanSubmissionService {
       readonly ttlMs?: number;
       readonly lintOptions?: LintPlanSpecOptions;
       readonly nowIso?: string;
+      readonly acknowledgeUncommitted?: boolean;
     },
   ): Promise<McpSubmitPlanResult> {
     for (const envelope of [options?.rawEnvelope, rawPlan]) {
@@ -540,6 +695,65 @@ export class PlanSubmissionService {
 
     const plan = validation.plan;
     const specHash = validation.spec_hash;
+
+    // Pre-approval mandatory preflight (Fase 2.2-A): surface environment, HEAD, uncommitted
+    // changes, and baseline Gate failures BEFORE sending a Telegram approval card.
+    if (this.preflightChecker !== undefined) {
+      const doctor = await this.preflightChecker();
+      if (!doctor.ok) {
+        return {
+          status: 'REJECTED',
+          auto_approved: false,
+          code: 'PREFLIGHT_FAILED',
+          message: redactText(`Preflight (orch doctor) failed before approval: ${doctor.summary}`)
+            .redacted,
+          preflight: { doctor },
+        };
+      }
+    }
+
+    if (await isAccessibleGitRepo(plan.repo_path)) {
+      const repoPreflight = await inspectRepoPreflight(plan.repo_path);
+      if (!repoPreflight.hasHead) {
+        return {
+          status: 'REJECTED',
+          auto_approved: false,
+          code: 'PREFLIGHT_MISSING_HEAD',
+          message:
+            'Repository has no HEAD commit yet. Run plan_draft with create_initial_commit: true (or commit a clean baseline) before requesting approval.',
+          preflight: { repo: repoPreflight },
+        };
+      }
+      if (repoPreflight.isDirty && options?.acknowledgeUncommitted !== true) {
+        return {
+          status: 'REJECTED',
+          auto_approved: false,
+          code: 'PREFLIGHT_UNCOMMITTED_CHANGES',
+          message: redactText(
+            `Repository has ${repoPreflight.uncommittedChanges.length} uncommitted change(s) (${repoPreflight.uncommittedChanges.slice(0, 10).join(', ')}). Commit them or explicitly confirm acknowledge_uncommitted: true before approval.`,
+          ).redacted,
+          preflight: { repo: repoPreflight },
+        };
+      }
+      if (this.runBaselineGate) {
+        const baseline = await runBaselineGatePreflight({
+          repoPath: plan.repo_path,
+          baseSha: plan.base_sha,
+          plan,
+          catalog: options?.lintOptions?.catalog,
+        });
+        if (!baseline.ok) {
+          return {
+            status: 'REJECTED',
+            auto_approved: false,
+            code: 'PREFLIGHT_BASELINE_FAILED',
+            message: baseline.summaryRedacted,
+            preflight: { repo: repoPreflight, baseline },
+          };
+        }
+      }
+    }
+
     const expiresAt = new Date(
       effectiveNowMs + (options?.ttlMs ?? this.defaultTtlMs),
     ).toISOString();

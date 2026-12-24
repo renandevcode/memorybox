@@ -448,3 +448,257 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
     handle.close();
   }
 });
+
+it('detects repository stack in plan_draft/plan_validate (Python, Go, Node without typecheck, and unknown fail-closed)', async () => {
+  const initRepoWithFiles = async (files: Record<string, string>) => {
+    const repoPath = temp();
+    for (const [rel, content] of Object.entries(files)) {
+      const full = join(repoPath, rel);
+      await mkdir(join(full, '..'), { recursive: true });
+      await writeFile(full, content, 'utf8');
+    }
+    await runGit(repoPath, ['init', '-b', 'main']);
+    await runGit(repoPath, [
+      '-c',
+      'user.name=Tester',
+      '-c',
+      'user.email=test@example.test',
+      'add',
+      '-A',
+    ]);
+    await runGit(repoPath, [
+      '-c',
+      'user.name=Tester',
+      '-c',
+      'user.email=test@example.test',
+      'commit',
+      '-m',
+      'seed',
+    ]);
+    return repoPath;
+  };
+
+  const handle = openOrchestratorDb({ dbPath: join(temp(), 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo });
+  const { client, call } = await connectPlanner(service, repo);
+
+  try {
+    // 1. Pure Python repo (foco.py + tests/test_foco.py, no package.json)
+    const pyRepo = await initRepoWithFiles({
+      'foco.py': 'def add(a, b):\n    return a + b\n',
+      'tests/test_foco.py': 'from foco import add\n\ndef test_add():\n    assert add(1, 2) == 3\n',
+    });
+    const pyDraft = await call<{
+      draft: PlanSpec;
+      validation: { valid: boolean };
+      available_gates: string[];
+    }>('plan_draft', {
+      repo_path: pyRepo,
+      tasks: [
+        { id: 't1', title: 'Update foco', objective: 'Update foco.py', touches_paths: ['foco.py'] },
+      ],
+    });
+    expect(pyDraft.validation.valid).toBe(true);
+    expect(pyDraft.available_gates).toContain('test');
+    expect(pyDraft.available_gates).not.toContain('typecheck');
+    expect(pyDraft.draft.tasks[0]?.acceptance.map((c) => c.cmd)).toEqual(['test']);
+    // Explicitly requesting typecheck on a pure Python repo must fail validation
+    const pyInvalid = await call<{ valid: boolean }>('plan_validate', {
+      plan: {
+        ...pyDraft.draft,
+        tasks: [{ ...pyDraft.draft.tasks[0]!, acceptance: [{ cmd: 'typecheck', required: true }] }],
+      },
+    });
+    expect(pyInvalid.valid).toBe(false);
+
+    // 2. Go repo (go.mod)
+    const goRepo = await initRepoWithFiles({
+      'go.mod': 'module example.com/demo\n\ngo 1.22\n',
+      'main.go': 'package main\nfunc main() {}\n',
+    });
+    const goDraft = await call<{
+      draft: PlanSpec;
+      validation: { valid: boolean };
+      available_gates: string[];
+    }>('plan_draft', {
+      repo_path: goRepo,
+      tasks: [
+        { id: 't1', title: 'Update main', objective: 'Update main.go', touches_paths: ['main.go'] },
+      ],
+    });
+    expect(goDraft.validation.valid).toBe(true);
+    expect(goDraft.available_gates).toEqual(expect.arrayContaining(['test', 'build', 'lint']));
+    expect(goDraft.available_gates).not.toContain('typecheck');
+    expect(goDraft.draft.tasks[0]?.acceptance.map((c) => c.cmd)).toEqual(['test']);
+
+    // 3. Node repo with package.json that has test but NO typecheck script
+    const nodeNoTcRepo = await initRepoWithFiles({
+      'package.json': JSON.stringify({ name: 'plain-node', scripts: { test: 'node --test' } }),
+      'index.js': 'export const ok = true;\n',
+    });
+    const nodeDraft = await call<{
+      draft: PlanSpec;
+      validation: { valid: boolean };
+      available_gates: string[];
+    }>('plan_draft', {
+      repo_path: nodeNoTcRepo,
+      tasks: [
+        {
+          id: 't1',
+          title: 'Update index',
+          objective: 'Edit index.js',
+          touches_paths: ['index.js'],
+        },
+      ],
+    });
+    expect(nodeDraft.validation.valid).toBe(true);
+    expect(nodeDraft.available_gates).toContain('test');
+    expect(nodeDraft.available_gates).not.toContain('typecheck');
+    expect(nodeDraft.draft.tasks[0]?.acceptance.map((c) => c.cmd)).toEqual(['test']);
+
+    // 4. Unknown non-empty stack: fail-closed when no valid check exists
+    const unknownRepo = await initRepoWithFiles({
+      'README.md': '# Docs only\n',
+    });
+    const unknownDraft = await call<{
+      draft: PlanSpec;
+      validation: { valid: boolean; errors: Array<{ code: string; path: string }> };
+      available_gates: string[];
+    }>('plan_draft', {
+      repo_path: unknownRepo,
+      tasks: [
+        {
+          id: 't1',
+          title: 'Edit readme',
+          objective: 'Update README',
+          touches_paths: ['README.md'],
+        },
+      ],
+    });
+    expect(unknownDraft.validation.valid).toBe(false);
+    expect(unknownDraft.available_gates).toEqual(['file_exists', 'grep']);
+    expect(
+      unknownDraft.validation.errors.some(
+        (e) => e.code === 'NO_REQUIRED_ACCEPTANCE_CHECK' || e.path.includes('acceptance'),
+      ),
+    ).toBe(true);
+  } finally {
+    await client.close();
+    handle.close();
+  }
+});
+
+it('enforces Fase 2.2-A preflight in plan_draft and plan_submit (unborn HEAD, dirty repo, red baseline, and doctor failure)', async () => {
+  const handle = openOrchestratorDb({ dbPath: join(temp(), 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  let doctorOk = true;
+  const service = new PlanSubmissionService({
+    repo,
+    preflightChecker: () => ({
+      ok: doctorOk,
+      checked_at: new Date().toISOString(),
+      user: 'tester',
+      effective_path: '/usr/bin',
+      checks: doctorOk
+        ? [{ id: 'bwrap', status: 'pass', message: 'ok' }]
+        : [{ id: 'codex', status: 'fail', message: 'codex missing', remediation: 'install codex' }],
+      summary: doctorOk ? 'orch doctor OK' : 'orch doctor FALHOU (1 erro(s): codex)',
+    }),
+  });
+  const { client, call } = await connectPlanner(service, repo);
+
+  try {
+    // 1. Unborn HEAD -> plan_draft offers safe initial commit proposal instead of crashing
+    const unbornRepo = temp();
+    await runGit(unbornRepo, ['init', '-b', 'main']);
+    await writeFile(join(unbornRepo, 'foco.py'), 'def add(a, b):\n    return a + b\n', 'utf8');
+    await mkdir(join(unbornRepo, 'tests'), { recursive: true });
+    await writeFile(
+      join(unbornRepo, 'tests', 'test_foco.py'),
+      'import unittest\nfrom foco import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n',
+      'utf8',
+    );
+    const unbornDraft = await call<{
+      validation: { valid: boolean; errors: Array<{ code: string }> };
+      preflight?: { hasHead: boolean; initialCommitProposal?: { safeToCommit: boolean } };
+    }>('plan_draft', {
+      repo_path: unbornRepo,
+      tasks: [
+        { id: 't1', title: 'Edit foco', objective: 'Update foco.py', touches_paths: ['foco.py'] },
+      ],
+    });
+    expect(unbornDraft.validation.valid).toBe(false);
+    expect(unbornDraft.validation.errors.some((e) => e.code === 'REPO_MISSING_HEAD')).toBe(true);
+    expect(unbornDraft.preflight?.hasHead).toBe(false);
+    expect(unbornDraft.preflight?.initialCommitProposal?.safeToCommit).toBe(true);
+
+    // Passing create_initial_commit: true creates safe initial commit and drafts cleanly
+    const committedDraft = await call<{
+      draft: PlanSpec;
+      validation: { valid: boolean };
+      resolved_base_sha: string;
+    }>('plan_draft', {
+      repo_path: unbornRepo,
+      create_initial_commit: true,
+      tasks: [
+        { id: 't1', title: 'Edit foco', objective: 'Update foco.py', touches_paths: ['foco.py'] },
+      ],
+    });
+    expect(committedDraft.validation.valid).toBe(true);
+    expect(committedDraft.resolved_base_sha).toMatch(/^[0-9a-f]{40}$/);
+
+    // 2. Dirty repo -> plan_submit blocks with PREFLIGHT_UNCOMMITTED_CHANGES unless acknowledged
+    await writeFile(join(unbornRepo, 'foco.py'), 'def add(a, b):\n    return a + b + 1\n', 'utf8');
+    const dirtySubmit = await call<{ status: string; code: string }>('plan_submit', {
+      plan: committedDraft.draft,
+    });
+    expect(dirtySubmit).toMatchObject({
+      status: 'REJECTED',
+      code: 'PREFLIGHT_UNCOMMITTED_CHANGES',
+    });
+
+    // Clean repo back up, then test failing doctor preflight
+    await runGit(unbornRepo, ['checkout', '--', 'foco.py']);
+    doctorOk = false;
+    const doctorBlocked = await call<{ status: string; code: string }>('plan_submit', {
+      plan: committedDraft.draft,
+    });
+    expect(doctorBlocked).toMatchObject({ status: 'REJECTED', code: 'PREFLIGHT_FAILED' });
+
+    // Restore doctor -> red baseline commit must block with PREFLIGHT_BASELINE_FAILED
+    doctorOk = true;
+    await writeFile(
+      join(unbornRepo, 'tests', 'test_foco.py'),
+      'import unittest\n\nclass T(unittest.TestCase):\n    def test_broken(self):\n        self.assertEqual(1, 2)\n',
+      'utf8',
+    );
+    await runGit(unbornRepo, ['add', '-A']);
+    await runGit(unbornRepo, [
+      '-c',
+      'user.name=Tester',
+      '-c',
+      'user.email=test@example.test',
+      'commit',
+      '-m',
+      'break baseline',
+    ]);
+    const redDraft = await call<{ draft: PlanSpec; validation: { valid: boolean } }>('plan_draft', {
+      repo_path: unbornRepo,
+      tasks: [
+        { id: 't1', title: 'Edit foco', objective: 'Update foco.py', touches_paths: ['foco.py'] },
+      ],
+    });
+    expect(redDraft.validation.valid).toBe(true);
+    const redSubmit = await call<{ status: string; code: string }>('plan_submit', {
+      plan: redDraft.draft,
+    });
+    expect(redSubmit).toMatchObject({
+      status: 'REJECTED',
+      code: 'PREFLIGHT_BASELINE_FAILED',
+    });
+  } finally {
+    await client.close();
+    handle.close();
+  }
+}, 20_000);

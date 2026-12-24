@@ -12,6 +12,7 @@ import {
   resolveWorktreesRoot,
   runGit,
 } from './git-worktree.js';
+import { resolveGateCatalogAtCommit } from './repo-stack.js';
 import {
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
@@ -216,7 +217,9 @@ async function copyMakerChangesToCounterexampleWorktree(input: {
 export async function runCounterexampleInDisposableWorktree(
   input: RunCounterexampleInput,
 ): Promise<CounterexampleExecutionResult> {
-  const catalog = input.catalog ?? DEFAULT_GATE_CATALOG;
+  const catalog =
+    input.catalog ??
+    resolveGateCatalogAtCommit(input.repoPath, input.baseSha, { mode: 'runtime' }).catalog;
   const parsed = parseSafeCounterexampleCommand(input.commandOrTest, catalog);
   if (!parsed.safe) {
     return {

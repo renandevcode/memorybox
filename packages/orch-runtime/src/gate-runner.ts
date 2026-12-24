@@ -20,6 +20,7 @@ import {
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 import { collectWorktreeChanges, findModifiedGateConfigs } from './git-worktree.js';
+import { resolveGateCatalogAtCommit } from './repo-stack.js';
 import type { ProcessSupervisor } from './supervisor.js';
 
 export interface GateCheckOutcome {
@@ -162,8 +163,24 @@ async function runBuiltinGate(
 export async function runDeterministicGates(
   input: RunDeterministicGatesInput,
 ): Promise<DeterministicGateSuiteResult> {
-  const catalog = input.catalog ?? DEFAULT_GATE_CATALOG;
   const sourceId = input.sourceId ?? 'orchestrator';
+  let resolvedRepoGates: ReturnType<typeof resolveGateCatalogAtCommit> | null = null;
+  let gateConfigLoadError: string | null = null;
+  if (input.catalog === undefined) {
+    try {
+      // SEC-005 / Fase 2.2-A: ALWAYS read Gate stack & optional `.orch/gate.yml` strictly from
+      // the immutable `baseSha` commit — NEVER from files edited by the Maker in `worktreePath`.
+      resolvedRepoGates = resolveGateCatalogAtCommit(input.worktreePath, input.baseSha, {
+        mode: 'runtime',
+      });
+    } catch (err) {
+      gateConfigLoadError = redactText(
+        `Invalid base-commit Gate configuration at ${input.baseSha}: ${err instanceof Error ? err.message : String(err)}`,
+      ).redacted;
+    }
+  }
+  const catalog = input.catalog ?? resolvedRepoGates?.catalog ?? DEFAULT_GATE_CATALOG;
+  const detectedStackKind = resolvedRepoGates?.stack.kind ?? 'custom';
 
   const collected = await collectWorktreeChanges(input.worktreePath, input.baseSha);
 
@@ -246,8 +263,59 @@ export async function runDeterministicGates(
     };
   }
 
+  if (gateConfigLoadError !== null) {
+    const fp = computeFailureFingerprint('gate_config_base', 2, gateConfigLoadError);
+    input.repo.recordGateRun({
+      runId: input.runId,
+      attemptId: input.attemptId,
+      executionId: input.makerExecutionId,
+      gateId: 'gate_config_base',
+      status: 'errored',
+      exitCode: 2,
+      durationMs: 0,
+      configSha: input.baseSha,
+      failureFingerprint: fp,
+      outputRedacted: gateConfigLoadError,
+      outboxEnvelope: buildGateOutboxEnvelope({
+        repo: input.repo,
+        sourceId,
+        runId: input.runId,
+        fencingToken: input.fencingToken,
+        gateId: 'gate_config_base',
+        executionId: input.makerExecutionId,
+        status: 'errored',
+        exitCode: 2,
+        durationMs: 0,
+        baseSha: input.baseSha,
+        failureFingerprint: fp,
+        summary: gateConfigLoadError.slice(0, 500),
+      }),
+    });
+    return {
+      passed: false,
+      scopeGuard,
+      changes: collected.changes,
+      diffHash: collected.diffHash,
+      diffRedacted: collected.diffRedacted,
+      checks: [
+        {
+          gateId: 'gate_config_base',
+          required: true,
+          status: 'errored',
+          exitCode: 2,
+          durationMs: 0,
+          failureFingerprint: fp,
+          outputRedacted: gateConfigLoadError,
+        },
+      ],
+      primaryFailureFingerprint: fp,
+      redactedFeedback: gateConfigLoadError,
+    };
+  }
+
   const checks: GateCheckOutcome[] = [];
   let allRequiredPassed = true;
+  let executedRequiredChecks = 0;
   let primaryFailureFingerprint: ContentHash | null = null;
   const feedbackParts: string[] = [];
 
@@ -255,6 +323,51 @@ export async function runDeterministicGates(
     const check = input.task.acceptance[i]!;
     const def = catalog[check.cmd];
     if (def === undefined) {
+      // If a known catalog gate (e.g. `typecheck` or `pnpm` script) is inapplicable to the
+      // detected repository stack, do NOT execute pnpm/typecheck; mark it skipped and rely on
+      // the fail-closed check below if zero valid required checks execute.
+      const knownInDefaultCatalog =
+        resolvedRepoGates !== null && DEFAULT_GATE_CATALOG[check.cmd] !== undefined;
+      if (knownInDefaultCatalog) {
+        const skipMsg = `Gate "${check.cmd}" skipped: not applicable for detected "${detectedStackKind}" repository stack`;
+        input.repo.recordGateRun({
+          runId: input.runId,
+          attemptId: input.attemptId,
+          executionId: input.makerExecutionId,
+          gateId: check.cmd,
+          status: 'skipped',
+          exitCode: 0,
+          durationMs: 0,
+          configSha: input.baseSha,
+          failureFingerprint: null,
+          outputRedacted: skipMsg,
+          outboxEnvelope: buildGateOutboxEnvelope({
+            repo: input.repo,
+            sourceId,
+            runId: input.runId,
+            fencingToken: input.fencingToken,
+            gateId: check.cmd,
+            executionId: input.makerExecutionId,
+            status: 'skipped',
+            exitCode: 0,
+            durationMs: 0,
+            baseSha: input.baseSha,
+            failureFingerprint: null,
+            summary: skipMsg,
+          }),
+        });
+        checks.push({
+          gateId: check.cmd,
+          required: check.required,
+          status: 'skipped',
+          exitCode: 0,
+          durationMs: 0,
+          failureFingerprint: null,
+          outputRedacted: skipMsg,
+        });
+        continue;
+      }
+
       const msg = `Unregistered gate_id "${check.cmd}" rejected at runtime (SEC-005)`;
       const fp = computeFailureFingerprint(check.cmd, 2, msg);
       checks.push({
@@ -268,10 +381,15 @@ export async function runDeterministicGates(
       });
       if (check.required) {
         allRequiredPassed = false;
+        executedRequiredChecks += 1;
         primaryFailureFingerprint ??= fp;
         feedbackParts.push(`[${check.cmd}] ${msg}`);
       }
       continue;
+    }
+
+    if (check.required) {
+      executedRequiredChecks += 1;
     }
 
     const startMs = Date.now();
@@ -308,6 +426,8 @@ export async function runDeterministicGates(
         safeGateEnv[k] = v;
       }
       safeGateEnv['MEMORYBOX_ROLE'] = 'executor';
+      safeGateEnv['PYTHONDONTWRITEBYTECODE'] = '1';
+      safeGateEnv['GOCACHE'] = '/tmp/go-build-cache';
 
       const supervised = await input.supervisor.run({
         executable: cmd.executable,
@@ -422,6 +542,51 @@ export async function runDeterministicGates(
       primaryFailureFingerprint ??= failureFingerprint;
       feedbackParts.push(`[${check.cmd} exit=${exitCode}]\n${outputRedacted.slice(0, 2000)}`);
     }
+  }
+
+  // Fail-closed: if zero required deterministic gates actually ran (for example, all checks
+  // were skipped as incompatible with the detected stack), never approve the candidate.
+  if (executedRequiredChecks === 0) {
+    const noCheckMsg = `No applicable required deterministic gate executed for detected "${detectedStackKind}" repository stack (fail-closed)`;
+    const fp = computeFailureFingerprint('stack_gate_guard', 2, noCheckMsg);
+    input.repo.recordGateRun({
+      runId: input.runId,
+      attemptId: input.attemptId,
+      executionId: input.makerExecutionId,
+      gateId: 'stack_gate_guard',
+      status: 'errored',
+      exitCode: 2,
+      durationMs: 0,
+      configSha: input.baseSha,
+      failureFingerprint: fp,
+      outputRedacted: noCheckMsg,
+      outboxEnvelope: buildGateOutboxEnvelope({
+        repo: input.repo,
+        sourceId,
+        runId: input.runId,
+        fencingToken: input.fencingToken,
+        gateId: 'stack_gate_guard',
+        executionId: input.makerExecutionId,
+        status: 'errored',
+        exitCode: 2,
+        durationMs: 0,
+        baseSha: input.baseSha,
+        failureFingerprint: fp,
+        summary: noCheckMsg,
+      }),
+    });
+    checks.push({
+      gateId: 'stack_gate_guard',
+      required: true,
+      status: 'errored',
+      exitCode: 2,
+      durationMs: 0,
+      failureFingerprint: fp,
+      outputRedacted: noCheckMsg,
+    });
+    allRequiredPassed = false;
+    primaryFailureFingerprint ??= fp;
+    feedbackParts.push(`[stack_gate_guard] ${noCheckMsg}`);
   }
 
   return {

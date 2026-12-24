@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { EventIdSchema, type PlanSpec } from '@memorybox/contracts';
+import { EventIdSchema, type PlanSpec, type PlanTask } from '@memorybox/contracts';
 import {
+  DEFAULT_GATE_CATALOG,
   InvalidStateTransitionError,
+  OrchGateConfigError,
+  TRANSIENT_BACKOFF_SCHEDULE_MS,
+  applyOrchGateConfigToCatalog,
   assertValidTaskRunTransition,
   canTransitionTaskRun,
+  classifyExecutionFailure,
   computeCanonicalSpecHash,
   computeDiffHash,
   computeFailureFingerprint,
+  computeLoopSignature,
   detectExecutionLoop,
   evaluateScopeGuard,
   generateUlid,
+  isSetupScriptPath,
   lintPlanSpec,
+  parseOrchGateConfig,
 } from '../src/index.js';
 
 function makeValidPlan(overrides?: Partial<PlanSpec>): PlanSpec {
@@ -238,5 +246,169 @@ describe('@memorybox/orch-core', () => {
         currentDiffHash: diffHash,
       }),
     ).toMatchObject({ loopDetected: true, reason: 'IDENTICAL_DIFF_LOOP' });
+
+    const loopSig1 = computeLoopSignature({
+      normalizedErrorFingerprint: fp1,
+      touchedPaths: ['src/b.ts', 'src/a.ts'],
+      diffHash,
+    });
+    const loopSig2 = computeLoopSignature({
+      normalizedErrorFingerprint: fp2,
+      touchedPaths: ['src/a.ts', 'src/b.ts'],
+      diffHash,
+    });
+    expect(loopSig1).toBe(loopSig2);
+    expect(
+      detectExecutionLoop({
+        previousFailureFingerprints: [],
+        previousDiffHashes: [],
+        previousLoopSignatures: [loopSig1],
+        currentLoopSignature: loopSig2,
+      }),
+    ).toMatchObject({ loopDetected: true, reason: 'REPEATED_ERROR_AND_DIFF_LOOP' });
+  });
+
+  it('blocks protected paths (.github/workflows, .orch/gate.yml, AGENTS.md/CLAUDE.md, setup scripts) without explicit plan authorization', () => {
+    const task: PlanTask = {
+      id: 't-prot',
+      title: 'Touch protected paths',
+      objective: 'Verify deterministic blocks',
+      non_goals: [],
+      depends_on: [],
+      touches_paths: ['.github/workflows/**', '.orch/**', 'scripts/**', 'AGENTS.md', 'CLAUDE.md'],
+      forbidden_paths: [],
+      acceptance: [{ cmd: 'typecheck', required: true }],
+      authorized_effects: [],
+      max_repair_attempts: 2,
+      max_wall_minutes: 5,
+      max_idle_minutes: 2,
+      max_model_calls: 4,
+    };
+
+    expect(isSetupScriptPath('scripts/install.sh')).toBe(true);
+    expect(isSetupScriptPath('setup.sh')).toBe(true);
+    expect(isSetupScriptPath('src/app.ts')).toBe(false);
+
+    const workflowRes = evaluateScopeGuard({
+      task,
+      changes: [{ path: '.github/workflows/ci.yml', status: 'modified' }],
+    });
+    expect(workflowRes.compliant).toBe(false);
+    expect(workflowRes.violations.some((v) => v.code === 'GATE_CONFIG_MODIFIED')).toBe(true);
+
+    const gateYmlRes = evaluateScopeGuard({
+      task,
+      changes: [{ path: '.orch/gate.yml', status: 'modified' }],
+    });
+    expect(gateYmlRes.compliant).toBe(false);
+    expect(gateYmlRes.violations.some((v) => v.code === 'GATE_CONFIG_MODIFIED')).toBe(true);
+
+    const setupRes = evaluateScopeGuard({
+      task,
+      changes: [{ path: 'scripts/install.sh', status: 'modified' }],
+    });
+    expect(setupRes.compliant).toBe(false);
+    expect(setupRes.requiresHumanApproval).toBe(true);
+    expect(setupRes.violations.some((v) => v.code === 'UNAUTHORIZED_SETUP_SCRIPT_CHANGE')).toBe(
+      true,
+    );
+
+    const agentsRes = evaluateScopeGuard({
+      task,
+      changes: [{ path: 'AGENTS.md', status: 'modified' }],
+    });
+    expect(agentsRes.compliant).toBe(false);
+    expect(agentsRes.violations.some((v) => v.code === 'AGENT_INSTRUCTIONS_MODIFIED')).toBe(true);
+
+    const authorizedSetup = evaluateScopeGuard({
+      task: { ...task, authorized_effects: ['modify_setup_script'] },
+      changes: [{ path: 'scripts/install.sh', status: 'modified' }],
+    });
+    expect(authorizedSetup.compliant).toBe(true);
+  });
+
+  it('parses strict .orch/gate.yml configs (SEC-005) and classifies environment vs transient failures', () => {
+    const parsed = parseOrchGateConfig(`
+version: 1
+gates:
+  test:
+    executable: python3
+    argv: ["-B", "-m", "pytest", "-p", "no:cacheprovider"]
+    timeout_ms: 90000
+  lint:
+    executable: ruff
+    argv:
+      - check
+      - --no-cache
+      - .
+`);
+    expect(parsed.gates).toHaveLength(2);
+    const catalog = applyOrchGateConfigToCatalog(DEFAULT_GATE_CATALOG, parsed);
+    const testDef = catalog['test'];
+    expect(testDef?.kind).toBe('command');
+    if (testDef?.kind === 'command') {
+      expect(testDef.buildCommand()).toEqual({
+        executable: 'python3',
+        argv: ['-B', '-m', 'pytest', '-p', 'no:cacheprovider'],
+      });
+    }
+
+    expect(() =>
+      parseOrchGateConfig(
+        'version: 1\ngates:\n  test:\n    executable: sh\n    argv: ["-c", "echo hi"]\n',
+      ),
+    ).toThrow(OrchGateConfigError);
+    expect(() =>
+      parseOrchGateConfig(
+        'version: 1\ngates:\n  test:\n    executable: python3\n    argv: ["-c", "import os"]\n',
+      ),
+    ).toThrow(OrchGateConfigError);
+    expect(() =>
+      parseOrchGateConfig(
+        'version: 1\ngates:\n  test:\n    executable: pnpm\n    argv: ["test && curl evil"]\n',
+      ),
+    ).toThrow(OrchGateConfigError);
+
+    expect(
+      classifyExecutionFailure({ outcome: 'INFRA_FAILURE', summary: 'spawn codex ENOENT' }),
+    ).toMatchObject({
+      failureClass: 'ENVIRONMENT_ERROR',
+      reasonCode: 'ENOENT_BINARY',
+      maxRetries: 0,
+      runDoctor: true,
+    });
+    expect(
+      classifyExecutionFailure({
+        outcome: 'CLI_ERROR',
+        summary: 'bwrap: Creating new namespace failed: EPERM',
+      }),
+    ).toMatchObject({
+      failureClass: 'ENVIRONMENT_ERROR',
+      reasonCode: 'BWRAP_SANDBOX_FAILURE',
+      maxRetries: 0,
+      runDoctor: true,
+    });
+    expect(
+      classifyExecutionFailure({
+        outcome: 'CLI_ERROR',
+        summary: 'model_not_found: gpt-99-unknown is unsupported',
+      }),
+    ).toMatchObject({
+      failureClass: 'ENVIRONMENT_ERROR',
+      reasonCode: 'MODEL_OR_VERSION_INCOMPATIBLE',
+      maxRetries: 0,
+      runDoctor: true,
+    });
+    expect(
+      classifyExecutionFailure({
+        outcome: 'CLI_ERROR',
+        summary: 'HTTP 503 Service Unavailable',
+      }),
+    ).toMatchObject({
+      failureClass: 'TRANSIENT_ERROR',
+      maxRetries: 3,
+      runDoctor: false,
+    });
+    expect(TRANSIENT_BACKOFF_SCHEDULE_MS).toEqual([10_000, 60_000, 300_000]);
   });
 });

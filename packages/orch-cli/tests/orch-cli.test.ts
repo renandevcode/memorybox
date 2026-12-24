@@ -324,4 +324,193 @@ describe('@memorybox/orch-cli', () => {
     expect(subJson.plan_id).toBe('plan-cli-approved');
     expect(subJson.status).toBe('APPROVED');
   });
+
+  it('scopes orch resume <run_id> strictly to the requested run without touching deleted repos from other projects', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-cli-resume-scoped-'));
+    tempDirs.push(dir);
+    const deadRepo = path.join(dir, 'expense-cli-deleted');
+    await fs.mkdir(path.join(deadRepo, 'src'), { recursive: true });
+    await fs.writeFile(path.join(deadRepo, 'src', 'index.ts'), 'export const old = 1;\n', 'utf8');
+    await runGit(deadRepo, ['init', '-b', 'main']);
+    await runGit(deadRepo, ['config', 'user.email', 'test@memorybox.local']);
+    await runGit(deadRepo, ['config', 'user.name', 'Test']);
+    await runGit(deadRepo, ['add', '-A']);
+    await runGit(deadRepo, ['commit', '-m', 'seed']);
+    const deadSha = (await runGit(deadRepo, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    const { repoPath: liveRepo, baseSha: liveSha } = await initTempRepo(dir);
+    const dbPath = path.join(dir, 'orch', 'state.sqlite');
+
+    const deadPlan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-old-expense',
+      version: 1,
+      repo_path: deadRepo,
+      base_ref: 'main',
+      base_sha: deadSha,
+      constraints: [],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 't-old',
+          title: 'Old deleted repo task',
+          objective: 'Should never be touched when resuming another run_id',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['src/**'],
+          forbidden_paths: [],
+          acceptance: [{ cmd: 'file_exists', args: { path: 'src/index.ts' }, required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 2,
+          max_wall_minutes: 5,
+          max_idle_minutes: 2,
+          max_model_calls: 3,
+        },
+      ],
+    };
+    const livePlan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-live-target',
+      version: 1,
+      repo_path: liveRepo,
+      base_ref: 'main',
+      base_sha: liveSha,
+      constraints: [],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 't-live',
+          title: 'Live target task',
+          objective: 'Update src/index.ts to ok = true',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['src/**'],
+          forbidden_paths: [],
+          acceptance: [
+            { cmd: 'grep', args: { path: 'src/index.ts', pattern: 'ok = true' }, required: true },
+          ],
+          authorized_effects: [],
+          max_repair_attempts: 2,
+          max_wall_minutes: 5,
+          max_idle_minutes: 2,
+          max_model_calls: 3,
+        },
+      ],
+    };
+
+    const deadPlanFile = path.join(dir, 'dead.json');
+    const livePlanFile = path.join(dir, 'live.json');
+    await fs.writeFile(deadPlanFile, JSON.stringify(deadPlan), 'utf8');
+    await fs.writeFile(livePlanFile, JSON.stringify(livePlan), 'utf8');
+
+    const io1 = createBufferIo();
+    expect(
+      await runOrchCli(['import', deadPlanFile, '--db', dbPath, '--json'], { io: io1.io }),
+    ).toBe(0);
+    const deadRunId = (
+      JSON.parse(io1.getOut()) as { readonly runs: Array<{ readonly run_id: string }> }
+    ).runs[0]!.run_id;
+
+    const io2 = createBufferIo();
+    expect(
+      await runOrchCli(['import', livePlanFile, '--db', dbPath, '--json'], { io: io2.io }),
+    ).toBe(0);
+    const liveRunId = (
+      JSON.parse(io2.getOut()) as { readonly runs: Array<{ readonly run_id: string }> }
+    ).runs[0]!.run_id;
+
+    // Put old run in EXECUTING (active) and live run in BLOCKED_ON_HUMAN, then delete old repo!
+    const handle = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const { lease } = repo.acquireLease({ runId: deadRunId, holderId: 'old-daemon' });
+      repo.transitionTaskRun({
+        runId: deadRunId,
+        toState: 'PREPARING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'run.started',
+      });
+      repo.transitionTaskRun({
+        runId: liveRunId,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'test.paused',
+        updates: { blocked_reason: 'Paused before fix' },
+      });
+    } finally {
+      handle.close();
+    }
+    await fs.rm(deadRepo, { recursive: true, force: true });
+
+    const maker = new FakeAdapter({
+      handler: () => ({
+        edits: [{ path: 'src/index.ts', content: 'export const ok = true;\n' }],
+      }),
+    });
+    const checker = new FakeCheckerAdapter({
+      provider: 'codex',
+      handler: () => ({
+        result: {
+          verdict: 'APPROVED',
+          scope_compliant: true,
+          summary: 'Approved scoped resume',
+          evidence: [],
+          concerns: [],
+        },
+      }),
+    });
+
+    const resumeIo = createBufferIo();
+    expect(
+      await runOrchCli(['resume', liveRunId, '--db', dbPath, '--json'], {
+        io: resumeIo.io,
+        makerOverride: maker,
+        checkerOverride: checker,
+      }),
+    ).toBe(0);
+
+    const summary = JSON.parse(resumeIo.getOut()) as {
+      readonly recovery: { readonly recoveredRuns: unknown[] };
+      readonly processedRuns: string[];
+      readonly finalRuns: Array<{ readonly run_id: string; readonly state: string }>;
+    };
+    // Old deleted project run was NOT touched by recovery or dispatch
+    expect(summary.recovery.recoveredRuns).toHaveLength(0);
+    expect(summary.processedRuns).toEqual([liveRunId]);
+    expect(summary.finalRuns).toHaveLength(1);
+    expect(summary.finalRuns[0]).toMatchObject({ run_id: liveRunId, state: 'APPROVED' });
+
+    const verifyHandle = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(verifyHandle.db);
+      expect(repo.getTaskRun(deadRunId)?.state).toBe('PREPARING');
+      expect(repo.getTaskRun(liveRunId)?.state).toBe('APPROVED');
+    } finally {
+      verifyHandle.close();
+    }
+  });
+
+  it('runs orch doctor --json with --repo preflight checks for unborn HEAD and dirty tree', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-cli-doctor-'));
+    tempDirs.push(dir);
+    const unbornRepo = path.join(dir, 'unborn');
+    await fs.mkdir(unbornRepo, { recursive: true });
+    await runGit(unbornRepo, ['init', '-b', 'main']);
+    await fs.writeFile(path.join(unbornRepo, 'app.py'), 'print("hi")\n', 'utf8');
+
+    const io = createBufferIo();
+    const exitCode = await runOrchCli(
+      ['doctor', '--home', path.join(dir, 'orch'), '--repo', unbornRepo, '--json'],
+      { io: io.io },
+    );
+    expect([0, 1]).toContain(exitCode);
+    const report = JSON.parse(io.getOut()) as {
+      readonly ok: boolean;
+      readonly checks: Array<{ readonly id: string; readonly status: string }>;
+    };
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((c) => c.id === 'repo_head')?.status).toBe('fail');
+    expect(report.checks.some((c) => c.id === 'masked_symlinks')).toBe(true);
+    expect(report.checks.some((c) => c.id === 'disk_space')).toBe(true);
+    expect(report.checks.some((c) => c.id === 'loginctl_linger')).toBe(true);
+  });
 });

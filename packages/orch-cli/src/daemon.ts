@@ -15,6 +15,7 @@ import {
   isSameProcess,
   OrchestratorRunner,
   OutboxDrainer,
+  SystemdInhibitor,
   recoverOrchestratorState,
   redactString,
 } from '@memorybox/orch-runtime';
@@ -109,7 +110,13 @@ export class DaemonGateSupervisor extends DaemonSupervisor {
       emptyRoDir: resolveSandboxEmptyDir(this.orchestratorHome),
       maskDirs: [this.orchestratorHome],
       networkDisabled: true,
-      allowlistedEnv: { CI: '1', COREPACK_ENABLE_NETWORK: '0', npm_config_offline: 'true' },
+      allowlistedEnv: {
+        CI: '1',
+        COREPACK_ENABLE_NETWORK: '0',
+        npm_config_offline: 'true',
+        PYTHONDONTWRITEBYTECODE: '1',
+        GOCACHE: '/tmp/go-build-cache',
+      },
     });
     return super.run({ ...spec, ...sandbox });
   }
@@ -198,21 +205,66 @@ async function runForeground(options: DaemonOptions): Promise<void> {
           log(`Telegram alert delivery failed: ${String(error)}`);
         }
       },
+      hooks: {
+        onRunStateChanged: async (run) => {
+          try {
+            await bot.notifyRunStatus(run.run_id);
+          } catch (error) {
+            log(`Telegram run status notification failed: ${String(error)}`);
+          }
+        },
+      },
     });
+    const bootEventSeq = repo.getLatestEventSeq();
     const recovered = await recoverOrchestratorState({ repo, orchestratorHome });
     log(`Recovered ${recovered.recoveredRuns.length} runs`);
+    for (const rec of recovered.recoveredRuns) {
+      if (
+        rec.finalState === 'APPROVED' ||
+        rec.finalState === 'BLOCKED_ON_HUMAN' ||
+        rec.finalState === 'FAILED_TERMINAL'
+      ) {
+        try {
+          await bot.notifyRunStatus(rec.runId);
+        } catch (error) {
+          log(`Telegram recovery status notification failed: ${String(error)}`);
+        }
+      }
+    }
     lock.markReady();
     if (shutdown.signal.aborted) return;
 
-    bot.startPolling({ onError: (error) => log(String(error)) });
+    bot.startPolling({
+      onError: (error) => log(String(error)),
+      sinceRunNotificationEventSeq: bootEventSeq,
+    });
     const digestIntervalMs = 24 * 60 * 60 * 1000;
     let lastDigest = Date.parse(repo.getDaemonDigestSentAt() ?? '');
     if (!Number.isFinite(lastDigest)) {
       lastDigest = Date.now();
       repo.setDaemonDigestSentAt(new Date(lastDigest).toISOString());
     }
+    const inhibitor = new SystemdInhibitor({
+      onFallback: (reason) => log(`Sleep inhibitor fallback: ${reason}`),
+    });
     const loops = [
-      periodic(shutdown.signal, 250, () => runner.dispatchQueue({ signal: shutdown.signal })),
+      periodic(shutdown.signal, 250, async () => {
+        if (runner.hasActiveWork()) {
+          inhibitor.acquire();
+        }
+        try {
+          const dispatched = await runner.dispatchQueue({ signal: shutdown.signal });
+          if (dispatched.length > 0 || runner.hasActiveWork()) {
+            inhibitor.acquire();
+          } else {
+            inhibitor.release();
+          }
+        } finally {
+          if (!runner.hasActiveWork()) {
+            inhibitor.release();
+          }
+        }
+      }),
       periodic(shutdown.signal, 1_000, () => outbox.drainOnce()),
       periodic(shutdown.signal, 60_000, async () => {
         if (Date.now() - lastDigest < digestIntervalMs) return;
@@ -233,6 +285,7 @@ async function runForeground(options: DaemonOptions): Promise<void> {
       if (!(error instanceof DaemonShutdown && shutdown.signal.aborted)) throw error;
     } finally {
       stop();
+      inhibitor.release();
       await Promise.allSettled([...loops, bot.stopPolling()]);
     }
   } finally {

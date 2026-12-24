@@ -20,6 +20,7 @@ export const PlanDraftInputSchema = z
     constraints: z.array(PlanConstraintSchema).optional(),
     authorized_effects: z.array(AuthorizedEffectSchema).optional(),
     fetch_memory_constraints: z.boolean().optional(),
+    create_initial_commit: z.boolean().optional(),
     tasks: z
       .array(
         PlanTaskSchema.partial()
@@ -51,6 +52,7 @@ export const PlanValidateInputSchema = PlanInputBaseSchema.refine(
 );
 export const PlanSubmitInputSchema = PlanInputBaseSchema.extend({
   challenge_id: id.optional(),
+  acknowledge_uncommitted: z.boolean().optional(),
 })
   .strict()
   .refine(hasPlanOrSpec, 'Provide a plan or a repository and spec id');

@@ -17,12 +17,18 @@ import {
   daemonStatus,
   PlanSubmissionService,
   evaluateRepositoryLevel2Gate,
+  formatDoctorReportCli,
   formatMorningDigestCli,
   generateMorningDigest,
+  inspectRepoPreflight,
   recoverOrchestratorState,
   redactString,
+  resolveGateCatalogAtCommit,
+  resolveGateCatalogForRepo,
+  runOrchDoctor,
   terminateProcessGroup,
   type CheckerExecutor,
+  type DoctorCheckResult,
   type MakerExecutor,
 } from '@memorybox/orch-runtime';
 import {
@@ -65,6 +71,7 @@ const VALUE_FLAGS = new Set([
   '--db',
   '--home',
   '--plan',
+  '--run',
   '--adapter',
   '--checker',
   '--policy',
@@ -74,6 +81,7 @@ const VALUE_FLAGS = new Set([
   '--channel',
   '--output-dir',
   '--repo',
+  '--socket',
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
@@ -214,6 +222,7 @@ function printHelp(io: OrchCliIO): void {
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch daemon start|stop|status|run-foreground|systemd-unit [--home <dir>] [--db <path>] [--policy <path>]',
+      '  orch doctor [--repo <dir>] [--home <dir>] [--socket <path>] [--json]',
       '  orch run [--plan <plan_id>] [--policy <path>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
       '  orch digest [--plan <plan_id>] [--since <iso>] [--db <path>] [--home <dir>] [--json] [--send-telegram]',
@@ -221,11 +230,46 @@ function printHelp(io: OrchCliIO): void {
       '  orch plan request-approval <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch plan submit <plan.json|plan.yaml> --challenge <challenge_id> [--db <path>] [--home <dir>] [--json]',
       '  orch spec check <id> --repo <dir> [--db <path>] [--home <dir>] [--json]',
-      '  orch resume [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
+      '  orch resume [<run_id>] [--plan <plan_id>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
       '  orch cancel <run_id|plan_id> [--db <path>] [--home <dir>] [--json]',
       '',
     ].join('\n'),
   );
+}
+
+function lintPlanWithRepoStack(rawPlan: unknown) {
+  if (rawPlan !== null && typeof rawPlan === 'object' && !Array.isArray(rawPlan)) {
+    const candidate = rawPlan as {
+      readonly repo_path?: unknown;
+      readonly base_sha?: unknown;
+      readonly tasks?: unknown;
+    };
+    if (typeof candidate.repo_path === 'string' && candidate.repo_path.trim().length > 0) {
+      const touchesHint = Array.isArray(candidate.tasks)
+        ? candidate.tasks.flatMap((t) =>
+            t !== null &&
+            typeof t === 'object' &&
+            Array.isArray((t as { readonly touches_paths?: unknown }).touches_paths)
+              ? (t as { readonly touches_paths: unknown[] }).touches_paths.filter(
+                  (p): p is string => typeof p === 'string',
+                )
+              : [],
+          )
+        : [];
+      const { catalog } =
+        typeof candidate.base_sha === 'string' && /^[0-9a-f]{40}$/i.test(candidate.base_sha)
+          ? resolveGateCatalogAtCommit(candidate.repo_path, candidate.base_sha, {
+              mode: 'planning',
+              touchesPathsHint: touchesHint,
+            })
+          : resolveGateCatalogForRepo(candidate.repo_path, {
+              mode: 'planning',
+              touchesPathsHint: touchesHint,
+            });
+      return lintPlanSpec(rawPlan, { catalog });
+    }
+  }
+  return lintPlanSpec(rawPlan);
 }
 
 export async function runOrchCli(
@@ -268,6 +312,81 @@ export async function runOrchCli(
   const asJson = getBoolFlag(parsed.flags, '--json');
 
   try {
+    if (command === 'doctor') {
+      if (process.env['MEMORYBOX_ROLE'] === 'executor') return 1;
+      const { orchestratorHome } = resolvePaths(parsed.flags);
+      const repoPath = getStringFlag(parsed.flags, '--repo');
+      const socketPath = getStringFlag(parsed.flags, '--socket');
+      const baseReport = await runOrchDoctor({
+        orchestratorHome,
+        socketPath,
+      });
+      const checks: DoctorCheckResult[] = [...baseReport.checks];
+      if (repoPath !== undefined) {
+        const repoPreflight = await inspectRepoPreflight(path.resolve(repoPath));
+        if (!repoPreflight.exists || !repoPreflight.isGitRepo) {
+          checks.push({
+            id: 'repo_git',
+            status: 'fail',
+            message: `Repositório Git inacessível em ${repoPreflight.repoPath}.`,
+            remediation: 'Inicialize um repositório Git válido antes de planejar tarefas.',
+          });
+        } else {
+          checks.push(
+            repoPreflight.hasHead
+              ? {
+                  id: 'repo_head',
+                  status: 'pass',
+                  message: `HEAD presente em ${repoPreflight.repoPath} (${repoPreflight.headSha?.slice(0, 10)}).`,
+                }
+              : {
+                  id: 'repo_head',
+                  status: 'fail',
+                  message: `Repositório sem commit inicial (HEAD ausente) em ${repoPreflight.repoPath}.`,
+                  remediation:
+                    repoPreflight.initialCommitProposal?.safeToCommit === false
+                      ? `Remova segredos detectados (${repoPreflight.initialCommitProposal.secretSummary ?? 'secrets'}) e crie o commit inicial.`
+                      : 'Crie um commit inicial seguro (ou use plan_draft com create_initial_commit: true).',
+                },
+          );
+          if (repoPreflight.hasHead) {
+            checks.push(
+              repoPreflight.isDirty
+                ? {
+                    id: 'repo_clean',
+                    status: 'warn',
+                    message: `Alterações não commitadas detectadas (${repoPreflight.uncommittedChanges.length} arquivo(s)): ${redactString(repoPreflight.uncommittedChanges.slice(0, 5).join(', '))}`,
+                    remediation:
+                      'Faça commit ou revise as alterações locais antes de aprovar o plano.',
+                  }
+                : {
+                    id: 'repo_clean',
+                    status: 'pass',
+                    message: 'Árvore de trabalho limpa (zero alterações não commitadas).',
+                  },
+            );
+          }
+        }
+      }
+      const failed = checks.filter((c) => c.status === 'fail');
+      const warned = checks.filter((c) => c.status === 'warn');
+      const fullReport = {
+        ...baseReport,
+        ok: failed.length === 0,
+        checks,
+        summary:
+          failed.length === 0
+            ? warned.length === 0
+              ? `orch doctor OK (${checks.length}/${checks.length} sondas verdes)`
+              : `orch doctor OK com ${warned.length} aviso(s) (${checks.length - warned.length} verdes)`
+            : `orch doctor FALHOU (${failed.length} erro(s): ${failed.map((f) => f.id).join(', ')})`,
+      };
+      io.stdout(
+        asJson ? `${JSON.stringify(fullReport, null, 2)}\n` : formatDoctorReportCli(fullReport),
+      );
+      return fullReport.ok ? 0 : 1;
+    }
+
     if (command === 'daemon') {
       if (process.env['MEMORYBOX_ROLE'] === 'executor') return 1;
       return await runDaemonCommand(parsed.positionals[0], {
@@ -286,7 +405,7 @@ export async function runOrchCli(
         return 2;
       }
       const rawPlan = await loadPlanInputFile(filePath);
-      const result = lintPlanSpec(rawPlan);
+      const result = lintPlanWithRepoStack(rawPlan);
       if (asJson) {
         io.stdout(`${JSON.stringify(result, null, 2)}\n`);
       } else if (result.valid) {
@@ -314,7 +433,7 @@ export async function runOrchCli(
         return 2;
       }
       const rawPlan = await loadPlanInputFile(filePath);
-      const lint = lintPlanSpec(rawPlan);
+      const lint = lintPlanWithRepoStack(rawPlan);
       if (!lint.valid) {
         if (asJson) {
           io.stdout(`${JSON.stringify(lint, null, 2)}\n`);
@@ -504,7 +623,7 @@ export async function runOrchCli(
 
       if (subcommand === 'validate') {
         const rawPlan = await loadPlanInputFile(filePath);
-        const result = lintPlanSpec(rawPlan);
+        const result = lintPlanWithRepoStack(rawPlan);
         if (asJson) {
           io.stdout(`${JSON.stringify(result, null, 2)}\n`);
         } else if (result.valid) {
@@ -636,11 +755,25 @@ export async function runOrchCli(
     if (command === 'run' || command === 'resume') {
       const { orchestratorHome, dbPath } = resolvePaths(parsed.flags);
       const planId = getStringFlag(parsed.flags, '--plan');
+      const runId =
+        command === 'resume'
+          ? (parsed.positionals[0] ?? getStringFlag(parsed.flags, '--run'))
+          : getStringFlag(parsed.flags, '--run');
       if (command === 'resume' && daemonStatus(orchestratorHome).state === 'running') {
         const handle = openOrchestratorDb({ dbPath });
         try {
           const repo = new OrchestratorRepository(handle.db);
-          const runs = planId ? repo.listTaskRuns(planId) : repo.listTaskRuns();
+          let runs;
+          if (runId !== undefined) {
+            const target = repo.getTaskRun(runId);
+            if (target === null) {
+              io.stderr(`[orch] TaskRun not found: "${runId}"\n`);
+              return 1;
+            }
+            runs = [target];
+          } else {
+            runs = planId ? repo.listTaskRuns(planId) : repo.listTaskRuns();
+          }
           const resumed: string[] = [];
           for (const run of runs) {
             if (run.state !== 'BLOCKED_ON_HUMAN') continue;
@@ -648,7 +781,7 @@ export async function runOrchCli(
               runId: run.run_id,
               toState: 'RETRY_QUEUED',
               eventType: 'run.resume_requested',
-              eventPayload: { requested_by: 'orch-cli' },
+              eventPayload: { requested_by: 'orch-cli', scoped_run_id: runId ?? null },
               updates: { blocked_reason: null, last_deny_cause: null },
             });
             resumed.push(run.run_id);
@@ -669,6 +802,22 @@ export async function runOrchCli(
         const handle = openOrchestratorDb({ dbPath });
         closeDb = handle.close;
         const repo = new OrchestratorRepository(handle.db);
+        if (command === 'resume' && runId !== undefined) {
+          const target = repo.getTaskRun(runId);
+          if (target === null) {
+            io.stderr(`[orch] TaskRun not found: "${runId}"\n`);
+            return 1;
+          }
+          if (target.state === 'BLOCKED_ON_HUMAN') {
+            repo.transitionTaskRun({
+              runId: target.run_id,
+              toState: 'RETRY_QUEUED',
+              eventType: 'run.resume_requested',
+              eventPayload: { requested_by: 'orch-cli', scoped_run_id: runId },
+              updates: { blocked_reason: null, last_deny_cause: null },
+            });
+          }
+        }
         const policyPath = getStringFlag(parsed.flags, '--policy');
         const policy = policyPath
           ? await loadDaemonPolicy(orchestratorHome, policyPath)
@@ -708,7 +857,7 @@ export async function runOrchCli(
                 ),
               }),
         });
-        const summary = await runner.runAll({ planId });
+        const summary = await runner.runAll({ planId, runId });
         if (asJson) {
           io.stdout(`${JSON.stringify(summary, null, 2)}\n`);
         } else {
@@ -767,6 +916,7 @@ export async function runOrchCli(
               repo,
               orchestratorHome,
               planId: current.plan_id,
+              runId: current.run_id,
             });
             current = repo.getTaskRun(run.run_id)!;
           }

@@ -6,6 +6,22 @@ const SHELL_META_REGEX = /[;&|`$<>\\!\n\r]/;
 export type GateArgValue = string | number | boolean;
 export type GateArgs = Readonly<Record<string, GateArgValue>>;
 
+export type RepoStackKind = 'node' | 'python' | 'go' | 'unknown';
+
+export interface DetectedRepoStack {
+  readonly kind: RepoStackKind;
+  readonly directoryExists: boolean;
+  readonly isEmptyRepo?: boolean;
+  readonly packageManager?: 'pnpm' | 'npm';
+  readonly nodeScripts?: readonly string[];
+  readonly isWorkspace?: boolean;
+  readonly pythonTestRunner?: 'pytest' | 'unittest';
+  readonly pythonTestsDir?: string;
+  readonly hasPythonTypecheck?: boolean;
+  readonly hasPythonLint?: boolean;
+  readonly hasGoMod?: boolean;
+}
+
 export interface CommandGateDefinition {
   readonly id: GateId;
   readonly kind: 'command';
@@ -78,6 +94,67 @@ function buildPnpmScriptCommand(
   };
 }
 
+function buildNodeScriptCommand(
+  packageManager: 'pnpm' | 'npm',
+  script: string,
+  args?: GateArgs,
+): { readonly executable: string; readonly argv: readonly string[] } {
+  if (packageManager === 'npm') {
+    const filter = args?.['filter'];
+    if (typeof filter === 'string' && filter.length > 0) {
+      return {
+        executable: 'npm',
+        argv: ['--workspace', filter, 'run', script],
+      };
+    }
+    return {
+      executable: 'npm',
+      argv: ['run', script],
+    };
+  }
+  return buildPnpmScriptCommand(script, args);
+}
+
+const BUILTIN_GATES: Readonly<Record<'file_exists' | 'grep', BuiltinGateDefinition>> =
+  Object.freeze({
+    file_exists: {
+      id: 'file_exists',
+      kind: 'builtin',
+      builtin: 'file_exists',
+      description: 'Verify that a repository-relative file exists inside the worktree',
+      defaultTimeoutMs: 5_000,
+      allowedArgs: ['path'],
+      validateArgs: (args) => validateSafeRelativePathArg(args['path'], 'path'),
+    },
+    grep: {
+      id: 'grep',
+      kind: 'builtin',
+      builtin: 'grep',
+      description: 'Verify that a file matches (or does not match) a bounded regex pattern',
+      defaultTimeoutMs: 5_000,
+      allowedArgs: ['path', 'pattern', 'negate'],
+      validateArgs: (args) => {
+        const pathErr = validateSafeRelativePathArg(args['path'], 'path');
+        if (pathErr !== null) return pathErr;
+        const pattern = args['pattern'];
+        if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > 256) {
+          return 'Gate arg "pattern" must be a non-empty string up to 256 chars';
+        }
+        try {
+          // Validate regex syntax eagerly during lint
+          new RegExp(pattern);
+        } catch (err) {
+          return `Gate arg "pattern" is not a valid regex: ${err instanceof Error ? err.message : String(err)}`;
+        }
+        const negate = args['negate'];
+        if (negate !== undefined && typeof negate !== 'boolean') {
+          return 'Gate arg "negate" must be a boolean';
+        }
+        return null;
+      },
+    },
+  });
+
 /**
  * Closed named gate catalog (SEC-005).
  * PlanSpec acceptance checks may ONLY reference registered gate_ids from this catalog;
@@ -136,43 +213,182 @@ export const DEFAULT_GATE_CATALOG: GateCatalog = Object.freeze({
     allowedArgs: [],
     buildCommand: () => ({ executable: 'pnpm', argv: ['eval'] }),
   },
-  file_exists: {
-    id: 'file_exists',
-    kind: 'builtin',
-    builtin: 'file_exists',
-    description: 'Verify that a repository-relative file exists inside the worktree',
-    defaultTimeoutMs: 5_000,
-    allowedArgs: ['path'],
-    validateArgs: (args) => validateSafeRelativePathArg(args['path'], 'path'),
-  },
-  grep: {
-    id: 'grep',
-    kind: 'builtin',
-    builtin: 'grep',
-    description: 'Verify that a file matches (or does not match) a bounded regex pattern',
-    defaultTimeoutMs: 5_000,
-    allowedArgs: ['path', 'pattern', 'negate'],
-    validateArgs: (args) => {
-      const pathErr = validateSafeRelativePathArg(args['path'], 'path');
-      if (pathErr !== null) return pathErr;
-      const pattern = args['pattern'];
-      if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > 256) {
-        return 'Gate arg "pattern" must be a non-empty string up to 256 chars';
-      }
-      try {
-        // Validate regex syntax eagerly during lint
-        new RegExp(pattern);
-      } catch (err) {
-        return `Gate arg "pattern" is not a valid regex: ${err instanceof Error ? err.message : String(err)}`;
-      }
-      const negate = args['negate'];
-      if (negate !== undefined && typeof negate !== 'boolean') {
-        return 'Gate arg "negate" must be a boolean';
-      }
-      return null;
-    },
-  },
+  ...BUILTIN_GATES,
 });
+
+/**
+ * Builds a closed, stack-compatible `GateCatalog` (SEC-005) from a deterministically detected
+ * repository stack so inapplicable commands (`pnpm`, `typecheck`, etc.) are never validated as
+ * default gates or executed on non-matching stacks (Node, Python, Go, unknown).
+ */
+export function buildGateCatalogForStack(stack: DetectedRepoStack): GateCatalog {
+  if (stack.kind === 'node') {
+    const pm = stack.packageManager ?? 'pnpm';
+    const scripts = stack.nodeScripts !== undefined ? new Set(stack.nodeScripts) : null;
+    const hasScript = (scriptName: string): boolean => scripts === null || scripts.has(scriptName);
+
+    const gates: Record<string, GateDefinition> = { ...BUILTIN_GATES };
+    const nodeScriptDefs: ReadonlyArray<{
+      readonly id: GateId;
+      readonly script: string;
+      readonly description: string;
+      readonly defaultTimeoutMs: number;
+      readonly allowFilter: boolean;
+    }> = [
+      {
+        id: 'typecheck',
+        script: 'typecheck',
+        description: `Run ${pm} typecheck script`,
+        defaultTimeoutMs: 180_000,
+        allowFilter: true,
+      },
+      {
+        id: 'lint',
+        script: 'lint',
+        description: `Run ${pm} lint script`,
+        defaultTimeoutMs: 180_000,
+        allowFilter: true,
+      },
+      {
+        id: 'test',
+        script: 'test',
+        description: `Run ${pm} test script`,
+        defaultTimeoutMs: 300_000,
+        allowFilter: true,
+      },
+      {
+        id: 'build',
+        script: 'build',
+        description: `Run ${pm} build script`,
+        defaultTimeoutMs: 180_000,
+        allowFilter: true,
+      },
+      {
+        id: 'format_check',
+        script: 'format:check',
+        description: `Run ${pm} format:check script`,
+        defaultTimeoutMs: 120_000,
+        allowFilter: false,
+      },
+      {
+        id: 'eval',
+        script: 'eval',
+        description: `Run ${pm} eval script`,
+        defaultTimeoutMs: 180_000,
+        allowFilter: false,
+      },
+    ];
+
+    for (const def of nodeScriptDefs) {
+      if (!hasScript(def.script)) continue;
+      gates[def.id] = {
+        id: def.id,
+        kind: 'command',
+        description: def.description,
+        defaultTimeoutMs: def.defaultTimeoutMs,
+        allowedArgs: def.allowFilter ? ['filter'] : [],
+        validateArgs: def.allowFilter ? validateOptionalFilterArg : undefined,
+        buildCommand: (args) => buildNodeScriptCommand(pm, def.script, args),
+      };
+    }
+
+    return Object.freeze(gates);
+  }
+
+  if (stack.kind === 'python') {
+    const runner = stack.pythonTestRunner ?? 'unittest';
+    const testsDir = stack.pythonTestsDir;
+    const gates: Record<string, GateDefinition> = {
+      test: {
+        id: 'test',
+        kind: 'command',
+        description:
+          runner === 'pytest'
+            ? 'Run Python test suite via python3 -B -m pytest (no cache writes)'
+            : 'Run Python test suite via python3 -B -m unittest discover',
+        defaultTimeoutMs: 300_000,
+        allowedArgs: [],
+        buildCommand: () =>
+          runner === 'pytest'
+            ? {
+                executable: 'python3',
+                argv: ['-B', '-m', 'pytest', '-p', 'no:cacheprovider'],
+              }
+            : {
+                executable: 'python3',
+                argv:
+                  testsDir !== undefined && testsDir.length > 0
+                    ? ['-B', '-m', 'unittest', 'discover', '-s', testsDir]
+                    : ['-B', '-m', 'unittest', 'discover'],
+              },
+      },
+      ...BUILTIN_GATES,
+    };
+
+    if (stack.hasPythonTypecheck === true) {
+      gates['typecheck'] = {
+        id: 'typecheck',
+        kind: 'command',
+        description: 'Run Python static typecheck via python3 -B -m mypy',
+        defaultTimeoutMs: 180_000,
+        allowedArgs: [],
+        buildCommand: () => ({
+          executable: 'python3',
+          argv: ['-B', '-m', 'mypy', '--no-incremental', '.'],
+        }),
+      };
+    }
+
+    if (stack.hasPythonLint === true) {
+      gates['lint'] = {
+        id: 'lint',
+        kind: 'command',
+        description: 'Run Python linter via ruff check',
+        defaultTimeoutMs: 180_000,
+        allowedArgs: [],
+        buildCommand: () => ({
+          executable: 'ruff',
+          argv: ['check', '--no-cache', '.'],
+        }),
+      };
+    }
+
+    return Object.freeze(gates);
+  }
+
+  if (stack.kind === 'go') {
+    return Object.freeze({
+      test: {
+        id: 'test',
+        kind: 'command',
+        description: 'Run Go test suite via go test ./...',
+        defaultTimeoutMs: 300_000,
+        allowedArgs: [],
+        buildCommand: () => ({ executable: 'go', argv: ['test', './...'] }),
+      },
+      build: {
+        id: 'build',
+        kind: 'command',
+        description: 'Verify Go package compilation via go build ./...',
+        defaultTimeoutMs: 180_000,
+        allowedArgs: [],
+        buildCommand: () => ({ executable: 'go', argv: ['build', './...'] }),
+      },
+      lint: {
+        id: 'lint',
+        kind: 'command',
+        description: 'Run Go static analysis via go vet ./...',
+        defaultTimeoutMs: 180_000,
+        allowedArgs: [],
+        buildCommand: () => ({ executable: 'go', argv: ['vet', './...'] }),
+      },
+      ...BUILTIN_GATES,
+    });
+  }
+
+  // Unknown stack: expose only builtin file_exists/grep gates (fail-closed if no valid check exists)
+  return Object.freeze({ ...BUILTIN_GATES });
+}
 
 export function extendGateCatalog(
   extra: Readonly<Record<string, GateDefinition>>,

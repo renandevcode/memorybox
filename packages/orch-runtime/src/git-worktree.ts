@@ -37,6 +37,17 @@ export class GitCommandError extends Error {
   }
 }
 
+export class RepositoryUnavailableError extends Error {
+  readonly repoPath: string;
+
+  constructor(repoPath: string, detail: string, cause?: unknown) {
+    super(`Repository or worktree unavailable at "${repoPath}": ${detail}`);
+    this.name = 'RepositoryUnavailableError';
+    this.repoPath = repoPath;
+    this.cause = cause;
+  }
+}
+
 export async function runGit(
   cwd: string,
   args: readonly string[],
@@ -74,6 +85,27 @@ async function pathExists(p: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function isAccessibleGitRepo(repoPath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(repoPath);
+    if (!stat.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  // Fast path: standard non-bare repo checkout has a .git directory with HEAD
+  try {
+    const dotGit = path.join(repoPath, '.git');
+    const dotGitStat = await fs.stat(dotGit);
+    if (dotGitStat.isDirectory() && (await pathExists(path.join(dotGit, 'HEAD')))) {
+      return true;
+    }
+  } catch {
+    // Fall through to git rev-parse (handles bare repos and linked worktrees)
+  }
+  const check = await runGit(repoPath, ['rev-parse', '--git-dir'], { allowFailure: true });
+  return check.exitCode === 0;
 }
 
 export async function resolveRefSha(repoPath: string, ref: string): Promise<string | null> {
@@ -119,15 +151,27 @@ export async function ensureDisposableWorktree(input: EnsureWorktreeInput): Prom
     throw new Error('Refusing to use interactive repository checkout as disposable worktree');
   }
 
+  if (!(await isAccessibleGitRepo(resolvedRepo))) {
+    throw new RepositoryUnavailableError(
+      resolvedRepo,
+      'repository directory does not exist or is not an accessible Git repository',
+    );
+  }
+
   await fs.mkdir(path.dirname(resolvedWorktree), { recursive: true, mode: 0o700 });
 
   if (await pathExists(path.join(resolvedWorktree, '.git'))) {
-    await runGit(resolvedWorktree, ['reset', '--hard', baseSha]);
-    await runGit(resolvedWorktree, ['clean', '-fd']);
-    return;
-  }
-
-  if (await pathExists(resolvedWorktree)) {
+    const resetRes = await runGit(resolvedWorktree, ['reset', '--hard', baseSha], {
+      allowFailure: true,
+    });
+    if (resetRes.exitCode === 0) {
+      await runGit(resolvedWorktree, ['clean', '-fd']);
+      return;
+    }
+    // Existing worktree is stale or detached from its gitdir; remove and recreate cleanly
+    await fs.rm(resolvedWorktree, { recursive: true, force: true });
+    await runGit(resolvedRepo, ['worktree', 'prune'], { allowFailure: true });
+  } else if (await pathExists(resolvedWorktree)) {
     await fs.rm(resolvedWorktree, { recursive: true, force: true });
     await runGit(resolvedRepo, ['worktree', 'prune'], { allowFailure: true });
   }

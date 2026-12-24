@@ -31,11 +31,13 @@ export {
 
 export {
   GitCommandError,
+  RepositoryUnavailableError,
   ZERO_GIT_OID,
   collectWorktreeChanges,
   createCandidateCommit,
   ensureDisposableWorktree,
   findModifiedGateConfigs,
+  isAccessibleGitRepo,
   preserveWorktreeArtifacts,
   removeDisposableWorktree,
   resolveRefSha,
@@ -54,6 +56,40 @@ export {
   type GateCheckOutcome,
   type RunDeterministicGatesInput,
 } from './gate-runner.js';
+
+export {
+  detectRepoStack,
+  detectRepoStackAtCommit,
+  resolveGateCatalogAtCommit,
+  resolveGateCatalogForRepo,
+  type DetectRepoStackOptions,
+  type ResolvedRepoGateCatalog,
+} from './repo-stack.js';
+
+export {
+  buildEffectiveDaemonPath,
+  checkMaskedBinarySymlinks,
+  findExecutableOnPath,
+  formatDoctorReportCli,
+  runOrchDoctor,
+  summarizeDoctorForBlockedReason,
+  type DoctorCheckResult,
+  type DoctorCheckStatus,
+  type DoctorReport,
+  type RunOrchDoctorOptions,
+} from './doctor.js';
+
+export { SystemdInhibitor, type SystemdInhibitorOptions } from './inhibit.js';
+
+export {
+  InitialCommitBlockedError,
+  createSafeInitialCommit,
+  inspectRepoPreflight,
+  runBaselineGatePreflight,
+  type BaselineGatePreflightResult,
+  type InitialCommitProposal,
+  type RepoPreflightReport,
+} from './repo-preflight.js';
 
 export {
   recoverOrchestratorState,
@@ -75,6 +111,8 @@ export {
 
 export {
   DEFAULT_DECISION_TTL_MS,
+  MAX_CONSECUTIVE_IDENTICAL_CHECKER_CLI_ERRORS,
+  MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS,
   OrchestratorRunner,
   type CheckerExecutor,
   type CheckerInvocationContext,

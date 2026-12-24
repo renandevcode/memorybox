@@ -32,11 +32,13 @@ export {
   renderPlanApprovalResolvedMessage,
   renderResolvedDecisionMessage,
   renderRuleProposedConfirmation,
+  renderRunStatusNotification,
   sanitizeForTelegramTemplate,
   type MorningDigestTelegramInput,
   type ParsedTelegramCallback,
   type RenderDecisionCardInput,
   type RenderPlanApprovalCardInput,
+  type RenderRunStatusNotificationInput,
   type RenderedTelegramCard,
 } from './templates.js';
 
@@ -47,5 +49,7 @@ export {
   type CardDeliveryReport,
   type PlanApprovalCardDeliveryReport,
   type PollOnceReport,
+  type RunStatusNotificationDeliveryReport,
+  type RunStatusNotificationResult,
   type TelegramHitlBotOptions,
 } from './hitl-bot.js';

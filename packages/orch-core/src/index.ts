@@ -17,15 +17,18 @@ export {
 
 export {
   DEFAULT_GATE_CATALOG,
+  buildGateCatalogForStack,
   extendGateCatalog,
   validateAcceptanceCheckAgainstCatalog,
   type BuiltinGateDefinition,
   type CommandGateDefinition,
+  type DetectedRepoStack,
   type GateArgValue,
   type GateArgs,
   type GateCatalog,
   type GateDefinition,
   type GateValidationIssue,
+  type RepoStackKind,
 } from './gate-catalog.js';
 
 export {
@@ -35,6 +38,7 @@ export {
   isAgentInstructionPath,
   isProtectedTestPath,
   isSchemaMigrationPath,
+  isSetupScriptPath,
   matchesAnyPattern,
   matchesPathPattern,
   normalizeRepoRelativePath,
@@ -62,6 +66,7 @@ export {
   checkPreExecutionBudgets,
   computeDiffHash,
   computeFailureFingerprint,
+  computeLoopSignature,
   detectExecutionLoop,
   type BudgetCheckResult,
   type BudgetUsage,
@@ -69,6 +74,24 @@ export {
   type LoopDetectionResult,
   type TaskBudgets,
 } from './budgets.js';
+
+export {
+  ALLOWED_GATE_CONFIG_EXECUTABLES,
+  OrchGateConfigError,
+  applyOrchGateConfigToCatalog,
+  parseOrchGateConfig,
+  type OrchGateEntryConfig,
+  type ParsedOrchGateConfig,
+} from './gate-config.js';
+
+export {
+  MAX_TRANSIENT_RETRY_ATTEMPTS,
+  TRANSIENT_BACKOFF_SCHEDULE_MS,
+  classifyExecutionFailure,
+  getTransientBackoffDelayMs,
+  type ClassifiedExecutionFailure,
+  type ExecutionFailureClass,
+} from './failure-classification.js';
 
 export {
   classifyDecisionLevel,

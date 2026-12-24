@@ -259,6 +259,17 @@ export interface TelegramUpdateRecord {
   readonly processed_at: string;
 }
 
+export type NotifiableRunState = 'APPROVED' | 'BLOCKED_ON_HUMAN' | 'FAILED_TERMINAL';
+
+export interface TelegramRunNotificationRecord {
+  readonly dedupe_key: string;
+  readonly run_id: string;
+  readonly state: NotifiableRunState;
+  readonly event_seq: number | null;
+  readonly telegram_message_id: number | null;
+  readonly sent_at: string;
+}
+
 export type HumanDecisionCasResult =
   | {
       readonly applied: true;
@@ -1306,8 +1317,22 @@ export class OrchestratorRepository {
       .all() as TaskRunRecord[];
   }
 
-  listActiveTaskRuns(planId?: string): TaskRunRecord[] {
+  listActiveTaskRuns(planId?: string, runId?: string): TaskRunRecord[] {
     const statesSql = `'CLAIMED', 'PREPARING', 'EXECUTING', 'GATE_RUNNING', 'REVIEWING', 'INTEGRATING', 'RECOVERING'`;
+    if (runId !== undefined) {
+      if (planId !== undefined) {
+        return this.db
+          .prepare(
+            `SELECT * FROM task_runs WHERE run_id = ? AND plan_id = ? AND state IN (${statesSql}) ORDER BY rowid ASC`,
+          )
+          .all(runId, planId) as TaskRunRecord[];
+      }
+      return this.db
+        .prepare(
+          `SELECT * FROM task_runs WHERE run_id = ? AND state IN (${statesSql}) ORDER BY rowid ASC`,
+        )
+        .all(runId) as TaskRunRecord[];
+    }
     if (planId !== undefined) {
       return this.db
         .prepare(
@@ -3307,6 +3332,94 @@ export class OrchestratorRepository {
       .prepare('SELECT COUNT(*) AS cnt FROM telegram_daily_cards WHERE utc_day = ?')
       .get(utcDay) as { readonly cnt: number };
     return row.cnt;
+  }
+
+  getLatestEventSeq(): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events').get() as {
+      readonly max_seq: number;
+    };
+    return row.max_seq;
+  }
+
+  getLatestRunStateEventSeq(runId: string, state: NotifiableRunState): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT seq FROM events
+         WHERE run_id = ? AND json_extract(payload_json, '$.to_state') = ?
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(runId, state) as { readonly seq: number } | undefined;
+    return row?.seq ?? null;
+  }
+
+  hasSentTelegramRunNotification(dedupeKey: string): boolean {
+    return (
+      this.db
+        .prepare('SELECT 1 FROM telegram_run_notifications WHERE dedupe_key = ?')
+        .get(dedupeKey) !== undefined
+    );
+  }
+
+  recordTelegramRunNotification(input: {
+    readonly dedupeKey: string;
+    readonly runId: string;
+    readonly state: NotifiableRunState;
+    readonly eventSeq: number | null;
+    readonly messageId: number | null;
+    readonly sentAt?: string;
+  }): boolean {
+    const sentAt = input.sentAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO telegram_run_notifications (
+          dedupe_key, run_id, state, event_seq, telegram_message_id, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.dedupeKey, input.runId, input.state, input.eventSeq, input.messageId, sentAt);
+    return res.changes > 0;
+  }
+
+  listTelegramRunNotifications(runId?: string): TelegramRunNotificationRecord[] {
+    if (runId !== undefined) {
+      return this.db
+        .prepare('SELECT * FROM telegram_run_notifications WHERE run_id = ? ORDER BY sent_at ASC')
+        .all(runId) as TelegramRunNotificationRecord[];
+    }
+    return this.db
+      .prepare('SELECT * FROM telegram_run_notifications ORDER BY sent_at ASC')
+      .all() as TelegramRunNotificationRecord[];
+  }
+
+  listUnnotifiedRunStatusTransitions(sinceEventSeq?: number): Array<{
+    readonly run: TaskRunRecord;
+    readonly eventSeq: number | null;
+    readonly dedupeKey: string;
+  }> {
+    const runs = this.db
+      .prepare(
+        `SELECT * FROM task_runs
+         WHERE state IN ('APPROVED', 'BLOCKED_ON_HUMAN', 'FAILED_TERMINAL')
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all() as TaskRunRecord[];
+    const pending: Array<{
+      readonly run: TaskRunRecord;
+      readonly eventSeq: number | null;
+      readonly dedupeKey: string;
+    }> = [];
+    for (const run of runs) {
+      const state = run.state as NotifiableRunState;
+      const eventSeq = this.getLatestRunStateEventSeq(run.run_id, state);
+      if (sinceEventSeq !== undefined && (eventSeq === null || eventSeq <= sinceEventSeq)) {
+        continue;
+      }
+      const dedupeKey = `${run.run_id}:${state}:${eventSeq !== null ? String(eventSeq) : run.updated_at}`;
+      if (this.hasSentTelegramRunNotification(dedupeKey)) {
+        continue;
+      }
+      pending.push({ run, eventSeq, dedupeKey });
+    }
+    return pending;
   }
 
   // ---------------------------------------------------------------------------

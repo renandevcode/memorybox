@@ -3,6 +3,7 @@ import type { PlanSpec, WorkerQuestion } from '@memorybox/contracts';
 import type { TaskRiskAssessment } from '@memorybox/orch-core';
 import type {
   DecisionRecord,
+  NotifiableRunState,
   OrchestratorRepository,
   PlanApprovalRecord,
 } from '@memorybox/orch-persistence';
@@ -17,6 +18,7 @@ import {
   renderPlanApprovalResolvedMessage,
   renderResolvedDecisionMessage,
   renderRuleProposedConfirmation,
+  renderRunStatusNotification,
   type MorningDigestTelegramInput,
 } from './templates.js';
 
@@ -63,6 +65,27 @@ export interface PollOnceReport {
   readonly expiredPlanChallengeIds: readonly string[];
 }
 
+export type RunStatusNotificationResult =
+  | {
+      readonly sent: true;
+      readonly runId: string;
+      readonly state: NotifiableRunState;
+      readonly dedupeKey: string;
+      readonly messageId: number;
+      readonly text: string;
+    }
+  | {
+      readonly sent: false;
+      readonly runId: string;
+      readonly reason: 'not_found' | 'not_notifiable' | 'covered_by_decision_card' | 'duplicate';
+      readonly dedupeKey?: string;
+    };
+
+export interface RunStatusNotificationDeliveryReport {
+  readonly sentRunIds: readonly string[];
+  readonly skippedRunIds: readonly string[];
+}
+
 function resolveOptionFromToken(
   question: WorkerQuestion,
   optionToken: string,
@@ -100,6 +123,7 @@ export class TelegramHitlBot {
   private readonly now: () => number;
   private polling = false;
   private pollLoopPromise: Promise<void> | null = null;
+  private readonly inFlightRunNotifications = new Set<string>();
 
   constructor(options: TelegramHitlBotOptions) {
     this.repo = options.repo;
@@ -777,6 +801,108 @@ export class TelegramHitlBot {
   }
 
   /**
+   * Sends an immediate, deduplicated Portuguese status card whenever a TaskRun enters
+   * `APPROVED`, `BLOCKED_ON_HUMAN`, or `FAILED_TERMINAL` (`SEC-008`, zero voice/audio).
+   * Skips `BLOCKED_ON_HUMAN` runs that already have an `OPEN` interactive Decision card.
+   */
+  async notifyRunStatus(runId: string): Promise<RunStatusNotificationResult> {
+    const run = this.repo.getTaskRun(runId);
+    if (run === null) {
+      return { sent: false, runId, reason: 'not_found' };
+    }
+    if (
+      run.state !== 'APPROVED' &&
+      run.state !== 'BLOCKED_ON_HUMAN' &&
+      run.state !== 'FAILED_TERMINAL'
+    ) {
+      return { sent: false, runId, reason: 'not_notifiable' };
+    }
+
+    if (
+      run.state === 'BLOCKED_ON_HUMAN' &&
+      this.repo.listDecisions({ runId: run.run_id, status: 'OPEN' }).length > 0
+    ) {
+      return { sent: false, runId, reason: 'covered_by_decision_card' };
+    }
+
+    const state: NotifiableRunState = run.state;
+    const eventSeq = this.repo.getLatestRunStateEventSeq(run.run_id, state);
+    const dedupeKey = `${run.run_id}:${state}:${eventSeq !== null ? String(eventSeq) : run.updated_at}`;
+
+    if (
+      this.inFlightRunNotifications.has(dedupeKey) ||
+      this.repo.hasSentTelegramRunNotification(dedupeKey)
+    ) {
+      return { sent: false, runId, reason: 'duplicate', dedupeKey };
+    }
+
+    this.inFlightRunNotifications.add(dedupeKey);
+    try {
+      if (this.repo.hasSentTelegramRunNotification(dedupeKey)) {
+        return { sent: false, runId, reason: 'duplicate', dedupeKey };
+      }
+      const plan = this.repo.getPlan(run.plan_id);
+      const task = this.repo.getTask(run.plan_id, run.task_id);
+      const text = renderRunStatusNotification({
+        state,
+        planId: run.plan_id,
+        taskId: run.task_id,
+        projectTitle: plan ? path.basename(plan.repo_path) : undefined,
+        planTitle: plan?.plan_id,
+        taskTitle: task?.title,
+        blockedReason: run.blocked_reason,
+        lastDenyCause: run.last_deny_cause,
+      });
+
+      const sent = await this.api.sendMessage({
+        chat_id: this.allowedPrivateChatId,
+        text,
+      });
+
+      this.repo.recordTelegramRunNotification({
+        dedupeKey,
+        runId: run.run_id,
+        state,
+        eventSeq,
+        messageId: sent.message_id,
+        sentAt: new Date(this.now()).toISOString(),
+      });
+
+      return {
+        sent: true,
+        runId: run.run_id,
+        state,
+        dedupeKey,
+        messageId: sent.message_id,
+        text,
+      };
+    } finally {
+      this.inFlightRunNotifications.delete(dedupeKey);
+    }
+  }
+
+  /**
+   * Sweeps unnotified runs in `APPROVED`, `BLOCKED_ON_HUMAN`, or `FAILED_TERMINAL` and sends
+   * deduplicated status cards (optionally filtered to transitions after `sinceEventSeq`).
+   */
+  async sendPendingRunStatusNotifications(options?: {
+    readonly sinceEventSeq?: number;
+  }): Promise<RunStatusNotificationDeliveryReport> {
+    const pending = this.repo.listUnnotifiedRunStatusTransitions(options?.sinceEventSeq);
+    const sentRunIds: string[] = [];
+    const skippedRunIds: string[] = [];
+    for (const item of pending) {
+      const outcome = await this.notifyRunStatus(item.run.run_id);
+      if (outcome.sent) {
+        sentRunIds.push(item.run.run_id);
+      } else {
+        skippedRunIds.push(item.run.run_id);
+      }
+    }
+    return { sentRunIds, skippedRunIds };
+  }
+
+  /**
    * Sends the sanitized closed-template Morning Digest (`SEC-008`) to the allowed private chat.
    */
   async sendMorningDigest(
@@ -809,6 +935,7 @@ export class TelegramHitlBot {
   startPolling(options?: {
     readonly onError?: (error: unknown) => void;
     readonly shouldPoll?: () => boolean;
+    readonly sinceRunNotificationEventSeq?: number;
   }): void {
     if (this.polling) return;
     this.polling = true;
@@ -827,6 +954,9 @@ export class TelegramHitlBot {
           }
           await this.sendPendingDecisionCards();
           await this.sendPendingPlanApprovalCards();
+          await this.sendPendingRunStatusNotifications({
+            sinceEventSeq: options?.sinceRunNotificationEventSeq,
+          });
           await this.pollOnce();
         } catch (err) {
           options?.onError?.(err);

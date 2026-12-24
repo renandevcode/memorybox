@@ -17,7 +17,8 @@ export type ScopeViolationCode =
   | 'AGENT_INSTRUCTIONS_MODIFIED'
   | 'GATE_CONFIG_MODIFIED'
   | 'UNAUTHORIZED_DEPENDENCY_CHANGE'
-  | 'UNAUTHORIZED_SCHEMA_MIGRATION';
+  | 'UNAUTHORIZED_SCHEMA_MIGRATION'
+  | 'UNAUTHORIZED_SETUP_SCRIPT_CHANGE';
 
 export interface ScopeViolation {
   readonly code: ScopeViolationCode;
@@ -46,6 +47,33 @@ const GATE_CONFIG_PATTERNS: readonly string[] = [
   '.prettierignore',
   '.github/workflows/**',
   'pnpm-workspace.yaml',
+  '.orch/**',
+  'pytest.ini',
+  'mypy.ini',
+  '.mypy.ini',
+  'ruff.toml',
+  '.ruff.toml',
+];
+
+const SETUP_SCRIPT_PATTERNS: readonly string[] = [
+  'install.sh',
+  '**/install.sh',
+  'setup.sh',
+  '**/setup.sh',
+  'bootstrap.sh',
+  '**/bootstrap.sh',
+  'scripts/install*',
+  'scripts/setup*',
+  'scripts/bootstrap*',
+  '**/scripts/install*',
+  '**/scripts/setup*',
+  '**/scripts/bootstrap*',
+  'setup.py',
+  '**/setup.py',
+  'postinstall.*',
+  '**/postinstall.*',
+  'preinstall.*',
+  '**/preinstall.*',
 ];
 
 const PROTECTED_TEST_PATTERNS: readonly string[] = [
@@ -253,6 +281,10 @@ export function isSchemaMigrationPath(filePath: string): boolean {
   return matchesAnyPattern(filePath, SCHEMA_MIGRATION_PATTERNS);
 }
 
+export function isSetupScriptPath(filePath: string): boolean {
+  return matchesAnyPattern(filePath, SETUP_SCRIPT_PATTERNS);
+}
+
 export interface EvaluateScopeGuardInput {
   readonly task: PlanTask;
   readonly planAuthorizedEffects?: readonly AuthorizedEffect[];
@@ -368,6 +400,15 @@ export function evaluateScopeGuard(input: EvaluateScopeGuardInput): ScopeGuardRe
           path: target,
           level3: true,
           message: `Schema/migration path "${target}" cannot be modified without authorized_effects: ["schema_migration"]`,
+        });
+      }
+
+      if (isSetupScriptPath(target) && !authorized.has('modify_setup_script')) {
+        violations.push({
+          code: 'UNAUTHORIZED_SETUP_SCRIPT_CHANGE',
+          path: target,
+          level3: true,
+          message: `Setup/installation script "${target}" cannot be modified without authorized_effects: ["modify_setup_script"] (SEC-005)`,
         });
       }
     }

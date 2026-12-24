@@ -47,10 +47,19 @@ export function sanitizeForTelegramTemplate(raw: string): string {
 
   cleaned = filteredLines.join('\n');
   cleaned = cleaned
-    .replace(/\[(?:BLOCKED_ON_HUMAN|BLOCKED_ON_DECISION|[A-Z_]{3,})\]/g, '')
-    .replace(/\b(?:run|chl|att|exec)_01[A-Z0-9]+\b/g, '')
+    .replace(
+      /\[(?:BLOCKED_ON_HUMAN|BLOCKED_ON_DECISION|FAILED_TERMINAL|ENVIRONMENT_ERROR(?::[A-Z0-9_]+)?|[A-Z_]{3,})\]/g,
+      '',
+    )
+    .replace(
+      /\b(?:BLOCKED_ON_HUMAN|BLOCKED_ON_DECISION|FAILED_TERMINAL|CLI_ERROR|INFRA_FAILURE|AUTH_ERROR|QUOTA_EXHAUSTED|ENVIRONMENT_ERROR)\b/g,
+      '',
+    )
+    .replace(/\b(?:run|chl|att|exec|dec)_01[A-Z0-9]+\b/g, '')
     .replace(/\bsha256:[a-f0-9]{16,}\b/gi, '')
-    .replace(/\s{2,}/g, ' ');
+    .replace(/\b[a-f0-9]{40}\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
   return redactText(cleaned).redacted;
 }
 
@@ -533,7 +542,24 @@ export function renderMorningDigestMessage(report: MorningDigestTelegramInput): 
 
 function translateAttentionReason(raw: string): string {
   const value = raw.toLocaleLowerCase('en-US');
-  if (/checker unavailable|cli_error|revisor indisponível/.test(value)) {
+  if (/environment_error:enoent_binary|\benoent\b|command not found/.test(value)) {
+    return 'ferramenta ausente no ambiente do daemon';
+  }
+  if (/environment_error:bwrap_sandbox_failure|sandbox_violation|bwrap/.test(value)) {
+    return 'falha no isolamento (bwrap) do ambiente';
+  }
+  if (
+    /environment_error:model_or_version_incompatible|unsupported model|model not found/.test(value)
+  ) {
+    return 'modelo ou versão da ferramenta incompatível';
+  }
+  if (/checker unavailable|revisor indisponível/.test(value)) {
+    return 'revisor indisponível';
+  }
+  if (/repeated identical cli_error|repeated_cli_error/.test(value)) {
+    return 'falha repetida na execução';
+  }
+  if (/cli_error/.test(value)) {
     return 'revisor indisponível';
   }
   if (/auth_error|authentication failure|unauthorized|\b401\b|login expirado/.test(value)) {
@@ -542,11 +568,106 @@ function translateAttentionReason(raw: string): string {
   if (/quota_exhausted|quota exhausted|aguardando cota/.test(value)) {
     return 'aguardando cota';
   }
-  if (/repair_budget|repair budget/.test(value)) {
+  if (/repair_budget|repair budget|model_budget|model call budget|budget exhausted/.test(value)) {
     return 'limite de tentativas atingido';
+  }
+  if (
+    /loop|repeated_failure_fingerprint|identical_diff_loop|repeated_error_and_diff_loop/.test(value)
+  ) {
+    return 'mesma falha repetida nas tentativas';
+  }
+  if (/repository or worktree|repo_unavailable|worktree unavailable/.test(value)) {
+    return 'repositório ou worktree indisponível';
+  }
+  if (/setup_script|unauthorized_setup_script|setup\/installation script/.test(value)) {
+    return 'tentativa de alterar script protegido de instalação/setup';
+  }
+  if (/scope_guard|forbidden_path|out_of_scope|touches_paths|gate_config_modified/.test(value)) {
+    return 'alteração fora do escopo permitido';
+  }
+  if (/sec-006|ineligible|exogenous/.test(value)) {
+    return 'sem revisor independente disponível';
+  }
+  if (/rebase|diverged|conflict/.test(value)) {
+    return 'conflito ao integrar alterações';
+  }
+  if (/stack_gate|no applicable required deterministic gate|gate/.test(value)) {
+    return 'falha nas verificações automáticas';
   }
   if (/blocked_on_human|human approval|needs_decision/.test(value)) {
     return 'aguardando sua decisão';
   }
   return 'aguardando análise';
+}
+
+function extractSuggestedFixForTelegram(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const match = /\bConserto:\s*([^|\n]+)/i.exec(raw);
+  if (!match?.[1]) return null;
+  const cleaned = truncateLine(sanitizeForTelegramTemplate(match[1]), 160);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export interface RenderRunStatusNotificationInput {
+  readonly state: 'APPROVED' | 'BLOCKED_ON_HUMAN' | 'FAILED_TERMINAL';
+  readonly planId: string;
+  readonly taskId: string;
+  readonly projectTitle?: string;
+  readonly planTitle?: string;
+  readonly taskTitle?: string;
+  readonly blockedReason?: string | null;
+  readonly lastDenyCause?: string | null;
+}
+
+/**
+ * Closed Telegram notification template for immediate run transitions (`APPROVED`,
+ * `BLOCKED_ON_HUMAN`, `FAILED_TERMINAL`) in natural Portuguese without internal codes or hashes
+ * (`SEC-008`, zero voice/audio).
+ */
+export function renderRunStatusNotification(input: RenderRunStatusNotificationInput): string {
+  const safeProject = input.projectTitle
+    ? truncateLine(humanizeName(sanitizeForTelegramTemplate(input.projectTitle)), 70)
+    : truncateLine(humanizeIdentifier(input.planTitle ?? input.planId), 70);
+  const safeTask = truncateLine(
+    sanitizeForTelegramTemplate(input.taskTitle ?? humanizeIdentifier(input.taskId)),
+    100,
+  );
+  const subject = safeProject ? `${safeProject} · ${safeTask}` : safeTask;
+
+  if (input.state === 'APPROVED') {
+    return redactText(
+      [
+        '✅ Tarefa concluída',
+        '',
+        subject,
+        'As verificações automáticas e a revisão independente foram aprovadas.',
+      ].join('\n'),
+    ).redacted;
+  }
+
+  const rawReason = input.blockedReason ?? input.lastDenyCause ?? 'aguardando análise';
+  const reason = translateAttentionReason(rawReason);
+  const suggestedFix = extractSuggestedFixForTelegram(input.blockedReason);
+
+  if (input.state === 'FAILED_TERMINAL') {
+    return redactText(
+      [
+        '❌ Tarefa encerrada sem conclusão',
+        '',
+        subject,
+        `Motivo: ${reason}`,
+        ...(suggestedFix ? [`Sugestão: ${suggestedFix}`] : []),
+      ].join('\n'),
+    ).redacted;
+  }
+
+  return redactText(
+    [
+      '⏸ Tarefa pausada',
+      '',
+      subject,
+      `Motivo: ${reason}`,
+      ...(suggestedFix ? [`Sugestão: ${suggestedFix}`] : []),
+    ].join('\n'),
+  ).redacted;
 }

@@ -105,6 +105,7 @@ export function createOrchMcpServer({
       const submitted = await service.submitFromMcp(plan, {
         challengeId: input.challenge_id,
         rawEnvelope: input,
+        acknowledgeUncommitted: input.acknowledge_uncommitted,
       });
       if (compiled && repo && submitted.status === 'AWAITING_OUT_OF_BAND_APPROVAL') {
         repo.saveApprovedPlanSnapshot({

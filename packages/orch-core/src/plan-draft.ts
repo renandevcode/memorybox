@@ -87,11 +87,12 @@ export function buildPlanDraft(
     ...(catalog['test'] !== undefined ? [{ cmd: 'test', required: true }] : []),
   ];
 
+  const firstCommandGate = availableGates.find((gateId) => catalog[gateId]?.kind === 'command');
   const fallbackAcceptance: readonly AcceptanceCheck[] =
     defaultAcceptance.length > 0
       ? defaultAcceptance
-      : availableGates[0] !== undefined
-        ? [{ cmd: availableGates[0], required: true }]
+      : firstCommandGate !== undefined
+        ? [{ cmd: firstCommandGate, required: true }]
         : [];
 
   const firstTitle = input.tasks[0]?.title ?? 'plan';

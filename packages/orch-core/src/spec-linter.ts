@@ -12,9 +12,11 @@ import {
   type GateCatalog,
 } from './gate-catalog.js';
 import {
+  isAgentInstructionPath,
   isDependencyManifestPath,
   isGateConfigPath,
   isSchemaMigrationPath,
+  isSetupScriptPath,
   normalizeRepoRelativePath,
   pathPatternsOverlap,
 } from './path-scope.js';
@@ -156,6 +158,7 @@ export function deriveTaskRiskLevel(
     'schema_migration',
     'modify_protected_test',
     'modify_gate_config',
+    'modify_setup_script',
     'network_access',
     'env_change',
   ];
@@ -175,6 +178,8 @@ export function deriveTaskRiskLevel(
       isGateConfigPath(norm) ||
       isDependencyManifestPath(norm) ||
       isSchemaMigrationPath(norm) ||
+      isSetupScriptPath(norm) ||
+      isAgentInstructionPath(norm) ||
       HIGH_RISK_PATH_REGEX.test(norm)
     ) {
       level = 3;

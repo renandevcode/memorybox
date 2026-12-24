@@ -16,6 +16,7 @@ import {
   renderDecisionCard,
   renderMorningDigestMessage,
   renderPlanApprovalCard,
+  renderRunStatusNotification,
   type AnswerCallbackQueryParams,
   type EditMessageReplyMarkupParams,
   type EditMessageTextParams,
@@ -996,6 +997,150 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
         'timeout_expired_deny',
       );
       expect(repo.getPlan('plan-tg-expire')).toBeNull();
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('sends immediate, friendly, deduplicated Portuguese notifications on APPROVED, BLOCKED_ON_HUMAN, and FAILED_TERMINAL transitions', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-status-'));
+    tempDirs.push(root);
+    const handle = openOrchestratorDb({ dbPath: path.join(root, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 777,
+        allowedPrivateChatId: 777,
+      });
+
+      // Template rendering strips internal tokens, hashes, and secrets
+      const fakeSecret = `ghp_${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'}`;
+      const blockedText = renderRunStatusNotification({
+        state: 'BLOCKED_ON_HUMAN',
+        planId: 'plan-foco',
+        taskId: 't1',
+        projectTitle: 'foco-cli',
+        taskTitle: `Ajustar foco [BLOCKED_ON_HUMAN] ${'a'.repeat(40)} ${fakeSecret}`,
+        blockedReason: 'Repeated identical CLI_ERROR (3 consecutive failures): boom',
+      });
+      expect(blockedText).toContain('⏸ Tarefa pausada');
+      expect(blockedText).toContain('Foco CLI · Ajustar foco');
+      expect(blockedText).toContain('Motivo: falha repetida na execução');
+      for (const forbidden of [
+        '[BLOCKED_ON_HUMAN]',
+        'BLOCKED_ON_HUMAN',
+        'CLI_ERROR',
+        'a'.repeat(40),
+        fakeSecret,
+      ]) {
+        expect(blockedText).not.toContain(forbidden);
+      }
+
+      const approvedText = renderRunStatusNotification({
+        state: 'APPROVED',
+        planId: 'plan-foco',
+        taskId: 't1',
+        projectTitle: 'foco-cli',
+        taskTitle: 'Adicionar comando de foco',
+      });
+      expect(approvedText).toContain('✅ Tarefa concluída');
+      expect(approvedText).toContain('Foco CLI · Adicionar comando de foco');
+
+      const failedText = renderRunStatusNotification({
+        state: 'FAILED_TERMINAL',
+        planId: 'plan-foco',
+        taskId: 't1',
+        projectTitle: 'foco-cli',
+        taskTitle: 'Corrigir testes',
+        blockedReason: 'Budget exhausted (repair=3/3)',
+      });
+      expect(failedText).toContain('❌ Tarefa encerrada sem conclusão');
+      expect(failedText).toContain('Motivo: limite de tentativas atingido');
+
+      const envBlockedText = renderRunStatusNotification({
+        state: 'BLOCKED_ON_HUMAN',
+        planId: 'plan-foco',
+        taskId: 't1',
+        projectTitle: 'foco-cli',
+        taskTitle: 'Rodar verificador',
+        blockedReason:
+          '[ENVIRONMENT_ERROR:ENOENT_BINARY] spawn codex ENOENT | Conserto: Instale o binário ausente no PATH do daemon e valide com orch doctor.',
+      });
+      expect(envBlockedText).toContain('⏸ Tarefa pausada');
+      expect(envBlockedText).toContain('Motivo: ferramenta ausente no ambiente do daemon');
+      expect(envBlockedText).toContain('Sugestão: Instale o binário ausente no PATH do daemon');
+      expect(envBlockedText).not.toContain('ENVIRONMENT_ERROR');
+      expect(envBlockedText).not.toContain('BLOCKED_ON_HUMAN');
+
+      // Seed an older pre-boot run that should NOT be spammed when sinceEventSeq watermark is used
+      const oldLint = lintPlanSpec(makeSimplePlan('/tmp/old-project', 'a'.repeat(40), 'plan-old'));
+      const oldRun = repo.importPlan(oldLint.plan!, oldLint.spec_hash!, oldLint.task_risks)
+        .runs[0]!;
+      repo.transitionTaskRun({
+        runId: oldRun.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'test.old_blocked',
+        updates: { blocked_reason: 'CLI_ERROR: old failure' },
+      });
+      const bootEventSeq = repo.getLatestEventSeq();
+
+      // New run enters BLOCKED_ON_HUMAN after boot
+      const newLint = lintPlanSpec(makeSimplePlan('/tmp/foco-app', 'b'.repeat(40), 'plan-foco'));
+      const [run1, run2] = repo.importPlan(
+        newLint.plan!,
+        newLint.spec_hash!,
+        newLint.task_risks,
+      ).runs;
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.repeated_cli_error_blocked',
+        updates: {
+          blocked_reason: 'Repeated identical CLI_ERROR (3 consecutive failures): failed',
+        },
+      });
+
+      const firstNotify = await bot.notifyRunStatus(run1!.run_id);
+      expect(firstNotify.sent).toBe(true);
+      expect(api.sentMessages).toHaveLength(1);
+      expect(api.sentMessages[0]!.text).toContain('⏸ Tarefa pausada');
+      expect(api.sentMessages[0]!.text).not.toContain('CLI_ERROR');
+      expect(api.sentMessages[0]!.text).not.toContain('BLOCKED_ON_HUMAN');
+
+      // Duplicate calls for the SAME transition are deduplicated
+      const dupNotify = await bot.notifyRunStatus(run1!.run_id);
+      expect(dupNotify).toMatchObject({ sent: false, reason: 'duplicate' });
+      const sweep1 = await bot.sendPendingRunStatusNotifications({ sinceEventSeq: bootEventSeq });
+      expect(sweep1.sentRunIds).toEqual([]);
+      expect(api.sentMessages).toHaveLength(1);
+
+      // Resuming and entering BLOCKED_ON_HUMAN again IS a new transition -> notifies once more
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'RETRY_QUEUED',
+        eventType: 'run.resume_requested',
+        updates: { blocked_reason: null },
+      });
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.blocked_on_human',
+        updates: { blocked_reason: 'AUTH_ERROR: unauthorized' },
+      });
+      const secondNotify = await bot.notifyRunStatus(run1!.run_id);
+      expect(secondNotify.sent).toBe(true);
+      expect(api.sentMessages).toHaveLength(2);
+      expect(api.sentMessages[1]!.text).toContain('Motivo: login expirado');
+
+      // A BLOCKED_ON_HUMAN run with an OPEN interactive Decision card is NOT double-notified
+      openBlockedDecision(repo, run2!.run_id);
+      const decisionCovered = await bot.notifyRunStatus(run2!.run_id);
+      expect(decisionCovered).toMatchObject({ sent: false, reason: 'covered_by_decision_card' });
+      expect(api.sentMessages).toHaveLength(2);
     } finally {
       handle.close();
     }

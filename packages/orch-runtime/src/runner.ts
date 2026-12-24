@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { QuotaSlots, validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
 import * as path from 'node:path';
 import {
@@ -17,6 +18,8 @@ import {
   type WorkerQuestion,
 } from '@memorybox/contracts';
 import {
+  MAX_TRANSIENT_RETRY_ATTEMPTS,
+  TRANSIENT_BACKOFF_SCHEDULE_MS,
   affinityModelKey,
   affinityPreference,
   routingTaskClass,
@@ -24,13 +27,17 @@ import {
   canConsumeRepairAttempt,
   checkPreExecutionBudgets,
   classifyDecisionLevel,
+  classifyExecutionFailure,
   computeFailureFingerprint,
+  computeLoopSignature,
   detectExecutionLoop,
   evaluateReviewDecision,
   generateUlid,
+  getTransientBackoffDelayMs,
   resolveDecisionDeterministically,
   validateExogenousChecker,
   type ApprovedDecisionSnapshot,
+  type ClassifiedExecutionFailure,
   type GateCatalog,
   type ModelIdentity,
   type TaskBudgets,
@@ -61,8 +68,10 @@ import {
   type CheckerPoolPolicy,
   type QuotaAvailability,
 } from './checker-pool.js';
+import { runOrchDoctor, summarizeDoctorForBlockedReason, type DoctorReport } from './doctor.js';
 import { SandboxUnavailableError, resolveSandboxEmptyDir } from './sandbox.js';
 import {
+  RepositoryUnavailableError,
   collectWorktreeChanges,
   createCandidateCommit,
   ensureDisposableWorktree,
@@ -266,9 +275,17 @@ export interface RunnerLifecycleHooks {
     readonly targetRef: string;
   }) => void | Promise<void>;
   readonly onDecisionOpened?: (decision: DecisionRecord) => void | Promise<void>;
+  /**
+   * Invoked immediately whenever a TaskRun enters `APPROVED`, `BLOCKED_ON_HUMAN`, or
+   * `FAILED_TERMINAL` so out-of-band notifiers (e.g. Telegram) can alert without waiting for
+   * periodic polling.
+   */
+  readonly onRunStateChanged?: (run: TaskRunRecord) => void | Promise<void>;
 }
 
 export const DEFAULT_DECISION_TTL_MS = 72 * 60 * 60 * 1000;
+export const MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS = 3;
+export const MAX_CONSECUTIVE_IDENTICAL_CHECKER_CLI_ERRORS = 2;
 
 export interface OrchestratorRunnerOptions {
   readonly repo: OrchestratorRepository;
@@ -327,6 +344,17 @@ export interface OrchestratorRunnerOptions {
   readonly allowDirectIntegration?: boolean;
   /** Default TTL for opened human ApprovalChallenges (defaults to 72h). */
   readonly decisionTtlMs?: number;
+  /**
+   * Optional override for `orch doctor` diagnostics invoked on `ENVIRONMENT_ERROR` (0 retries).
+   */
+  readonly runDoctor?: () => Promise<DoctorReport> | DoctorReport;
+  /**
+   * Exponential backoff schedule for transient network/CLI failures before eligible failover
+   * (defaults to `[10_000, 60_000, 300_000]` = 10s, 1m, 5m).
+   */
+  readonly transientBackoffMs?: readonly number[];
+  /** Injectable sleep implementation for deterministic unit tests. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly hooks?: RunnerLifecycleHooks;
 }
 
@@ -402,6 +430,9 @@ export class OrchestratorRunner {
   private readonly allowEmptyDiff: boolean;
   private readonly allowDirectIntegration: boolean;
   private readonly decisionTtlMs: number;
+  private readonly runDoctorFn: () => Promise<DoctorReport> | DoctorReport;
+  private readonly transientBackoffMs: readonly number[];
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly hooks?: RunnerLifecycleHooks;
   private readonly shadowErrors: unknown[] = [];
   private readonly pendingShadowPromises = new Set<Promise<void>>();
@@ -443,7 +474,42 @@ export class OrchestratorRunner {
     this.allowEmptyDiff = options.allowEmptyDiff ?? false;
     this.allowDirectIntegration = options.allowDirectIntegration ?? false;
     this.decisionTtlMs = options.decisionTtlMs ?? DEFAULT_DECISION_TTL_MS;
+    this.runDoctorFn =
+      options.runDoctor ?? (() => runOrchDoctor({ orchestratorHome: this.orchestratorHome }));
+    this.transientBackoffMs = options.transientBackoffMs ?? TRANSIENT_BACKOFF_SCHEDULE_MS;
+    this.sleepFn =
+      options.sleep ??
+      (async (ms, signal) => {
+        if (ms <= 0 || signal?.aborted) return;
+        await delay(ms, undefined, { signal }).catch((err: unknown) => {
+          if (!signal?.aborted) throw err;
+        });
+      });
     this.hooks = options.hooks;
+  }
+
+  hasActiveWork(): boolean {
+    return this.inFlight.size > 0 || this.repo.listActiveTaskRuns().length > 0;
+  }
+
+  private async diagnoseEnvironmentFailure(
+    classified: ClassifiedExecutionFailure,
+    rawSummary: string,
+  ): Promise<{ readonly blockedReason: string; readonly doctorReport: DoctorReport | null }> {
+    let doctorReport: DoctorReport | null = null;
+    try {
+      doctorReport = await this.runDoctorFn();
+    } catch {
+      doctorReport = null;
+    }
+    const doctorNote =
+      doctorReport !== null && !doctorReport.ok
+        ? ` | Diagnóstico: ${summarizeDoctorForBlockedReason(doctorReport)}`
+        : '';
+    const blockedReason = redactText(
+      `[ENVIRONMENT_ERROR:${classified.reasonCode}] ${rawSummary} | Conserto: ${classified.suggestedFix}${doctorNote}`,
+    ).redacted.slice(0, 700);
+    return { blockedReason, doctorReport };
   }
 
   setCheckerProviderPolicy(input: {
@@ -620,15 +686,68 @@ export class OrchestratorRunner {
     return plan.base_sha;
   }
 
-  private readyRuns(planId?: string): TaskRunRecord[] {
-    const runs = this.repo.listTaskRuns(planId);
-    const approved = new Map<string, Set<string>>();
-    for (const run of runs) {
-      if (run.state !== 'APPROVED') continue;
-      const tasks = approved.get(run.plan_id) ?? new Set<string>();
-      tasks.add(run.task_id);
-      approved.set(run.plan_id, tasks);
+  private async notifyIfTerminalOrBlocked(run: TaskRunRecord): Promise<void> {
+    if (
+      run.state === 'APPROVED' ||
+      run.state === 'BLOCKED_ON_HUMAN' ||
+      run.state === 'FAILED_TERMINAL'
+    ) {
+      await this.hooks?.onRunStateChanged?.(run);
     }
+  }
+
+  private countConsecutiveIdenticalMakerInfraFailures(runId: string, fingerprint: string): number {
+    const events = this.repo.listEvents(runId);
+    let lastResumeAt: string | null = null;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.event_type === 'run.resume_requested') {
+        lastResumeAt = events[i]!.created_at;
+        break;
+      }
+    }
+    const attempts = this.repo
+      .listAttempts(runId)
+      .filter(
+        (att) => att.role === 'maker' && (lastResumeAt === null || att.started_at >= lastResumeAt),
+      );
+    let count = 0;
+    for (let i = attempts.length - 1; i >= 0; i -= 1) {
+      const att = attempts[i]!;
+      if (
+        att.status === 'FAILED' &&
+        att.counted_against_repair === 0 &&
+        att.failure_fingerprint === fingerprint
+      ) {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
+  private readyRuns(planId?: string, runId?: string): TaskRunRecord[] {
+    const runs =
+      runId !== undefined
+        ? [this.repo.getTaskRun(runId)].filter(
+            (run): run is TaskRunRecord =>
+              run !== null && (planId === undefined || run.plan_id === planId),
+          )
+        : this.repo.listTaskRuns(planId);
+    const planRunsCache = new Map<string, readonly TaskRunRecord[]>();
+    const approved = new Map<string, Set<string>>();
+    const collectApproved = (targetPlanId: string): Set<string> => {
+      const existing = approved.get(targetPlanId);
+      if (existing !== undefined) return existing;
+      const planRuns = planRunsCache.get(targetPlanId) ?? this.repo.listTaskRuns(targetPlanId);
+      planRunsCache.set(targetPlanId, planRuns);
+      const tasks = new Set<string>();
+      for (const r of planRuns) {
+        if (r.state === 'APPROVED') tasks.add(r.task_id);
+      }
+      approved.set(targetPlanId, tasks);
+      return tasks;
+    };
     return runs.filter((run) => {
       if (
         this.inFlight.has(run.run_id) ||
@@ -637,7 +756,7 @@ export class OrchestratorRunner {
         return false;
       return this.repo
         .getPlanTask(run.plan_id, run.task_id)
-        .depends_on.every((depId) => approved.get(run.plan_id)?.has(depId) === true);
+        .depends_on.every((depId) => collectApproved(run.plan_id).has(depId));
     });
   }
 
@@ -705,7 +824,7 @@ export class OrchestratorRunner {
         this.repo.getTaskRun(run.run_id)?.state ===
         (waiting ? (run.capacity_resume_state ?? 'RETRY_QUEUED') : run.state)
       ) {
-        this.repo.transitionTaskRun({
+        const blocked = this.repo.transitionTaskRun({
           runId: run.run_id,
           toState: 'BLOCKED_ON_HUMAN',
           eventType: 'workers.ineligible',
@@ -716,6 +835,7 @@ export class OrchestratorRunner {
               : 'AUTHORIZATION_UNAVAILABLE',
           },
         });
+        await this.notifyIfTerminalOrBlocked(blocked);
       }
       return undefined;
     }
@@ -941,27 +1061,42 @@ export class OrchestratorRunner {
 
   async runAll(options?: {
     readonly planId?: string;
+    readonly runId?: string;
     readonly maxIterations?: number;
   }): Promise<OrchestratorRunSummary> {
     const recovery = await recoverOrchestratorState({
       repo: this.repo,
       orchestratorHome: this.orchestratorHome,
       planId: options?.planId,
+      runId: options?.runId,
       sourceId: this.sourceId,
     });
+
+    for (const rec of recovery.recoveredRuns) {
+      const recoveredRun = this.repo.getTaskRun(rec.runId);
+      if (recoveredRun !== null) {
+        await this.notifyIfTerminalOrBlocked(recoveredRun);
+      }
+    }
 
     const processedRuns = await this.dispatchQueue(options);
     await this.outboxDrainer?.drainOnce();
 
+    const finalRuns =
+      options?.runId !== undefined
+        ? [this.repo.getTaskRun(options.runId)].filter((run): run is TaskRunRecord => run !== null)
+        : this.repo.listTaskRuns(options?.planId);
+
     return {
       recovery,
       processedRuns,
-      finalRuns: this.repo.listTaskRuns(options?.planId),
+      finalRuns,
     };
   }
 
   dispatchQueue(options?: {
     readonly planId?: string;
+    readonly runId?: string;
     readonly maxIterations?: number;
     readonly signal?: AbortSignal;
   }): Promise<readonly string[]> {
@@ -973,6 +1108,7 @@ export class OrchestratorRunner {
 
   private async dispatchBatch(options?: {
     readonly planId?: string;
+    readonly runId?: string;
     readonly maxIterations?: number;
     readonly signal?: AbortSignal;
   }): Promise<readonly string[]> {
@@ -985,7 +1121,7 @@ export class OrchestratorRunner {
       while (!options?.signal?.aborted && errors.length === 0 && processed.length < max) {
         const initialCompletions = completed;
         this.refreshProviderPolicy();
-        for (const run of this.readyRuns(options?.planId)) {
+        for (const run of this.readyRuns(options?.planId, options?.runId)) {
           if (
             workers.size >= this.concurrency.global ||
             processed.length >= max ||
@@ -1001,7 +1137,7 @@ export class OrchestratorRunner {
           }
           this.inFlight.add(run.run_id);
           processed.push(run.run_id);
-          const pending = this.executeSingleAttemptCycle(run.run_id, worker)
+          const pending = this.executeSingleAttemptCycle(run.run_id, worker, options?.signal)
             .then(
               () => undefined,
               (error: unknown) => {
@@ -1068,6 +1204,7 @@ export class OrchestratorRunner {
     readonly effectiveBaseSha: string;
     readonly worktreePath: string;
     readonly emptyRoDir: string;
+    readonly signal?: AbortSignal;
   }): Promise<
     | TaskRunRecord
     | {
@@ -1090,18 +1227,42 @@ export class OrchestratorRunner {
       emptyRoDir,
     } = input;
     const approvedHash = claimedRun.last_diff_hash;
-    const retainApprovedCandidate =
-      approvedHash !== null &&
-      claimedRun.base_sha === effectiveBaseSha &&
-      this.repo.hasApprovedAgentInstructionDiff(runId, approvedHash) &&
-      (await resolveRefSha(worktreePath, 'HEAD')) !== null &&
-      (await collectWorktreeChanges(worktreePath, effectiveBaseSha)).diffHash === approvedHash;
-    if (!retainApprovedCandidate) {
-      await ensureDisposableWorktree({
-        repoPath: plan.repo_path,
-        worktreePath,
-        baseSha: effectiveBaseSha,
-      });
+    let retainApprovedCandidate = false;
+    try {
+      retainApprovedCandidate =
+        approvedHash !== null &&
+        claimedRun.base_sha === effectiveBaseSha &&
+        this.repo.hasApprovedAgentInstructionDiff(runId, approvedHash) &&
+        (await resolveRefSha(worktreePath, 'HEAD')) !== null &&
+        (await collectWorktreeChanges(worktreePath, effectiveBaseSha)).diffHash === approvedHash;
+      if (!retainApprovedCandidate) {
+        await ensureDisposableWorktree({
+          repoPath: plan.repo_path,
+          worktreePath,
+          baseSha: effectiveBaseSha,
+        });
+      }
+    } catch (error) {
+      if (
+        error instanceof RepositoryUnavailableError ||
+        (error instanceof Error &&
+          ((error as NodeJS.ErrnoException).code === 'ENOENT' ||
+            /not a git repository|does not exist|no such file or directory/i.test(error.message)))
+      ) {
+        const reason = redactText(
+          `Repository or worktree unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        ).redacted;
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'worktree.repo_unavailable',
+          eventPayload: { repo_path: redactText(plan.repo_path).redacted },
+          updates: { blocked_reason: reason.slice(0, 500) },
+        });
+      }
+      throw error;
     }
 
     // Optional P3A surgical context compilation during PREPARING (zero LLM, ADR-012)
@@ -1611,6 +1772,17 @@ export class OrchestratorRunner {
     }
 
     if (makerResult.outcome !== 'COMPLETED') {
+      const cliErrorFingerprint = computeFailureFingerprint(
+        `maker:${maker.provider}:${makerResult.outcome}`,
+        makerResult.exitCode ?? 1,
+        sanitizedSummary,
+      );
+      const classified = classifyExecutionFailure({
+        outcome: makerResult.outcome,
+        summary: sanitizedSummary,
+        exitCode: makerResult.exitCode,
+      });
+
       this.repo.recordProviderFailure({
         provider: makerResult.provider,
         errorKind: makerResult.outcome,
@@ -1618,14 +1790,41 @@ export class OrchestratorRunner {
       this.repo.finishAttempt({
         attemptId: attempt.attempt_id,
         status: 'FAILED',
+        failureFingerprint: cliErrorFingerprint,
         countedAgainstRepair: false,
       });
       this.repo.markRunRecovering(runId, `maker_${makerResult.outcome.toLowerCase()}`);
 
-      const fatalProviderError =
-        makerResult.outcome === 'AUTH_ERROR' || makerResult.outcome === 'INVALID_FLAG';
       const currentAfter = this.repo.getTaskRun(runId)!;
-      if (fatalProviderError || currentAfter.model_calls_used >= budgets.max_model_calls) {
+
+      // 1. Environment error (ENOENT, bwrap, incompatible version/model, AUTH_ERROR, INVALID_FLAG):
+      //    0 retries -> run orch doctor diagnostics and pause immediately in BLOCKED_ON_HUMAN.
+      if (classified.failureClass === 'ENVIRONMENT_ERROR') {
+        const { blockedReason, doctorReport } = await this.diagnoseEnvironmentFailure(
+          classified,
+          sanitizedSummary,
+        );
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          eventType: 'attempt.environment_error_blocked',
+          eventPayload: {
+            attempt_id: attempt.attempt_id,
+            outcome: makerResult.outcome,
+            reason_code: classified.reasonCode,
+            suggested_fix: classified.suggestedFix,
+            doctor_ok: doctorReport?.ok ?? null,
+            doctor_summary: doctorReport?.summary ?? null,
+            summary: sanitizedSummary,
+          },
+          updates: {
+            last_failure_fingerprint: cliErrorFingerprint,
+            blocked_reason: blockedReason,
+          },
+        });
+      }
+
+      if (currentAfter.model_calls_used >= budgets.max_model_calls) {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'BLOCKED_ON_HUMAN',
@@ -1641,6 +1840,71 @@ export class OrchestratorRunner {
         });
       }
 
+      // 2. Transient network/CLI error: exponential backoff (10s, 1m, 5m, max 3 attempts)
+      //    before eligible failover (preserving Checker exogeneity, SEC-006).
+      const consecutiveIdentical = this.countConsecutiveIdenticalMakerInfraFailures(
+        runId,
+        cliErrorFingerprint,
+      );
+      const maxTransientAttempts = Math.min(
+        MAX_TRANSIENT_RETRY_ATTEMPTS,
+        MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS,
+      );
+      if (consecutiveIdentical >= maxTransientAttempts) {
+        const cooldownMs = getTransientBackoffDelayMs(
+          maxTransientAttempts - 1,
+          this.transientBackoffMs,
+        );
+        this.repo.recordProviderFailure({
+          provider: 'quota-pool:' + maker.modelIdentity.quota_pool_id,
+          errorKind: makerResult.outcome,
+          cooldownMs: Math.max(1_000, cooldownMs),
+        });
+        const hasEligibleAlternateMaker = this.eligibleMakers(currentAfter).some(
+          (candidate) =>
+            candidate.modelIdentity.quota_pool_id !== maker.modelIdentity.quota_pool_id &&
+            !this.poolCoolingDown(candidate.modelIdentity.quota_pool_id),
+        );
+        if (hasEligibleAlternateMaker) {
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'RETRY_QUEUED',
+            eventType: 'attempt.maker_cli_error_failover',
+            eventPayload: {
+              attempt_id: attempt.attempt_id,
+              outcome: makerResult.outcome,
+              consecutive_failures: consecutiveIdentical,
+              failure_fingerprint: cliErrorFingerprint,
+              cooled_down_pool: maker.modelIdentity.quota_pool_id,
+              backoff_ms: cooldownMs,
+            },
+          });
+        }
+
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          eventType: 'attempt.repeated_cli_error_blocked',
+          eventPayload: {
+            attempt_id: attempt.attempt_id,
+            outcome: makerResult.outcome,
+            consecutive_failures: consecutiveIdentical,
+            failure_fingerprint: cliErrorFingerprint,
+            summary: sanitizedSummary,
+          },
+          updates: {
+            last_failure_fingerprint: cliErrorFingerprint,
+            blocked_reason: `Repeated identical ${makerResult.outcome} (${consecutiveIdentical} consecutive failures): ${sanitizedSummary}`,
+          },
+        });
+      }
+
+      const backoffMs = getTransientBackoffDelayMs(
+        Math.max(0, consecutiveIdentical - 1),
+        this.transientBackoffMs,
+      );
+      await this.sleepFn(backoffMs, input.signal);
+
       return this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
@@ -1648,6 +1912,8 @@ export class OrchestratorRunner {
         eventPayload: {
           attempt_id: attempt.attempt_id,
           outcome: makerResult.outcome,
+          consecutive_failures: consecutiveIdentical,
+          backoff_ms: backoffMs,
           summary: sanitizedSummary,
         },
       });
@@ -1672,7 +1938,17 @@ export class OrchestratorRunner {
     readonly effectiveBaseSha: string;
     readonly worktreePath: string;
     readonly emptyRoDir: string;
-  }): Promise<TaskRunRecord | 'FAILOVER' | 'INTEGRATE'> {
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | TaskRunRecord
+    | 'FAILOVER'
+    | 'INTEGRATE'
+    | {
+        readonly kind: 'CHECKER_CLI_ERROR';
+        readonly fingerprint: string;
+        readonly summary: string;
+      }
+  > {
     const {
       checker,
       failoverCount,
@@ -1972,6 +2248,91 @@ export class OrchestratorRunner {
       });
       return 'FAILOVER';
     }
+    if (checkerInvocation.outcome !== 'COMPLETED') {
+      const classifiedCheckerFailure = classifyExecutionFailure({
+        outcome: checkerInvocation.outcome,
+        summary: sanitizedCheckerSummary,
+        exitCode: checkerInvocation.exitCode,
+      });
+      if (classifiedCheckerFailure.failureClass === 'ENVIRONMENT_ERROR') {
+        if (
+          checkerInvocation.operationalAlert ||
+          checkerInvocation.outcome === 'SANDBOX_VIOLATION' ||
+          checkerInvocation.outcome === 'AUTH_ERROR'
+        ) {
+          await this.onOperationalAlert?.(
+            redactText(
+              `Checker ${checker.provider} requires operator attention (${checkerInvocation.outcome}, run ${runId})`,
+            ).redacted,
+          );
+        }
+        const { blockedReason, doctorReport } = await this.diagnoseEnvironmentFailure(
+          classifiedCheckerFailure,
+          sanitizedCheckerSummary,
+        );
+        this.repo.recordProviderFailure({
+          provider: checkerInvocation.provider,
+          errorKind: checkerInvocation.outcome,
+        });
+        this.repo.finishAttempt({
+          attemptId: checkerAttempt.attempt_id,
+          status: 'FAILED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.finishAttempt({
+          attemptId: attempt.attempt_id,
+          status: 'COMPLETED',
+          diffHash: gateResult.diffHash,
+          countedAgainstRepair: false,
+        });
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'checker.environment_error_blocked',
+          eventPayload: {
+            provider: checkerInvocation.provider,
+            outcome: checkerInvocation.outcome,
+            reason_code: classifiedCheckerFailure.reasonCode,
+            suggested_fix: classifiedCheckerFailure.suggestedFix,
+            doctor_ok: doctorReport?.ok ?? null,
+            doctor_summary: doctorReport?.summary ?? null,
+          },
+          updates: {
+            last_diff_hash: gateResult.diffHash,
+            blocked_reason: blockedReason,
+          },
+        });
+      }
+    }
+    if (
+      this.checkerPool &&
+      (checkerInvocation.outcome === 'CLI_ERROR' || checkerInvocation.outcome === 'INFRA_FAILURE')
+    ) {
+      const checkerCliFp = computeFailureFingerprint(
+        `checker:${checker.provider}:${checkerInvocation.outcome}`,
+        checkerInvocation.exitCode ?? 1,
+        sanitizedCheckerSummary,
+      );
+      this.repo.recordProviderFailure({
+        provider: checkerInvocation.provider,
+        errorKind: checkerInvocation.outcome,
+      });
+      this.repo.finishAttempt({
+        attemptId: checkerAttempt.attempt_id,
+        status: 'FAILED',
+        diffHash: gateResult.diffHash,
+        failureFingerprint: checkerCliFp,
+        countedAgainstRepair: false,
+      });
+      return {
+        kind: 'CHECKER_CLI_ERROR',
+        fingerprint: checkerCliFp,
+        summary: sanitizedCheckerSummary,
+      };
+    }
     if (
       checkerInvocation.operationalAlert ||
       checkerInvocation.outcome === 'SANDBOX_VIOLATION' ||
@@ -2189,6 +2550,14 @@ export class OrchestratorRunner {
       ).redacted;
 
       const checkerFingerprint = computeFailureFingerprint('checker', 1, checkerFeedback);
+      const touchedPaths = gateResult.changes.flatMap((c) =>
+        c.oldPath !== undefined ? [c.oldPath, c.path] : [c.path],
+      );
+      const checkerLoopSig = computeLoopSignature({
+        normalizedErrorFingerprint: checkerFingerprint,
+        touchedPaths,
+        diffHash: gateResult.diffHash,
+      });
       const previousRepairAttempts = this.repo
         .listAttempts(runId)
         .filter(
@@ -2196,6 +2565,15 @@ export class OrchestratorRunner {
             a.attempt_id !== checkerAttempt.attempt_id &&
             a.attempt_id !== attempt.attempt_id &&
             a.counted_against_repair === 1,
+        );
+      const previousCheckerLoopSigs = previousRepairAttempts
+        .filter((a) => a.failure_fingerprint !== null && a.diff_hash !== null)
+        .map((a) =>
+          computeLoopSignature({
+            normalizedErrorFingerprint: a.failure_fingerprint!,
+            touchedPaths,
+            diffHash: a.diff_hash,
+          }),
         );
       const loopCheck = detectExecutionLoop({
         previousFailureFingerprints: previousRepairAttempts
@@ -2206,6 +2584,8 @@ export class OrchestratorRunner {
           .map((a) => a.diff_hash)
           .filter((v): v is string => v !== null),
         currentDiffHash: gateResult.diffHash,
+        previousLoopSignatures: previousCheckerLoopSigs,
+        currentLoopSignature: checkerLoopSig,
       });
 
       this.repo.finishAttempt({
@@ -2304,6 +2684,17 @@ export class OrchestratorRunner {
   async executeSingleAttemptCycle(
     runId: string,
     selected?: { readonly maker: MakerExecutor; readonly release: () => void },
+    signal?: AbortSignal,
+  ): Promise<TaskRunRecord> {
+    const result = await this.executeSingleAttemptCycleInternal(runId, selected, signal);
+    await this.notifyIfTerminalOrBlocked(result);
+    return result;
+  }
+
+  private async executeSingleAttemptCycleInternal(
+    runId: string,
+    selected?: { readonly maker: MakerExecutor; readonly release: () => void },
+    signal?: AbortSignal,
   ): Promise<TaskRunRecord> {
     const assignedMaker = selected?.maker ?? this.maker;
     const initial = this.repo.getTaskRun(runId);
@@ -2449,11 +2840,26 @@ export class OrchestratorRunner {
         .findLast(
           (prior) => prior.attempt_id === previousMaker?.attempt_id && prior.adapter !== null,
         );
-      const unchanged =
-        claimedRun.base_sha === effectiveBaseSha &&
-        (await resolveRefSha(worktreePath, 'HEAD')) === effectiveBaseSha &&
-        (await collectWorktreeChanges(worktreePath, effectiveBaseSha)).diffHash ===
-          claimedRun.pending_review_hash;
+      let unchanged = false;
+      try {
+        unchanged =
+          claimedRun.base_sha === effectiveBaseSha &&
+          (await resolveRefSha(worktreePath, 'HEAD')) === effectiveBaseSha &&
+          (await collectWorktreeChanges(worktreePath, effectiveBaseSha)).diffHash ===
+            claimedRun.pending_review_hash;
+      } catch (error) {
+        const reason = redactText(
+          `Repository or worktree unavailable while awaiting Checker capacity: ${error instanceof Error ? error.message : String(error)}`,
+        ).redacted;
+        this.repo.releaseLease(runId, fencingToken);
+        return this.repo.transitionTaskRun({
+          runId,
+          toState: 'BLOCKED_ON_HUMAN',
+          expectedFencingToken: fencingToken,
+          eventType: 'worktree.repo_unavailable',
+          updates: { blocked_reason: reason.slice(0, 500), pending_review_hash: null },
+        });
+      }
       if (!unchanged || previousMaker === undefined || previousExecution === undefined) {
         this.repo.releaseLease(runId, fencingToken);
         return this.repo.transitionTaskRun({
@@ -2483,6 +2889,7 @@ export class OrchestratorRunner {
         effectiveBaseSha,
         worktreePath,
         emptyRoDir,
+        signal,
       }).finally(() => selected?.release());
       if ('state' in maker) return maker;
       ({ attempt, executionId, attemptArtifactDir } = maker);
@@ -2597,6 +3004,26 @@ export class OrchestratorRunner {
       const previousAttempts = this.repo
         .listAttempts(runId)
         .filter((a) => a.attempt_id !== attempt.attempt_id && a.counted_against_repair === 1);
+      const gateTouchedPaths = gateResult.changes.flatMap((c) =>
+        c.oldPath !== undefined ? [c.oldPath, c.path] : [c.path],
+      );
+      const currentGateLoopSig =
+        gateResult.primaryFailureFingerprint !== null
+          ? computeLoopSignature({
+              normalizedErrorFingerprint: gateResult.primaryFailureFingerprint,
+              touchedPaths: gateTouchedPaths,
+              diffHash: gateResult.diffHash,
+            })
+          : null;
+      const previousGateLoopSigs = previousAttempts
+        .filter((a) => a.failure_fingerprint !== null && a.diff_hash !== null)
+        .map((a) =>
+          computeLoopSignature({
+            normalizedErrorFingerprint: a.failure_fingerprint!,
+            touchedPaths: gateTouchedPaths,
+            diffHash: a.diff_hash,
+          }),
+        );
       const loopCheck = detectExecutionLoop({
         previousFailureFingerprints: previousAttempts
           .map((a) => a.failure_fingerprint)
@@ -2606,6 +3033,8 @@ export class OrchestratorRunner {
           .map((a) => a.diff_hash)
           .filter((v): v is string => v !== null),
         currentDiffHash: gateResult.diffHash,
+        previousLoopSignatures: previousGateLoopSigs,
+        currentLoopSignature: currentGateLoopSig,
       });
 
       this.repo.finishAttempt({
@@ -2721,6 +3150,8 @@ export class OrchestratorRunner {
         ? this.repo.countCheckerFailovers(runId, attempt.attempt_number)
         : 0;
       let reviewAccepted = false;
+      let hadCapacityFailover = false;
+      let lastCheckerCliErrorSummary: string | null = null;
       for (const checker of candidates) {
         if (this.checkerPool && !(await this.checkerPool.available(checker))) continue;
         this.refreshProviderPolicy();
@@ -2731,27 +3162,75 @@ export class OrchestratorRunner {
           continue;
         const release = this.quotaSlots.reserve(checker.modelIdentity.quota_pool_id);
         if (release === undefined) continue;
-        const reviewed = await this.reviewCandidate({
-          checker,
-          failoverCount,
-          diffAuthors,
-          gateResult,
-          attempt,
-          runId,
-          plan,
-          task,
-          budgets,
-          taskEffectiveRiskLevel,
-          fencingToken,
-          effectiveBaseSha,
-          worktreePath,
-          emptyRoDir,
-        }).finally(release);
-        if (reviewed === 'FAILOVER') {
+        let sameCheckerCliFp: string | null = null;
+        let sameCheckerCliCount = 0;
+        let candidateOutcome: TaskRunRecord | 'FAILOVER' | 'CLI_ERROR_FAILOVER' | 'INTEGRATE' =
+          'FAILOVER';
+        try {
+          for (
+            let attemptIdx = 0;
+            attemptIdx < MAX_CONSECUTIVE_IDENTICAL_CHECKER_CLI_ERRORS;
+            attemptIdx += 1
+          ) {
+            const reviewed = await this.reviewCandidate({
+              checker,
+              failoverCount,
+              diffAuthors,
+              gateResult,
+              attempt,
+              runId,
+              plan,
+              task,
+              budgets,
+              taskEffectiveRiskLevel,
+              fencingToken,
+              effectiveBaseSha,
+              worktreePath,
+              emptyRoDir,
+            });
+            if (typeof reviewed === 'object' && 'kind' in reviewed) {
+              lastCheckerCliErrorSummary = reviewed.summary;
+              if (sameCheckerCliFp === reviewed.fingerprint) {
+                sameCheckerCliCount += 1;
+              } else {
+                sameCheckerCliFp = reviewed.fingerprint;
+                sameCheckerCliCount = 1;
+              }
+              if (
+                sameCheckerCliCount >= MAX_CONSECUTIVE_IDENTICAL_CHECKER_CLI_ERRORS ||
+                attemptIdx + 1 >= MAX_CONSECUTIVE_IDENTICAL_CHECKER_CLI_ERRORS
+              ) {
+                const cooldownMs = getTransientBackoffDelayMs(
+                  MAX_TRANSIENT_RETRY_ATTEMPTS - 1,
+                  this.transientBackoffMs,
+                );
+                this.checkerPool?.recordCooldown(checker, 'CLI_ERROR', Math.max(1_000, cooldownMs));
+                candidateOutcome = 'CLI_ERROR_FAILOVER';
+                break;
+              }
+              const checkerBackoffMs = getTransientBackoffDelayMs(
+                attemptIdx,
+                this.transientBackoffMs,
+              );
+              await this.sleepFn(checkerBackoffMs, signal);
+              continue;
+            }
+            candidateOutcome = reviewed;
+            break;
+          }
+        } finally {
+          release();
+        }
+        if (candidateOutcome === 'FAILOVER') {
+          hadCapacityFailover = true;
           failoverCount += 1;
           continue;
         }
-        if (reviewed !== 'INTEGRATE') return reviewed;
+        if (candidateOutcome === 'CLI_ERROR_FAILOVER') {
+          failoverCount += 1;
+          continue;
+        }
+        if (candidateOutcome !== 'INTEGRATE') return candidateOutcome;
         reviewAccepted = true;
         break;
       }
@@ -2764,6 +3243,19 @@ export class OrchestratorRunner {
           countedAgainstRepair: false,
         });
         this.repo.releaseLease(runId, fencingToken);
+        if (!hadCapacityFailover && lastCheckerCliErrorSummary !== null) {
+          return this.repo.transitionTaskRun({
+            runId,
+            toState: 'BLOCKED_ON_HUMAN',
+            expectedFencingToken: fencingToken,
+            eventType: 'checker.repeated_cli_error_blocked',
+            eventPayload: { summary: lastCheckerCliErrorSummary },
+            updates: {
+              last_diff_hash: gateResult.diffHash,
+              blocked_reason: `Checker unavailable (CLI_ERROR): ${lastCheckerCliErrorSummary}`,
+            },
+          });
+        }
         return this.repo.transitionTaskRun({
           runId,
           toState: 'WAITING_CAPACITY',

@@ -639,6 +639,21 @@ FROM attempts a JOIN executions e ON e.attempt_id = a.attempt_id
 WHERE e.adapter IS NOT NULL;
 `;
 
+const MIGRATION_013_SQL = `
+CREATE TABLE IF NOT EXISTS telegram_run_notifications (
+  dedupe_key TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('APPROVED', 'BLOCKED_ON_HUMAN', 'FAILED_TERMINAL')),
+  event_seq INTEGER,
+  telegram_message_id INTEGER,
+  sent_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES task_runs (run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_run_notifications_run
+  ON telegram_run_notifications (run_id, state);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -677,6 +692,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   { version: 10, name: '010_council_sessions', sql: MIGRATION_010_SQL },
   { version: 11, name: '011_council_resolutions', sql: MIGRATION_011_SQL },
   { version: 12, name: '012_skill_pack_receipts', sql: MIGRATION_012_SQL },
+  { version: 13, name: '013_telegram_run_notifications', sql: MIGRATION_013_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

@@ -128,6 +128,90 @@ function pathExistsSync(targetPath: string): boolean {
   }
 }
 
+function isSameOrSubpath(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+interface VerifiedWorktreeGitDir {
+  /** Canonical host path to `<repo>/.git/worktrees/<id>`. */
+  readonly gitDir: string;
+  /** Exact normalized path recorded in `<worktree>/.git`, resolved against `worktreeDir`. */
+  readonly mountTarget: string;
+  /** Canonical host path to `<repo>` (parent of `.git`). */
+  readonly repoRoot: string;
+}
+
+/**
+ * Resolves and verifies the per-worktree gitdir (`<repo>/.git/worktrees/<id>`) referenced by
+ * `<worktree>/.git`. Requires a regular `.git` file, standard `<repo>/.git/worktrees/<id>`
+ * layout outside the worktree, and a matching `<gitdir>/gitdir` back-pointer to this exact
+ * worktree so tampered `.git` files can never mount another worktree or arbitrary host path.
+ */
+function resolveVerifiedWorktreeGitDir(worktreeDir: string): VerifiedWorktreeGitDir | undefined {
+  const resolvedWorktree = path.resolve(worktreeDir);
+  const dotGitPath = path.join(resolvedWorktree, '.git');
+  let dotGitStat: fs.Stats;
+  try {
+    dotGitStat = fs.lstatSync(dotGitPath);
+  } catch {
+    return undefined;
+  }
+  if (!dotGitStat.isFile() || dotGitStat.size > 4096) {
+    return undefined;
+  }
+
+  let rawDotGit: string;
+  try {
+    rawDotGit = fs.readFileSync(dotGitPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const match = /^gitdir:\s*([^\r\n]+)\s*$/.exec(rawDotGit.trim());
+  if (!match?.[1]) {
+    return undefined;
+  }
+  const mountTarget = path.resolve(resolvedWorktree, match[1].trim());
+
+  let realGitDir: string;
+  let realDotGit: string;
+  let realWorktree: string;
+  try {
+    if (!fs.lstatSync(mountTarget).isDirectory()) return undefined;
+    realGitDir = fs.realpathSync(mountTarget);
+    realDotGit = fs.realpathSync(dotGitPath);
+    realWorktree = fs.realpathSync(resolvedWorktree);
+  } catch {
+    return undefined;
+  }
+
+  const worktreesDir = path.dirname(realGitDir);
+  const commonGitDir = path.dirname(worktreesDir);
+  const repoRoot = path.dirname(commonGitDir);
+  if (
+    path.basename(worktreesDir) !== 'worktrees' ||
+    path.basename(commonGitDir) !== '.git' ||
+    repoRoot === commonGitDir ||
+    isSameOrSubpath(realWorktree, realGitDir)
+  ) {
+    return undefined;
+  }
+
+  const backRefPath = path.join(realGitDir, 'gitdir');
+  try {
+    const backRefStat = fs.lstatSync(backRefPath);
+    if (!backRefStat.isFile() || backRefStat.size > 4096) return undefined;
+    const backRefRaw = fs.readFileSync(backRefPath, 'utf8').trim();
+    if (backRefRaw.length === 0) return undefined;
+    const resolvedBackRef = path.resolve(realGitDir, backRefRaw);
+    if (fs.realpathSync(resolvedBackRef) !== realDotGit) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  return { gitDir: realGitDir, mountTarget, repoRoot };
+}
+
 /**
  * bwrap must create the bind-mount target of the worktree. Inside a read-only empty mask that
  * target does not exist and cannot be created, so bwrap fails with EROFS. Fail closed with a
@@ -225,6 +309,7 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   if (config.networkDisabled) args.push('--unshare-net');
   for (const directory of config.hideDirs ?? []) args.push('--tmpfs', directory);
   const maskDirs = new Set((config.maskDirs ?? []).map((directory) => path.resolve(directory)));
+  const sensitiveMaskDirs = new Set<string>();
   for (const home of new Set([effectiveHome, realHome])) {
     const sensitiveNames = ['.memorybox', '.orchestrator'];
     if (codexRuntime !== undefined) sensitiveNames.push('.codex');
@@ -237,18 +322,68 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
         '.cache/antigravity',
       );
     for (const name of sensitiveNames) {
-      const directory = path.join(home, name);
-      if (pathExistsSync(directory)) maskDirs.add(directory);
+      const directory = path.resolve(path.join(home, name));
+      if (pathExistsSync(directory)) {
+        maskDirs.add(directory);
+        sensitiveMaskDirs.add(directory);
+      }
     }
   }
 
   const userRuntime = `/run/user/${process.getuid?.() ?? -1}`;
-  if (agyRuntime && pathExistsSync(userRuntime)) maskDirs.add(userRuntime);
+  if (agyRuntime && pathExistsSync(userRuntime)) {
+    const resolvedRuntime = path.resolve(userRuntime);
+    maskDirs.add(resolvedRuntime);
+    sensitiveMaskDirs.add(resolvedRuntime);
+  }
+
+  const candidateGitDir =
+    codexRuntime !== undefined
+      ? resolveVerifiedWorktreeGitDir(codexRuntime.reviewSource)
+      : undefined;
+  const worktreeGitDir =
+    candidateGitDir !== undefined &&
+    ![...sensitiveMaskDirs].some(
+      (mask) =>
+        isSameOrSubpath(mask, candidateGitDir.gitDir) ||
+        isSameOrSubpath(mask, candidateGitDir.mountTarget),
+    )
+      ? candidateGitDir
+      : undefined;
+
+  const isMaskCoveringGitDir = (directory: string): boolean => {
+    if (worktreeGitDir === undefined) return false;
+    if (
+      isSameOrSubpath(directory, worktreeGitDir.gitDir) ||
+      isSameOrSubpath(directory, worktreeGitDir.mountTarget)
+    ) {
+      return true;
+    }
+    try {
+      return isSameOrSubpath(fs.realpathSync(directory), worktreeGitDir.gitDir);
+    } catch {
+      return false;
+    }
+  };
+
   const readOnlyMasks: string[] = [];
+  const gitDirRemountRoMasks: string[] = [];
   for (const directory of Array.from(maskDirs).sort()) {
-    if (readOnlyMasks.some((masked) => directory.startsWith(`${masked}/`))) continue;
-    args.push('--ro-bind', config.emptyRoDir, directory);
-    readOnlyMasks.push(directory);
+    if (
+      readOnlyMasks.some((masked) => directory.startsWith(`${masked}/`)) ||
+      gitDirRemountRoMasks.some((masked) => directory.startsWith(`${masked}/`))
+    ) {
+      continue;
+    }
+    if (isMaskCoveringGitDir(directory)) {
+      // Mask the repository via a private tmpfs so bwrap can mount ONLY this worktree's own
+      // `<repo>/.git/worktrees/<id>` read-only before freezing the masked root with `--remount-ro`.
+      args.push('--tmpfs', directory);
+      gitDirRemountRoMasks.push(directory);
+    } else {
+      args.push('--ro-bind', config.emptyRoDir, directory);
+      readOnlyMasks.push(directory);
+    }
   }
 
   // A private tmpfs provides mount points below the hidden worktree root. Once the
@@ -264,12 +399,39 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   if (path.basename(path.dirname(worktree)).endsWith('-worktrees')) {
     worktreeRoots.add(path.dirname(worktree));
   }
+  const appliedMasks = [...readOnlyMasks, ...gitDirRemountRoMasks];
   const hiddenWorktreeRoots = [...worktreeRoots].filter(
     (root) =>
       pathExistsSync(root) &&
-      !readOnlyMasks.some((mask) => root === mask || root.startsWith(mask + '/')),
+      !appliedMasks.some((mask) => root === mask || root.startsWith(mask + '/')),
   );
   for (const root of hiddenWorktreeRoots) args.push('--tmpfs', root);
+
+  if (worktreeGitDir !== undefined) {
+    const repoAlreadyMasked = gitDirRemountRoMasks.some((mask) =>
+      isSameOrSubpath(mask, worktreeGitDir.repoRoot),
+    );
+    if (
+      !repoAlreadyMasked &&
+      worktreeGitDir.repoRoot !== '/' &&
+      worktreeGitDir.repoRoot !== '/tmp' &&
+      !isSameOrSubpath(worktreeGitDir.repoRoot, CODEX_RUNTIME_HOME) &&
+      !isSameOrSubpath(worktreeGitDir.repoRoot, CHECKER_REVIEW_DIR)
+    ) {
+      args.push('--tmpfs', worktreeGitDir.repoRoot);
+      gitDirRemountRoMasks.push(worktreeGitDir.repoRoot);
+    }
+
+    const gitDirDest =
+      worktreeGitDir.mountTarget !== worktreeGitDir.gitDir &&
+      gitDirRemountRoMasks.some((mask) => isSameOrSubpath(mask, worktreeGitDir.mountTarget))
+        ? worktreeGitDir.mountTarget
+        : worktreeGitDir.gitDir;
+    args.push('--ro-bind', worktreeGitDir.gitDir, gitDirDest);
+    for (const mask of gitDirRemountRoMasks) {
+      args.push('--remount-ro', mask);
+    }
+  }
 
   if (codexRuntime !== undefined) {
     for (const dir of ['home', 'tmp', 'run', 'state']) {

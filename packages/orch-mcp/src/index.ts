@@ -18,6 +18,7 @@ import {
   deriveOrchestratorRepoId,
   daemonStatus,
   PlanSubmissionService,
+  runOrchDoctor,
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { redactText } from '@memorybox/redaction';
@@ -92,10 +93,14 @@ export async function runOrchMcp(args: string[]): Promise<number> {
       const repo = new OrchestratorRepository(handle.db);
       const { MEMORYBOX_TOKEN: token, MEMORYBOX_SOCKET_PATH: socketPath } = process.env;
       bot = configuredBot(repo);
+      const home =
+        values.home ??
+        (values.db ? path.dirname(path.resolve(values.db)) : resolveDefaultOrchestratorHome());
       const service = new PlanSubmissionService({
         repo,
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
+        preflightChecker: () => runOrchDoctor({ orchestratorHome: home, socketPath }),
       });
       const maskDirs = [process.cwd(), path.dirname(path.resolve(dbPath))].filter(
         (dir) => dir !== os.homedir() && dir !== path.parse(dir).root && dir !== os.tmpdir(),
@@ -186,9 +191,6 @@ export async function runOrchMcp(args: string[]): Promise<number> {
       process.stdin.once('end', () => {
         void server.close().catch(reportError);
       });
-      const home =
-        values.home ??
-        (values.db ? path.dirname(path.resolve(values.db)) : resolveDefaultOrchestratorHome());
       bot?.startPolling({
         onError: reportError,
         shouldPoll: () => daemonStatus(home).state === 'stopped',

@@ -77,27 +77,64 @@ export function computeDiffHash(canonicalDiff: string): ContentHash {
   return `sha256:${digest}`;
 }
 
+/**
+ * Cheap deterministic loop signature combining `(normalizedErrorFingerprint + touchedPaths + diffHash)`.
+ * Pauses immediately on the 2nd identical repetition instead of burning repair/model budgets.
+ */
+export function computeLoopSignature(input: {
+  readonly normalizedErrorFingerprint: string;
+  readonly touchedPaths: readonly string[];
+  readonly diffHash?: string | null;
+}): ContentHash {
+  const sortedPaths = Array.from(
+    new Set(input.touchedPaths.map((p) => p.replace(/\\/g, '/').trim()).filter(Boolean)),
+  ).sort();
+  const payload = JSON.stringify({
+    err: input.normalizedErrorFingerprint,
+    paths: sortedPaths,
+    diff: input.diffHash ?? null,
+  });
+  const digest = createHash('sha256').update(payload, 'utf8').digest('hex');
+  return `sha256:${digest}`;
+}
+
 export interface LoopDetectionInput {
   readonly previousFailureFingerprints: readonly string[];
   readonly currentFailureFingerprint?: string | null;
   readonly previousDiffHashes: readonly string[];
   readonly currentDiffHash?: string | null;
+  readonly previousLoopSignatures?: readonly string[];
+  readonly currentLoopSignature?: string | null;
 }
 
 export type LoopDetectionResult =
   | { readonly loopDetected: false }
   | {
       readonly loopDetected: true;
-      readonly reason: 'REPEATED_FAILURE_FINGERPRINT' | 'IDENTICAL_DIFF_LOOP';
+      readonly reason:
+        'REPEATED_FAILURE_FINGERPRINT' | 'IDENTICAL_DIFF_LOOP' | 'REPEATED_ERROR_AND_DIFF_LOOP';
       readonly detail: string;
     };
 
 /**
- * Deterministic loop detectors (ORCHESTRATOR_SPEC §5):
- * Escalates to `BLOCKED_ON_HUMAN` if the same failure fingerprint repeats or if an identical
- * diff_hash is produced again across repair attempts.
+ * Deterministic loop detectors (ORCHESTRATOR_SPEC §5, Fase 2.2-A):
+ * Escalates to `BLOCKED_ON_HUMAN` immediately on the 2nd identical repetition of
+ * `(normalized error + touched files/diff)`, repeated failure_fingerprint, or identical diff_hash.
  */
 export function detectExecutionLoop(input: LoopDetectionInput): LoopDetectionResult {
+  if (
+    input.currentLoopSignature !== undefined &&
+    input.currentLoopSignature !== null &&
+    input.previousLoopSignatures !== undefined &&
+    input.previousLoopSignatures.includes(input.currentLoopSignature)
+  ) {
+    return {
+      loopDetected: true,
+      reason: 'REPEATED_ERROR_AND_DIFF_LOOP',
+      detail: `Repeated identical (normalized error + touched files/diff) loop signature detected (${input.currentLoopSignature})`,
+    };
+  }
+
   if (
     input.currentDiffHash !== undefined &&
     input.currentDiffHash !== null &&
