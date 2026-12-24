@@ -36,10 +36,11 @@ export interface ClaudeMakerAdapterOptions {
 }
 
 export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
-  const sections: string[] = [
-    `# Task: ${ctx.task.title} (${ctx.task.id})`,
-    `Objective: ${ctx.task.objective}`,
-  ];
+  const heading =
+    ctx.cardNumber !== undefined
+      ? `# Card #${ctx.cardNumber}: ${ctx.task.title} (${ctx.task.id})`
+      : `# Task: ${ctx.task.title} (${ctx.task.id})`;
+  const sections: string[] = [heading, `Objective: ${ctx.task.objective}`];
 
   if (ctx.task.non_goals.length > 0) {
     sections.push(`Non-goals:\n${ctx.task.non_goals.map((g) => `- ${g}`).join('\n')}`);
@@ -64,6 +65,16 @@ export function buildClaudeMakerPrompt(ctx: MakerInvocationContext): string {
   if (ctx.compiledBriefing !== undefined && ctx.compiledBriefing.trim().length > 0) {
     sections.push(
       `Compiled Context Briefing${ctx.snapshotId !== undefined ? ` (${ctx.snapshotId})` : ''}:\n${redactText(ctx.compiledBriefing).redacted}`,
+    );
+  }
+
+  if (
+    ctx.previousCardHandoffNote !== undefined &&
+    ctx.previousCardHandoffNote !== null &&
+    ctx.previousCardHandoffNote.trim().length > 0
+  ) {
+    sections.push(
+      `Previous Card Handoff Note (ephemeral, <= 10 lines):\n${redactText(ctx.previousCardHandoffNote).redacted}`,
     );
   }
 

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { PlanSpecSchema, type PlanSpec } from '@memorybox/contracts';
+import { renderCardsBoardMarkdown } from '@memorybox/orch-core';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 
@@ -105,7 +106,32 @@ export async function writeStatusProjection(
 ): Promise<void> {
   const plan = repo.getPlan(planId);
   const runs = repo.listTaskRuns(planId);
+  const cards = repo.listPlanCards(planId);
+  const publications = repo.listPlanPublications(planId);
   const evidence = repo.listAcceptanceEvidence(planId);
+  const runByTaskId = new Map(runs.map((r) => [r.task_id, r]));
+  const boardSection =
+    cards.length > 0
+      ? [
+          '',
+          renderCardsBoardMarkdown({
+            planId: plan?.plan_id ?? planId,
+            planStatus: plan?.status ?? 'not submitted',
+            branchName: publications[0]?.branch_name ?? cards[0]?.branch_name ?? null,
+            prUrl: publications.find((p) => p.pr_url !== null)?.pr_url ?? null,
+            cards: cards.map((card) => ({
+              card_number: card.card_number,
+              task_id: card.task_id,
+              title: card.title,
+              status: card.status,
+              depends_on: JSON.parse(card.depends_on_json) as string[],
+              commit_sha: card.commit_sha,
+              branch_name: card.branch_name,
+              blocked_reason: runByTaskId.get(card.task_id)?.blocked_reason ?? null,
+            })),
+          }).trimEnd(),
+        ]
+      : [];
   const lines = [
     '# Status (generated; do not edit)',
     '',
@@ -117,6 +143,7 @@ export async function writeStatusProjection(
       (run) =>
         `- ${run.task_id}: ${run.state}${run.blocked_reason ? ` — ${redactText(run.blocked_reason).redacted}` : ''}`,
     ),
+    ...boardSection,
     '',
     '## Acceptance evidence',
     ...(evidence.length

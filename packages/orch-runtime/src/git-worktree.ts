@@ -484,15 +484,20 @@ export async function findModifiedGateConfigs(
 
 /**
  * Stages all changes in the disposable worktree and creates an immutable commit object via
- * `git write-tree` + `git commit-tree` with explicit parent `expectedHead`.
+ * `git write-tree` + `git commit-tree` with explicit parent `expectedHead` and
+ * `core.hooksPath=/dev/null` (daemon-only, zero repository hooks executed).
  */
 export async function createCandidateCommit(input: {
   readonly worktreePath: string;
   readonly expectedHead: string;
   readonly message: string;
 }): Promise<string> {
-  await runGit(input.worktreePath, ['add', '-A']);
-  const treeRes = await runGit(input.worktreePath, ['write-tree']);
+  await runGit(input.worktreePath, ['-c', 'core.hooksPath=/dev/null', 'add', '-A']);
+  const treeRes = await runGit(input.worktreePath, [
+    '-c',
+    'core.hooksPath=/dev/null',
+    'write-tree',
+  ]);
   const treeSha = treeRes.stdout.trim();
   if (treeSha.length === 0) {
     throw new Error('git write-tree returned empty tree SHA');
@@ -500,7 +505,16 @@ export async function createCandidateCommit(input: {
 
   const commitRes = await runGit(
     input.worktreePath,
-    ['commit-tree', treeSha, '-p', input.expectedHead, '-m', input.message],
+    [
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit-tree',
+      treeSha,
+      '-p',
+      input.expectedHead,
+      '-m',
+      input.message,
+    ],
     {
       env: {
         GIT_AUTHOR_NAME: 'MemoryBox Orchestrator',
@@ -518,8 +532,9 @@ export async function createCandidateCommit(input: {
 }
 
 /**
- * Conditionally updates a non-main orchestrator ref via `git update-ref` compare-and-swap (SEC-010).
- * Strictly forbids touching `refs/heads/main` or `refs/heads/master` and never runs `git push`.
+ * Conditionally updates a non-main orchestrator ref (`refs/orchestrator/*` or `refs/heads/orch/*`)
+ * via `git update-ref` compare-and-swap (SEC-010) with `core.hooksPath=/dev/null`.
+ * Strictly forbids touching `refs/heads/main` or `refs/heads/master`.
  */
 export async function updateRefConditional(input: {
   readonly repoPath: string;
@@ -528,14 +543,127 @@ export async function updateRefConditional(input: {
   readonly expectedHead: string;
   readonly refExisted: boolean;
 }): Promise<void> {
-  if (!input.targetRef.startsWith('refs/orchestrator/')) {
+  if (
+    !input.targetRef.startsWith('refs/orchestrator/') &&
+    !input.targetRef.startsWith('refs/heads/orch/')
+  ) {
     throw new Error(
-      `Refusing to update non-orchestrator ref "${input.targetRef}" (must start with refs/orchestrator/)`,
+      `Refusing to update non-orchestrator ref "${input.targetRef}" (must start with refs/orchestrator/ or refs/heads/orch/)`,
     );
   }
 
   const oldValue = input.refExisted ? input.expectedHead : ZERO_GIT_OID;
-  await runGit(input.repoPath, ['update-ref', input.targetRef, input.candidateCommit, oldValue]);
+  await runGit(input.repoPath, [
+    '-c',
+    'core.hooksPath=/dev/null',
+    'update-ref',
+    input.targetRef,
+    input.candidateCommit,
+    oldValue,
+  ]);
+}
+
+export async function hasGitRemote(repoPath: string, remoteName = 'origin'): Promise<boolean> {
+  try {
+    const configText = await fs.readFile(path.join(repoPath, '.git', 'config'), 'utf8');
+    if (!configText.includes(`[remote "${remoteName}"]`)) {
+      return false;
+    }
+  } catch {
+    // Bare repo or linked worktree: fall back to git CLI
+  }
+  const res = await runGit(repoPath, ['remote', 'get-url', remoteName], { allowFailure: true });
+  return res.exitCode === 0 && res.stdout.trim().length > 0;
+}
+
+/**
+ * Pushes an orchestrator branch (`orch/*` ONLY) to the configured remote outside the sandbox,
+ * with `core.hooksPath=/dev/null` and strictly WITHOUT `--force` (`SEC-010`).
+ */
+export async function pushOrchBranch(input: {
+  readonly repoPath: string;
+  readonly branchName: string;
+  readonly remoteName?: string;
+}): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  const { repoPath, branchName, remoteName = 'origin' } = input;
+  if (!branchName.startsWith('orch/') || branchName.includes('..') || /\s/.test(branchName)) {
+    throw new Error(
+      `Refusing to push non-orchestrator branch "${branchName}" (must start with "orch/")`,
+    );
+  }
+  const refspec = `refs/heads/${branchName}:refs/heads/${branchName}`;
+  const res = await runGit(repoPath, [
+    '-c',
+    'core.hooksPath=/dev/null',
+    'push',
+    remoteName,
+    refspec,
+  ]);
+  return { stdout: res.stdout, stderr: res.stderr };
+}
+
+/**
+ * Collects the consolidated diff between `baseSha` and `headSha` across committed cards.
+ */
+export async function collectCommitRangeDiff(
+  repoPath: string,
+  baseSha: string,
+  headSha: string,
+): Promise<CollectedWorktreeChanges> {
+  const diffNameStatus = await runGit(repoPath, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--name-status',
+    '-M',
+    '-z',
+    baseSha,
+    headSha,
+    '--',
+  ]);
+  const changes: WorktreeFileChange[] = [];
+  const tokens = diffNameStatus.stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const code = tokens[i];
+    if (code === undefined || code.length === 0) {
+      i += 1;
+      continue;
+    }
+    if (code.startsWith('R') || code.startsWith('C')) {
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      if (oldPath !== undefined && newPath !== undefined) {
+        changes.push({ path: newPath, oldPath, status: 'renamed' });
+      }
+      i += 3;
+    } else {
+      const filePath = tokens[i + 1];
+      if (filePath !== undefined) {
+        const status: FileChangeStatus =
+          code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified';
+        changes.push({ path: filePath, status });
+      }
+      i += 2;
+    }
+  }
+
+  const diffTracked = await runGit(repoPath, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--binary',
+    '--full-index',
+    '--ignore-submodules=none',
+    baseSha,
+    headSha,
+    '--',
+  ]);
+  return {
+    changes,
+    diffRedacted: redactText(diffTracked.stdout).redacted,
+    diffHash: computeDiffHash(diffTracked.stdout),
+  };
 }
 
 /** Linked worktrees and symlinked checkouts of a repository share the same lock inode. */

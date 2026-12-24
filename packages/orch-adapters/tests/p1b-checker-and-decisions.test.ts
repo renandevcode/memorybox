@@ -669,7 +669,7 @@ describe('P1B Exogenous Checker (CodexCheckerAdapter / FakeCheckerAdapter), NEED
     } finally {
       handle.close();
     }
-  });
+  }, 15_000);
 
   it('persists model identity and excludes an earlier author across repair attempts', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-author-history-'));

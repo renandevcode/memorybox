@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
 import {
   ContextCompilerClient,
+  GhCliPullRequestProvider,
   acquireDaemonLock,
   daemonStatus,
   buildExecutorSandboxCommand,
@@ -197,6 +198,10 @@ async function runForeground(options: DaemonOptions): Promise<void> {
       contextClient: contextToken
         ? new ContextCompilerClient({ token: contextToken, socketPath })
         : undefined,
+      publication: {
+        enabled: process.env['ORCH_DISABLE_PR_PUBLISH'] !== '1',
+        prProvider: new GhCliPullRequestProvider(),
+      },
       onOperationalAlert: async (message) => {
         log(message);
         try {

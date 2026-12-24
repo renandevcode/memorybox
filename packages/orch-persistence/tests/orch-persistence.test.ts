@@ -60,7 +60,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -96,6 +96,9 @@ describe('@memorybox/orch-persistence', () => {
         'verified_outcomes',
         'shadow_resolutions',
         'plan_approvals',
+        'plan_cards',
+        'plan_anticipated_questions',
+        'plan_publications',
       ]) {
         expect(names.has(required), `missing table ${required}`).toBe(true);
       }
@@ -138,7 +141,7 @@ describe('@memorybox/orch-persistence', () => {
     const upgraded = openOrchestratorDb({ dbPath });
     try {
       const repo = new OrchestratorRepository(upgraded.db);
-      expect(upgraded.appliedMigrations).toEqual([7, 8, 9, 10, 11, 12, 13]);
+      expect(upgraded.appliedMigrations).toEqual([7, 8, 9, 10, 11, 12, 13, 14]);
       expect(repo.getTaskRun(runId)).toMatchObject({ state: 'CLAIMED', capacity_wait_ms: 0 });
       expect(repo.listAttempts(runId)).toEqual([
         expect.objectContaining({ attempt_id: attemptId }),
@@ -590,6 +593,135 @@ describe('@memorybox/orch-persistence', () => {
       });
       expect(permRow.status).toBe('FAILED_PERMANENT');
       expect(permRow.receipt_status).toBe('rejected');
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('tracks sequential cards (#1..#N), ephemeral handoff notes (<=10 lines), anticipated questions, and idempotent memory proposals', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pers-cards-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const plan: PlanSpec = {
+        ...makePlan(),
+        plan_id: 'plan-cards-1',
+        constraints: [
+          {
+            id: 'anticipated-q-1',
+            authority: 'decision',
+            text: 'Q1: Usar SQLite WAL? | Default: Sim | Approved: Sim',
+            source_ref: 'plan_approval:anticipated_question:1',
+          },
+        ],
+        tasks: [
+          makePlan().tasks[0]!,
+          {
+            ...makePlan().tasks[0]!,
+            id: 't2',
+            title: 'Task 2',
+            depends_on: ['t1'],
+            touches_paths: ['src/b.ts'],
+          },
+        ],
+      };
+      const lint = lintPlanSpec(plan);
+      expect(lint.valid).toBe(true);
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+
+      const cards = repo.listPlanCards('plan-cards-1');
+      expect(cards).toHaveLength(2);
+      expect(cards[0]).toMatchObject({
+        card_number: 1,
+        task_id: 't1',
+        status: 'todo',
+        branch_name: 'orch/plan-cards-1',
+      });
+      expect(cards[1]).toMatchObject({
+        card_number: 2,
+        task_id: 't2',
+        status: 'todo',
+      });
+
+      const questions = repo.listPlanAnticipatedQuestions('plan-cards-1');
+      expect(questions).toHaveLength(1);
+      expect(questions[0]).toMatchObject({
+        question_index: 1,
+        question: 'Usar SQLite WAL?',
+        suggested_default: 'Sim',
+        chosen_answer: 'Sim',
+      });
+
+      const run1 = imported.runs[0]!;
+      const { lease } = repo.acquireLease({ runId: run1.run_id, holderId: 'h1' });
+      expect(repo.getPlanCardByNumber('plan-cards-1', 1)?.status).toBe('running');
+
+      repo.transitionTaskRun({
+        runId: run1.run_id,
+        toState: 'PREPARING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'run.started',
+      });
+      repo.transitionTaskRun({
+        runId: run1.run_id,
+        toState: 'EXECUTING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'attempt.started',
+      });
+      repo.transitionTaskRun({
+        runId: run1.run_id,
+        toState: 'GATE_RUNNING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'gate.started',
+      });
+      expect(repo.getPlanCardByNumber('plan-cards-1', 1)?.status).toBe('verifying');
+
+      const longNote = Array.from({ length: 15 }, (_, idx) => `Line ${idx + 1}`).join('\n');
+      const updatedCard = repo.setPlanCardHandoffNote({
+        planId: 'plan-cards-1',
+        taskId: 't1',
+        handoffNote: longNote,
+      });
+      expect(updatedCard?.handoff_note?.split('\n')).toHaveLength(10);
+
+      // Publication intent + max 3 idempotent quarantine proposals (target_state='proposed')
+      const pub = repo.upsertPlanPublicationIntent({
+        planId: 'plan-cards-1',
+        branchName: 'orch/plan-cards-1',
+        baseRef: 'main',
+        baseSha: plan.base_sha,
+        cardNumbers: [1, 2],
+      });
+      expect(pub.pr_status).toBe('PENDING');
+
+      const candidates = [1, 2, 3, 4].map((n) => ({
+        title: `Candidate ${n}`,
+        body_md: `Body ${n}`,
+        related_paths: [`src/f${n}.ts`],
+        card_numbers: [1],
+      }));
+      const emitted = repo.emitHandoffMemoryProposalsCas({
+        planId: 'plan-cards-1',
+        branchName: 'orch/plan-cards-1',
+        candidates,
+      });
+      expect(emitted).toHaveLength(3);
+      const emittedAgain = repo.emitHandoffMemoryProposalsCas({
+        planId: 'plan-cards-1',
+        branchName: 'orch/plan-cards-1',
+        candidates,
+      });
+      expect(emittedAgain).toHaveLength(0);
+      const proposedOutbox = repo
+        .listOutbox('PENDING')
+        .filter((o) => o.event_type === 'rule.proposed');
+      expect(proposedOutbox).toHaveLength(3);
+      for (const row of proposedOutbox) {
+        const env = JSON.parse(row.envelope_json) as { payload: { target_state: string } };
+        expect(env.payload.target_state).toBe('proposed');
+      }
     } finally {
       handle.close();
     }

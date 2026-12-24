@@ -15,10 +15,17 @@ import {
   computeLoopSignature,
   detectExecutionLoop,
   evaluateScopeGuard,
+  extractHandoffMemoryCandidates,
+  formatCardCommitMessage,
   generateUlid,
   isSetupScriptPath,
   lintPlanSpec,
+  normalizeHandoffNote,
   parseOrchGateConfig,
+  partitionIndependentCardGroups,
+  renderCardsBoardMarkdown,
+  validateAnticipatedQuestions,
+  validateCardDefinitions,
 } from '../src/index.js';
 
 function makeValidPlan(overrides?: Partial<PlanSpec>): PlanSpec {
@@ -410,5 +417,137 @@ gates:
       runDoctor: false,
     });
     expect(TRANSIENT_BACKOFF_SCHEDULE_MS).toEqual([10_000, 60_000, 300_000]);
+  });
+
+  it('validates sequential cards (#1..#N), rejects missing done_when and cycles, caps anticipated questions and handoff notes, and renders read-only board', () => {
+    const missingDoneWhen = validateCardDefinitions([
+      {
+        title: 'Card sem done_when',
+        goal: 'Should fail validation',
+        touches_paths: ['src/a.ts'],
+        done_when: [],
+      },
+    ]);
+    expect(missingDoneWhen.valid).toBe(false);
+    expect(missingDoneWhen.errors.some((e) => e.code === 'CARD_MISSING_VERIFIABLE_DONE_WHEN')).toBe(
+      true,
+    );
+
+    const cyclic = validateCardDefinitions([
+      {
+        card_number: 1,
+        title: 'Card 1',
+        goal: 'Depends on 2',
+        depends_on: ['#2'],
+        touches_paths: ['src/a.ts'],
+        done_when: [{ cmd: 'typecheck', required: true }],
+      },
+      {
+        card_number: 2,
+        title: 'Card 2',
+        goal: 'Depends on 1',
+        depends_on: [1],
+        touches_paths: ['src/b.ts'],
+        done_when: [{ cmd: 'typecheck', required: true }],
+      },
+    ]);
+    expect(cyclic.valid).toBe(false);
+    expect(cyclic.errors.some((e) => e.code === 'CARD_DEPENDENCY_CYCLE')).toBe(true);
+
+    const validCards = validateCardDefinitions([
+      {
+        card_number: 1,
+        title: 'Criar modulo base',
+        goal: 'Cria src/base.ts',
+        touches_paths: ['src/base.ts'],
+        done_when: [{ cmd: 'typecheck', required: true }],
+        out_of_scope: 'Não tocar CLI',
+        budget: { max_minutes: 15, max_attempts: 2 },
+      },
+      {
+        card_number: 2,
+        title: 'Fix erro de export',
+        goal: 'Corrige export em src/consumer.ts',
+        depends_on: ['#1'],
+        touches_paths: ['src/consumer.ts'],
+        done_when: [{ cmd: 'test', required: true }],
+      },
+    ]);
+    expect(validCards.valid).toBe(true);
+    expect(validCards.topological_order).toEqual(['card-1', 'card-2']);
+    expect(formatCardCommitMessage(1, 'Criar modulo base')).toBe('feat(#1): Criar modulo base');
+    expect(formatCardCommitMessage(2, 'Fix erro de export')).toBe('fix(#2): Fix erro de export');
+
+    // Anticipated questions cap (max 3)
+    expect(
+      validateAnticipatedQuestions([
+        { question: 'Q1?', suggested_default: 'A' },
+        { question: 'Q2?', suggested_default: 'B' },
+        { question: 'Q3?', suggested_default: 'C' },
+      ]).valid,
+    ).toBe(true);
+    const tooMany = validateAnticipatedQuestions([
+      { question: 'Q1?', suggested_default: 'A' },
+      { question: 'Q2?', suggested_default: 'B' },
+      { question: 'Q3?', suggested_default: 'C' },
+      { question: 'Q4?', suggested_default: 'D' },
+    ]);
+    expect(tooMany.valid).toBe(false);
+    expect(tooMany.errors[0]?.code).toBe('TOO_MANY_ANTICIPATED_QUESTIONS');
+
+    // Handoff note <= 10 lines + redaction + max 3 memory candidates
+    const note = normalizeHandoffNote(
+      Array.from({ length: 14 }, (_, i) => `descoberta ${i + 1}`).join('\n'),
+    );
+    expect(note.split('\n')).toHaveLength(10);
+    const candidates = extractHandoffMemoryCandidates({
+      planId: 'plan-x',
+      cards: [1, 2, 3, 4, 5].map((n) => ({
+        cardNumber: n,
+        title: `Card ${n}`,
+        handoffNote: `Nota única ${n}`,
+        touchesPaths: [`src/c${n}.ts`],
+      })),
+    });
+    expect(candidates).toHaveLength(3);
+
+    // Read-only Markdown board projection ([ ] -> [~] -> [x])
+    const board = renderCardsBoardMarkdown({
+      planId: 'plan-board',
+      planStatus: 'RUNNING',
+      branchName: 'orch/plan-board',
+      cards: [
+        { card_number: 1, task_id: 'card-1', title: 'Base', status: 'done', depends_on: [] },
+        {
+          card_number: 2,
+          task_id: 'card-2',
+          title: 'API',
+          status: 'running',
+          depends_on: ['card-1'],
+        },
+        {
+          card_number: 3,
+          task_id: 'card-3',
+          title: 'Docs',
+          status: 'todo',
+          depends_on: ['card-2'],
+        },
+      ],
+    });
+    expect(board).toContain('- [x] #1 Base');
+    expect(board).toContain('- [~] #2 API');
+    expect(board).toContain('- [ ] #3 Docs');
+
+    // Partitioning: single branch by default, 2 non-stacked branches only when 100% independent
+    const mixed = [
+      { card_number: 1, task_id: 'c1', depends_on: [], touches_paths: ['src/a.ts'] },
+      { card_number: 2, task_id: 'c2', depends_on: ['c1'], touches_paths: ['src/a2.ts'] },
+      { card_number: 3, task_id: 'c3', depends_on: [], touches_paths: ['docs/guide.md'] },
+    ];
+    expect(partitionIndependentCardGroups('p1', mixed, 'single')).toHaveLength(1);
+    const independent = partitionIndependentCardGroups('p1', mixed, 'independent_components');
+    expect(independent).toHaveLength(2);
+    expect(independent[0]).toMatchObject({ branch_name: 'orch/p1', card_numbers: [1, 2] });
+    expect(independent[1]).toMatchObject({ branch_name: 'orch/p1-g2', card_numbers: [3] });
   });
 });

@@ -7,10 +7,18 @@ import {
   type PlanConstraint,
 } from '@memorybox/contracts';
 import {
+  buildAnticipatedQuestionConstraints,
   buildPlanDraft,
+  convertCardsToPlanDraftTasks,
   evaluateLevel2ActivationGate,
   generateUlid,
+  renderCardsBoardMarkdown,
+  validateAnticipatedQuestions,
+  validateCardDefinitions,
   validatePlan,
+  type AnticipatedQuestionInput,
+  type CardDefinitionInput,
+  type CardStatus,
   type Level2ActivationAssessment,
   type LintPlanSpecOptions,
   type PlanDraftInput,
@@ -56,7 +64,10 @@ export interface RequestPlanApprovalResult {
   readonly plan_id: string;
 }
 
-export type DraftPlanServiceInput = Omit<PlanDraftInput, 'base_sha'> & {
+export type DraftPlanServiceInput = Omit<PlanDraftInput, 'base_sha' | 'tasks'> & {
+  readonly tasks?: PlanDraftInput['tasks'];
+  readonly cards?: readonly CardDefinitionInput[];
+  readonly anticipated_questions?: readonly AnticipatedQuestionInput[];
   readonly base_sha?: string;
   readonly fetch_memory_constraints?: boolean;
   /**
@@ -171,6 +182,38 @@ export interface PlanStatusReport {
     readonly integrated: number;
     readonly first_pass_provisional: number;
   };
+  readonly cards?: readonly {
+    readonly card_number: number;
+    readonly task_id: string;
+    readonly title: string;
+    readonly goal: string;
+    readonly status: CardStatus;
+    readonly depends_on: readonly string[];
+    readonly touches_paths: readonly string[];
+    readonly out_of_scope: string;
+    readonly max_minutes: number;
+    readonly max_attempts: number;
+    readonly handoff_note: string | null;
+    readonly commit_sha: string | null;
+    readonly branch_name: string | null;
+  }[];
+  readonly anticipated_questions?: readonly {
+    readonly question_index: number;
+    readonly question: string;
+    readonly suggested_default: string;
+    readonly chosen_answer: string;
+  }[];
+  readonly publications?: readonly {
+    readonly publication_id: string;
+    readonly branch_name: string;
+    readonly head_sha: string | null;
+    readonly consolidated_review_status: string;
+    readonly push_status: string;
+    readonly pr_status: string;
+    readonly pr_number: number | null;
+    readonly pr_url: string | null;
+  }[];
+  readonly board_markdown?: string | null;
   readonly level2_resolver_gate: Level2ActivationAssessment;
 }
 
@@ -252,6 +295,37 @@ export class PlanSubmissionService {
     let resolvedBaseSha = input.base_sha;
     let preflight: RepoPreflightReport | undefined;
 
+    const rawTouches = Array.from(
+      new Set([
+        ...(input.tasks ?? []).flatMap((t) => t.touches_paths),
+        ...(input.cards ?? []).flatMap((c) => c.touches_paths),
+      ]),
+    );
+
+    const anticipatedCheck = validateAnticipatedQuestions(input.anticipated_questions);
+    if (!anticipatedCheck.valid) {
+      return {
+        draft: {
+          schema_version: 1,
+          plan_id: input.plan_id ?? 'plan-invalid-questions',
+          version: input.version ?? 1,
+          repo_path: input.repo_path,
+          base_ref: baseRef,
+          tasks: input.tasks ?? [],
+        },
+        validation: {
+          valid: false,
+          task_risks: [],
+          errors: anticipatedCheck.errors,
+          warnings: [],
+        },
+        available_gates: [],
+        resolved_base_sha: resolvedBaseSha ?? '',
+        memory_context_used: false,
+        warnings,
+      };
+    }
+
     if (await isAccessibleGitRepo(input.repo_path)) {
       preflight = await inspectRepoPreflight(input.repo_path);
       if (
@@ -267,12 +341,11 @@ export class PlanSubmissionService {
           );
         } else {
           const proposal = preflight.initialCommitProposal;
-          const allTouches = Array.from(new Set(input.tasks.flatMap((t) => t.touches_paths)));
           const availableGates = Object.keys(
             options?.catalog ??
               resolveGateCatalogForRepo(input.repo_path, {
                 mode: 'planning',
-                touchesPathsHint: allTouches,
+                touchesPathsHint: rawTouches,
               }).catalog,
           ).sort();
           const proposalHint =
@@ -287,7 +360,7 @@ export class PlanSubmissionService {
               version: input.version ?? 1,
               repo_path: input.repo_path,
               base_ref: baseRef,
-              tasks: input.tasks,
+              tasks: input.tasks ?? [],
             },
             validation: {
               valid: false,
@@ -327,19 +400,59 @@ export class PlanSubmissionService {
       resolvedBaseSha = rev.stdout.trim();
     }
 
-    const mergedConstraints: PlanConstraint[] = [...(input.constraints ?? [])];
-    let memoryContextUsed = false;
-
-    const allTouches = Array.from(new Set(input.tasks.flatMap((t) => t.touches_paths)));
     const effectiveCatalog =
       options?.catalog ??
       resolveGateCatalogAtCommit(input.repo_path, resolvedBaseSha, {
         mode: 'planning',
-        touchesPathsHint: allTouches,
+        touchesPathsHint: rawTouches,
       }).catalog;
 
+    let draftTasks = input.tasks ?? [];
+    if (input.cards !== undefined) {
+      const cardValidation = validateCardDefinitions(input.cards, { catalog: effectiveCatalog });
+      if (!cardValidation.valid) {
+        return {
+          draft: {
+            schema_version: 1,
+            plan_id: input.plan_id ?? 'plan-invalid-cards',
+            version: input.version ?? 1,
+            repo_path: input.repo_path,
+            base_ref: baseRef,
+            base_sha: resolvedBaseSha,
+            cards: input.cards,
+          },
+          validation: {
+            valid: false,
+            task_risks: [],
+            errors: cardValidation.errors,
+            warnings: [],
+          },
+          available_gates: Object.keys(effectiveCatalog).sort(),
+          resolved_base_sha: resolvedBaseSha,
+          memory_context_used: false,
+          warnings,
+          ...(preflight !== undefined ? { preflight } : {}),
+        };
+      }
+      draftTasks = convertCardsToPlanDraftTasks(cardValidation.cards);
+    }
+
+    const mergedConstraints: PlanConstraint[] = [
+      ...(input.constraints ?? []),
+      ...buildAnticipatedQuestionConstraints(anticipatedCheck.questions),
+    ];
+    let memoryContextUsed = false;
+
+    const allTouches = Array.from(new Set(draftTasks.flatMap((t) => t.touches_paths)));
+
     const initial = buildPlanDraft(
-      { ...input, base_ref: baseRef, base_sha: resolvedBaseSha },
+      {
+        ...input,
+        tasks: draftTasks,
+        constraints: mergedConstraints,
+        base_ref: baseRef,
+        base_sha: resolvedBaseSha,
+      },
       { catalog: effectiveCatalog },
     );
     const initialPlan = initial.validation.plan;
@@ -350,7 +463,7 @@ export class PlanSubmissionService {
       this.contextClient !== undefined
     ) {
       try {
-        const firstTask = input.tasks[0];
+        const firstTask = draftTasks[0];
         const ctxResp = await this.contextClient.compile(
           {
             schema_version: 1,
@@ -423,6 +536,7 @@ export class PlanSubmissionService {
       : buildPlanDraft(
           {
             ...input,
+            tasks: draftTasks,
             plan_id: initialPlan?.plan_id,
             base_ref: baseRef,
             base_sha: resolvedBaseSha,
@@ -827,6 +941,32 @@ export class PlanSubmissionService {
 
     const level2Gate = evaluateLevel2ActivationGate(this.repo.listShadowResolutions());
 
+    const cards = planRecord !== null ? this.repo.listPlanCards(planRecord.plan_id) : [];
+    const anticipatedQuestions =
+      planRecord !== null ? this.repo.listPlanAnticipatedQuestions(planRecord.plan_id) : [];
+    const publications =
+      planRecord !== null ? this.repo.listPlanPublications(planRecord.plan_id) : [];
+    const runByTaskId = new Map(runs.map((r) => [r.task_id, r]));
+    const boardMarkdown =
+      planRecord !== null && cards.length > 0
+        ? renderCardsBoardMarkdown({
+            planId: planRecord.plan_id,
+            planStatus: planRecord.status,
+            branchName: publications[0]?.branch_name ?? cards[0]?.branch_name ?? null,
+            prUrl: publications.find((p) => p.pr_url !== null)?.pr_url ?? null,
+            cards: cards.map((card) => ({
+              card_number: card.card_number,
+              task_id: card.task_id,
+              title: card.title,
+              status: card.status,
+              depends_on: JSON.parse(card.depends_on_json) as string[],
+              commit_sha: card.commit_sha,
+              branch_name: card.branch_name,
+              blocked_reason: runByTaskId.get(card.task_id)?.blocked_reason ?? null,
+            })),
+          })
+        : null;
+
     return {
       plan:
         planRecord !== null
@@ -874,6 +1014,51 @@ export class PlanSubmissionService {
         integrated: integratedCount,
         first_pass_provisional: firstPassCount,
       },
+      ...(cards.length > 0
+        ? {
+            cards: cards.map((card) => ({
+              card_number: card.card_number,
+              task_id: card.task_id,
+              title: redactText(card.title).redacted,
+              goal: redactText(card.goal).redacted,
+              status: card.status,
+              depends_on: JSON.parse(card.depends_on_json) as string[],
+              touches_paths: JSON.parse(card.touches_paths_json) as string[],
+              out_of_scope: redactText(card.out_of_scope).redacted,
+              max_minutes: card.max_minutes,
+              max_attempts: card.max_attempts,
+              handoff_note:
+                card.handoff_note !== null ? redactText(card.handoff_note).redacted : null,
+              commit_sha: card.commit_sha,
+              branch_name: card.branch_name,
+            })),
+          }
+        : {}),
+      ...(anticipatedQuestions.length > 0
+        ? {
+            anticipated_questions: anticipatedQuestions.map((q) => ({
+              question_index: q.question_index,
+              question: redactText(q.question).redacted,
+              suggested_default: redactText(q.suggested_default).redacted,
+              chosen_answer: redactText(q.chosen_answer).redacted,
+            })),
+          }
+        : {}),
+      ...(publications.length > 0
+        ? {
+            publications: publications.map((p) => ({
+              publication_id: p.publication_id,
+              branch_name: p.branch_name,
+              head_sha: p.head_sha,
+              consolidated_review_status: p.consolidated_review_status,
+              push_status: p.push_status,
+              pr_status: p.pr_status,
+              pr_number: p.pr_number,
+              pr_url: p.pr_url !== null ? redactText(p.pr_url).redacted : null,
+            })),
+          }
+        : {}),
+      ...(boardMarkdown !== null ? { board_markdown: boardMarkdown } : {}),
       level2_resolver_gate: level2Gate,
     };
   }

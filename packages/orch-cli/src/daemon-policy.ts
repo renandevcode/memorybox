@@ -11,7 +11,13 @@ import {
   CodexCheckerAdapter,
   PooledMakerAdapter,
 } from '@memorybox/orch-adapters';
-import { affinityModelKey, routingTaskClass, type AffinitySample } from '@memorybox/orch-core';
+import {
+  DEFAULT_EXECUTION_PARALLELISM,
+  MAX_OPT_IN_PARALLELISM,
+  affinityModelKey,
+  routingTaskClass,
+  type AffinitySample,
+} from '@memorybox/orch-core';
 import {
   validateConcurrency,
   type CheckerPoolPolicy,
@@ -108,10 +114,13 @@ export async function loadDaemonPolicy(
   }
   return {
     maker,
+    concurrency:
+      version === 2
+        ? concurrency(config['concurrency'])
+        : { global: DEFAULT_EXECUTION_PARALLELISM, perQuotaPool: DEFAULT_EXECUTION_PARALLELISM },
     ...(version === 2
       ? {
           makers,
-          concurrency: concurrency(config['concurrency']),
           affinity: await affinity(config['affinity']),
         }
       : {}),
@@ -132,13 +141,28 @@ function credentialHome(entry: Record<string, unknown>): string | undefined {
 }
 
 function concurrency(value: unknown): ConcurrencyLimits {
+  if (value === undefined) {
+    return {
+      global: DEFAULT_EXECUTION_PARALLELISM,
+      perQuotaPool: DEFAULT_EXECUTION_PARALLELISM,
+    };
+  }
   const config = record(value);
   const overrides = record(config['quota_pools'] ?? {});
+  const cap = (n: number): number => Math.min(n, MAX_OPT_IN_PARALLELISM);
+  const globalLimit =
+    config['global'] === undefined
+      ? DEFAULT_EXECUTION_PARALLELISM
+      : cap(workerLimit(config['global']));
+  const perPoolLimit =
+    config['per_quota_pool'] === undefined
+      ? DEFAULT_EXECUTION_PARALLELISM
+      : cap(workerLimit(config['per_quota_pool']));
   return validateConcurrency({
-    global: workerLimit(config['global']),
-    perQuotaPool: workerLimit(config['per_quota_pool']),
+    global: globalLimit,
+    perQuotaPool: perPoolLimit,
     quotaPools: Object.fromEntries(
-      Object.entries(overrides).map(([key, limit]) => [key, workerLimit(limit)]),
+      Object.entries(overrides).map(([key, limit]) => [key, cap(workerLimit(limit))]),
     ),
   });
 }

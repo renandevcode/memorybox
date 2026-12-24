@@ -33,12 +33,15 @@ export {
   GitCommandError,
   RepositoryUnavailableError,
   ZERO_GIT_OID,
+  collectCommitRangeDiff,
   collectWorktreeChanges,
   createCandidateCommit,
   ensureDisposableWorktree,
   findModifiedGateConfigs,
+  hasGitRemote,
   isAccessibleGitRepo,
   preserveWorktreeArtifacts,
+  pushOrchBranch,
   removeDisposableWorktree,
   resolveRefSha,
   resolveWorktreesRoot,
@@ -49,6 +52,19 @@ export {
   type PreservedRenameEntry,
   type PreservedWorktreeManifest,
 } from './git-worktree.js';
+
+export {
+  GhCliPullRequestProvider,
+  publishCompletedPlanBranches,
+  writeCardsBoardProjection,
+  type BranchPublicationResult,
+  type ConsolidatedReviewHook,
+  type ConsolidatedReviewInput,
+  type ConsolidatedReviewOutcome,
+  type PlanPublicationOptions,
+  type PullRequestInfo,
+  type PullRequestProvider,
+} from './publisher.js';
 
 export {
   runDeterministicGates,

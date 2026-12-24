@@ -6,6 +6,7 @@ import {
   type PlanTask,
   type RiskLevel,
 } from '@memorybox/contracts';
+import { ANTICIPATED_QUESTION_CONSTRAINT_PREFIX, MAX_ANTICIPATED_QUESTIONS } from './cards.js';
 import {
   DEFAULT_GATE_CATALOG,
   validateAcceptanceCheckAgainstCatalog,
@@ -238,6 +239,18 @@ export function lintPlanSpec(rawInput: unknown, options?: LintPlanSpecOptions): 
       code: 'DEPENDENCY_CYCLE',
       path: 'tasks',
       message: `Circular task dependency detected: ${dag.cycle.join(' -> ')}`,
+    });
+  }
+
+  // 1b. Anticipated questions cap (max 3 approved with the plan)
+  const anticipatedQuestions = plan.constraints.filter((c) =>
+    c.id.startsWith(ANTICIPATED_QUESTION_CONSTRAINT_PREFIX),
+  );
+  if (anticipatedQuestions.length > MAX_ANTICIPATED_QUESTIONS) {
+    errors.push({
+      code: 'TOO_MANY_ANTICIPATED_QUESTIONS',
+      path: 'constraints',
+      message: `At most ${MAX_ANTICIPATED_QUESTIONS} anticipated questions may be bundled with a plan (got ${anticipatedQuestions.length})`,
     });
   }
 

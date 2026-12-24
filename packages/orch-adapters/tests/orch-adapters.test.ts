@@ -17,6 +17,7 @@ import {
   ClaudeMakerAdapter,
   FakeAdapter,
   buildClaudeMakerArgv,
+  buildClaudeMakerPrompt,
   classifyCliOutput,
 } from '../src/index.js';
 
@@ -354,5 +355,57 @@ describe('@memorybox/orch-adapters', () => {
     const plain = buildClaudeMakerArgv(prompt);
     expect(plain.slice(-2)).toEqual(['--', prompt]);
     expect(plain[plain.indexOf('--output-format') + 1]).toBe('json');
+  });
+
+  it('includes card number and ephemeral previous card handoff note in surgical Maker prompt', () => {
+    const prompt = buildClaudeMakerPrompt({
+      plan: {
+        schema_version: 1,
+        plan_id: 'plan-prompt',
+        version: 1,
+        repo_path: '/tmp/repo',
+        base_ref: 'main',
+        base_sha: 'a'.repeat(40),
+        constraints: [],
+        authorized_effects: [],
+        tasks: [],
+      },
+      task: {
+        id: 'card-2',
+        title: 'Wire endpoint',
+        objective: 'Add route handler',
+        non_goals: [],
+        depends_on: ['card-1'],
+        touches_paths: ['src/route.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'test', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 10,
+        max_idle_minutes: 5,
+        max_model_calls: 6,
+      },
+      cardNumber: 2,
+      previousCardHandoffNote: 'Card #1 concluído: Created shared schema helper in src/schema.ts',
+      compiledBriefing: 'Project uses strict TS',
+      runId: 'run_1',
+      attemptId: 'att_1',
+      attemptNumber: 1,
+      worktreePath: '/tmp/wt',
+      artifactDir: '/tmp/art',
+      emptyRoDir: '/tmp/ro',
+      baseSha: 'a'.repeat(40),
+      previousGateFeedback: null,
+      previousDecisionFeedback: null,
+      wallTimeoutMs: 60_000,
+      idleTimeoutMs: 30_000,
+      supervisor: {} as never,
+      onSpawned: () => undefined,
+    });
+    expect(prompt).toContain('# Card #2: Wire endpoint (card-2)');
+    expect(prompt).toContain('Compiled Context Briefing:\nProject uses strict TS');
+    expect(prompt).toContain(
+      'Previous Card Handoff Note (ephemeral, <= 10 lines):\nCard #1 concluído: Created shared schema helper in src/schema.ts',
+    );
   });
 });

@@ -9,6 +9,7 @@ import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-pers
 import { runGit } from '@memorybox/orch-runtime';
 import type { SendMessageParams, TelegramBotApiClient } from '@memorybox/orch-telegram';
 import { runOrchCli } from '../src/index.js';
+import { loadDaemonPolicy } from '../src/daemon-policy.js';
 
 function createBufferIo() {
   let out = '';
@@ -512,5 +513,43 @@ describe('@memorybox/orch-cli', () => {
     expect(report.checks.some((c) => c.id === 'masked_symlinks')).toBe(true);
     expect(report.checks.some((c) => c.id === 'disk_space')).toBe(true);
     expect(report.checks.some((c) => c.id === 'loginctl_linger')).toBe(true);
+  });
+
+  it('defaults daemon execution parallelism to parallel=1 and caps opt-in concurrency at <=2', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-cli-policy-'));
+    tempDirs.push(dir);
+
+    // Default (no policy.json) -> parallel = 1
+    const defaultPolicy = await loadDaemonPolicy(dir);
+    expect(defaultPolicy.concurrency).toEqual({ global: 1, perQuotaPool: 1 });
+
+    // Policy v2 without concurrency -> parallel = 1
+    const v2DefaultPath = path.join(dir, 'policy-v2-default.json');
+    await fs.writeFile(
+      v2DefaultPath,
+      JSON.stringify({
+        version: 2,
+        makers: [{ adapter: 'codex' }],
+        checkers: [{ adapter: 'agy' }],
+      }),
+      'utf8',
+    );
+    const v2Default = await loadDaemonPolicy(dir, v2DefaultPath);
+    expect(v2Default.concurrency).toEqual({ global: 1, perQuotaPool: 1 });
+
+    // Policy v2 with opt-in concurrency > 2 -> capped at <= 2
+    const v2OptInPath = path.join(dir, 'policy-v2-optin.json');
+    await fs.writeFile(
+      v2OptInPath,
+      JSON.stringify({
+        version: 2,
+        makers: [{ adapter: 'codex' }],
+        checkers: [{ adapter: 'agy' }],
+        concurrency: { global: 4, per_quota_pool: 3 },
+      }),
+      'utf8',
+    );
+    const v2OptIn = await loadDaemonPolicy(dir, v2OptInPath);
+    expect(v2OptIn.concurrency).toEqual({ global: 2, perQuotaPool: 2, quotaPools: {} });
   });
 });

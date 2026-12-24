@@ -22,6 +22,9 @@ import {
   TRANSIENT_BACKOFF_SCHEDULE_MS,
   affinityModelKey,
   affinityPreference,
+  buildCardHandoffNote,
+  buildPlanBranchRef,
+  formatCardCommitMessage,
   routingTaskClass,
   type AffinitySample,
   canConsumeRepairAttempt,
@@ -83,6 +86,12 @@ import {
 } from './git-worktree.js';
 import type { ProcessIdentity } from './proc-identity.js';
 import type { OutboxDrainer } from './outbox-drainer.js';
+import {
+  publishCompletedPlanBranches,
+  writeCardsBoardProjection,
+  type BranchPublicationResult,
+  type PlanPublicationOptions,
+} from './publisher.js';
 import { recoverOrchestratorState, type BootRecoveryReport } from './recovery.js';
 import {
   runConditionalLevel2Resolution,
@@ -129,6 +138,8 @@ export interface MakerInvocationContext {
   readonly orchestratorHome?: string;
   readonly plan: PlanSpec;
   readonly task: PlanTask;
+  readonly cardNumber?: number;
+  readonly previousCardHandoffNote?: string | null;
   readonly runId: string;
   readonly attemptId: string;
   readonly attemptNumber: number;
@@ -355,6 +366,11 @@ export interface OrchestratorRunnerOptions {
   readonly transientBackoffMs?: readonly number[];
   /** Injectable sleep implementation for deterministic unit tests. */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Daemon-only plan publication (consolidated final review, `orch/*` push, idempotent PR
+   * creation without merge, and max 3 handoff memory proposals).
+   */
+  readonly publication?: PlanPublicationOptions;
   readonly hooks?: RunnerLifecycleHooks;
 }
 
@@ -362,6 +378,7 @@ export interface OrchestratorRunSummary {
   readonly recovery: BootRecoveryReport;
   readonly processedRuns: readonly string[];
   readonly finalRuns: readonly TaskRunRecord[];
+  readonly publications?: readonly BranchPublicationResult[];
 }
 
 function getTaskBudgets(task: PlanTask): TaskBudgets {
@@ -433,6 +450,8 @@ export class OrchestratorRunner {
   private readonly runDoctorFn: () => Promise<DoctorReport> | DoctorReport;
   private readonly transientBackoffMs: readonly number[];
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly publicationOptions?: PlanPublicationOptions;
+  private readonly lastPublications: BranchPublicationResult[] = [];
   private readonly hooks?: RunnerLifecycleHooks;
   private readonly shadowErrors: unknown[] = [];
   private readonly pendingShadowPromises = new Set<Promise<void>>();
@@ -485,6 +504,7 @@ export class OrchestratorRunner {
           if (!signal?.aborted) throw err;
         });
       });
+    this.publicationOptions = options.publication;
     this.hooks = options.hooks;
   }
 
@@ -669,11 +689,20 @@ export class OrchestratorRunner {
     }
   }
 
-  private resolveEffectiveBaseSha(
+  private async resolveEffectiveBaseSha(
     plan: PlanSpec,
     task: PlanTask,
     allPlanRuns: readonly TaskRunRecord[],
-  ): string {
+  ): Promise<string> {
+    if (allPlanRuns.some((r) => r.integrated_commit !== null)) {
+      const card = this.repo.getPlanCardByTask(plan.plan_id, task.id);
+      if (card?.branch_name) {
+        const branchTip = await resolveRefSha(plan.repo_path, buildPlanBranchRef(card.branch_name));
+        if (branchTip !== null) {
+          return branchTip;
+        }
+      }
+    }
     if (task.depends_on.length === 1) {
       const parentTaskId = task.depends_on[0]!;
       const parentRun = allPlanRuns.find(
@@ -748,7 +777,7 @@ export class OrchestratorRunner {
       approved.set(targetPlanId, tasks);
       return tasks;
     };
-    return runs.filter((run) => {
+    const eligible = runs.filter((run) => {
       if (
         this.inFlight.has(run.run_id) ||
         !['QUEUED', 'RETRY_QUEUED', 'WAITING_CAPACITY', 'WAITING_QUOTA'].includes(run.state)
@@ -757,6 +786,21 @@ export class OrchestratorRunner {
       return this.repo
         .getPlanTask(run.plan_id, run.task_id)
         .depends_on.every((depId) => collectApproved(run.plan_id).has(depId));
+    });
+    const cardOrderCache = new Map<string, Map<string, number>>();
+    const getCardNumber = (targetPlanId: string, targetTaskId: string): number => {
+      let map = cardOrderCache.get(targetPlanId);
+      if (map === undefined) {
+        map = new Map(
+          this.repo.listPlanCards(targetPlanId).map((card) => [card.task_id, card.card_number]),
+        );
+        cardOrderCache.set(targetPlanId, map);
+      }
+      return map.get(targetTaskId) ?? Number.MAX_SAFE_INTEGER;
+    };
+    return eligible.sort((a, b) => {
+      if (a.plan_id !== b.plan_id) return a.plan_id.localeCompare(b.plan_id);
+      return getCardNumber(a.plan_id, a.task_id) - getCardNumber(b.plan_id, b.task_id);
     });
   }
 
@@ -1079,6 +1123,7 @@ export class OrchestratorRunner {
       }
     }
 
+    this.lastPublications.length = 0;
     const processedRuns = await this.dispatchQueue(options);
     await this.outboxDrainer?.drainOnce();
 
@@ -1091,6 +1136,7 @@ export class OrchestratorRunner {
       recovery,
       processedRuns,
       finalRuns,
+      ...(this.lastPublications.length > 0 ? { publications: [...this.lastPublications] } : {}),
     };
   }
 
@@ -1226,6 +1272,8 @@ export class OrchestratorRunner {
       worktreePath,
       emptyRoDir,
     } = input;
+    const currentCard = this.repo.getPlanCardByTask(plan.plan_id, task.id);
+    const previousCardHandoff = this.repo.getLatestPreviousCardHandoffNote(plan.plan_id, task.id);
     const approvedHash = claimedRun.last_diff_hash;
     let retainApprovedCandidate = false;
     try {
@@ -1393,6 +1441,8 @@ export class OrchestratorRunner {
         orchestratorHome: this.orchestratorHome,
         plan,
         task,
+        ...(currentCard !== null ? { cardNumber: currentCard.card_number } : {}),
+        previousCardHandoffNote: previousCardHandoff?.handoffNote ?? null,
         runId,
         attemptId: attempt.attempt_id,
         attemptNumber: attempt.attempt_number,
@@ -2687,6 +2737,33 @@ export class OrchestratorRunner {
     signal?: AbortSignal,
   ): Promise<TaskRunRecord> {
     const result = await this.executeSingleAttemptCycleInternal(runId, selected, signal);
+    await writeCardsBoardProjection({
+      orchestratorHome: this.orchestratorHome,
+      repo: this.repo,
+      planId: result.plan_id,
+    }).catch(() => undefined);
+    if (result.state === 'APPROVED') {
+      const card = this.repo.getPlanCardByTask(result.plan_id, result.task_id);
+      const branchName = card?.branch_name ?? null;
+      const cardsInBranch = this.repo
+        .listPlanCards(result.plan_id)
+        .filter((c) => branchName === null || c.branch_name === branchName);
+      if (
+        cardsInBranch.length > 0 &&
+        cardsInBranch.every((c) => c.status === 'done' && c.commit_sha !== null)
+      ) {
+        const pubResults = await publishCompletedPlanBranches({
+          planId: result.plan_id,
+          repo: this.repo,
+          orchestratorHome: this.orchestratorHome,
+          supervisor: this.gateSupervisor,
+          catalog: this.catalog,
+          sourceId: this.sourceId,
+          options: this.publicationOptions,
+        });
+        this.lastPublications.push(...pubResults);
+      }
+    }
     await this.notifyIfTerminalOrBlocked(result);
     return result;
   }
@@ -2775,7 +2852,7 @@ export class OrchestratorRunner {
     const fencingToken = lease.fencing_token;
 
     const allPlanRuns = this.repo.listTaskRuns(claimedRun.plan_id);
-    const effectiveBaseSha = this.resolveEffectiveBaseSha(plan, task, allPlanRuns);
+    const effectiveBaseSha = await this.resolveEffectiveBaseSha(plan, task, allPlanRuns);
     const worktreePath = path.join(resolveWorktreesRoot(this.orchestratorHome), runId);
     const emptyRoDir = this.emptyRoDirOverride ?? resolveSandboxEmptyDir(this.orchestratorHome);
 
@@ -3305,21 +3382,34 @@ export class OrchestratorRunner {
       }
 
       const currentRun = this.repo.getTaskRun(runId)!;
+      const card = this.repo.getPlanCardByTask(plan.plan_id, task.id);
+      const branchRef = card?.branch_name ? buildPlanBranchRef(card.branch_name) : null;
       const existingRefSha = await resolveRefSha(plan.repo_path, currentRun.target_ref);
+      const existingBranchSha =
+        branchRef !== null ? await resolveRefSha(plan.repo_path, branchRef) : null;
       const refExisted = existingRefSha !== null;
       const expectedHead = existingRefSha ?? effectiveBaseSha;
+      const rebaseTargetHead =
+        existingRefSha !== null && existingRefSha !== effectiveBaseSha
+          ? existingRefSha
+          : existingBranchSha !== null && existingBranchSha !== effectiveBaseSha
+            ? existingBranchSha
+            : effectiveBaseSha;
 
-      const message = `orch(${plan.plan_id}/${task.id}): ${task.title}`;
+      const message =
+        card !== null
+          ? formatCardCommitMessage(card.card_number, task.title)
+          : `orch(${plan.plan_id}/${task.id}): ${task.title}`;
       let candidateCommit = await createCandidateCommit({
         worktreePath,
         expectedHead: effectiveBaseSha,
         message,
       });
-      if (expectedHead !== effectiveBaseSha) {
+      if (rebaseTargetHead !== effectiveBaseSha) {
         const rebased = await rebaseDisjointCandidate({
           worktreePath,
           baseSha: effectiveBaseSha,
-          expectedHead,
+          expectedHead: rebaseTargetHead,
           candidateCommit,
           changedPaths: integrationChanges.changes.flatMap(({ path, oldPath }) =>
             oldPath === undefined ? [path] : [oldPath, path],
@@ -3347,7 +3437,7 @@ export class OrchestratorRunner {
           makerExecutionId: executionId,
           fencingToken,
           worktreePath,
-          baseSha: expectedHead,
+          baseSha: rebaseTargetHead,
           artifactDir: path.join(attemptArtifactDir, 'integration'),
           catalog: this.catalog,
           sourceId: this.sourceId,
@@ -3364,10 +3454,14 @@ export class OrchestratorRunner {
             updates: { blocked_reason: verified.redactedFeedback },
           });
         }
-        const finalChanges = await collectWorktreeChanges(worktreePath, expectedHead);
+        const finalChanges = await collectWorktreeChanges(worktreePath, rebaseTargetHead);
         if (finalChanges.diffHash !== verified.diffHash)
           throw new Error('Rebased candidate changed during Gate execution');
-        candidateCommit = await createCandidateCommit({ worktreePath, expectedHead, message });
+        candidateCommit = await createCandidateCommit({
+          worktreePath,
+          expectedHead: rebaseTargetHead,
+          message,
+        });
       }
 
       const intent = this.repo.createIntegrationIntent({
@@ -3394,6 +3488,16 @@ export class OrchestratorRunner {
         expectedHead,
         refExisted,
       });
+
+      if (branchRef !== null && branchRef !== currentRun.target_ref) {
+        await updateRefConditional({
+          repoPath: plan.repo_path,
+          targetRef: branchRef,
+          candidateCommit,
+          expectedHead: existingBranchSha ?? effectiveBaseSha,
+          refExisted: existingBranchSha !== null,
+        });
+      }
 
       await this.hooks?.onAfterUpdateRef?.({
         runId,
@@ -3443,6 +3547,31 @@ export class OrchestratorRunner {
         candidateCommit,
         outboxEnvelope: integrationOutbox,
       });
+      if (card !== null) {
+        const lastExec = this.repo
+          .listExecutions(runId)
+          .find((e) => e.execution_id === executionId);
+        const lastReview = this.repo.listReviews(runId).at(-1);
+        const handoffNote = buildCardHandoffNote({
+          cardNumber: card.card_number,
+          title: task.title,
+          commitSha: candidateCommit,
+          changedPaths: integrationChanges.changes.map((c) => c.path),
+          gateSummary: gateResult.checks
+            .filter((c) => c.status === 'passed')
+            .map((c) => c.gateId)
+            .join(', '),
+          makerSummary: lastExec?.summary ?? null,
+          checkerSummary: lastReview?.summary ?? null,
+        });
+        this.repo.setPlanCardHandoffNote({
+          planId: plan.plan_id,
+          taskId: task.id,
+          handoffNote,
+          commitSha: candidateCommit,
+          branchName: card.branch_name,
+        });
+      }
       this.recordTerminalOutcome(approvedRun, executionId);
       return approvedRun;
     });

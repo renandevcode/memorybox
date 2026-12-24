@@ -1,14 +1,50 @@
 import { z } from 'zod';
 import {
+  AcceptanceCheckSchema,
   AuthorizedEffectSchema,
   CommitShaSchema,
   ContentHashSchema,
   PlanConstraintSchema,
   PlanTaskSchema,
+  RiskLevelSchema,
   UlidSchema,
 } from '@memorybox/contracts';
 
 const id = z.string().min(1);
+
+const CardDraftInputSchema = z
+  .object({
+    card_number: z.number().int().positive().optional(),
+    id: id.optional(),
+    title: id,
+    goal: id,
+    done_when: z.array(AcceptanceCheckSchema).optional(),
+    depends_on: z.array(z.union([id, z.number().int().positive()])).optional(),
+    touches_paths: z.array(id).min(1),
+    out_of_scope: z.union([z.string(), z.array(z.string())]).optional(),
+    forbidden_paths: z.array(id).optional(),
+    authorized_effects: z.array(AuthorizedEffectSchema).optional(),
+    risk_override: RiskLevelSchema.optional(),
+    budget: z
+      .object({
+        max_minutes: z.number().int().positive().optional(),
+        max_attempts: z.number().int().nonnegative().optional(),
+      })
+      .strict()
+      .optional(),
+    max_idle_minutes: z.number().int().positive().optional(),
+    max_model_calls: z.number().int().positive().optional(),
+  })
+  .strict();
+
+const AnticipatedQuestionInputSchema = z
+  .object({
+    question: z.string().min(1),
+    suggested_default: z.string().min(1),
+    answer: z.string().optional(),
+  })
+  .strict();
+
 export const PlanDraftInputSchema = z
   .object({
     plan_id: id.optional(),
@@ -21,6 +57,7 @@ export const PlanDraftInputSchema = z
     authorized_effects: z.array(AuthorizedEffectSchema).optional(),
     fetch_memory_constraints: z.boolean().optional(),
     create_initial_commit: z.boolean().optional(),
+    anticipated_questions: z.array(AnticipatedQuestionInputSchema).optional(),
     tasks: z
       .array(
         PlanTaskSchema.partial()
@@ -32,9 +69,17 @@ export const PlanDraftInputSchema = z
           })
           .strict(),
       )
-      .min(1),
+      .min(1)
+      .optional(),
+    cards: z.array(CardDraftInputSchema).min(1).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (input) =>
+      (input.tasks !== undefined && input.tasks.length > 0) ||
+      (input.cards !== undefined && input.cards.length > 0),
+    'Provide either tasks or sequential cards (#1..#N)',
+  );
 
 // Leave PlanSpec diagnostics (including DAG errors) to the shared linter.
 const PlanInputBaseSchema = z

@@ -702,3 +702,166 @@ it('enforces Fase 2.2-A preflight in plan_draft and plan_submit (unborn HEAD, di
     handle.close();
   }
 }, 20_000);
+
+it('drafts, validates, approves, and projects sequential cards (#1..#N) with up to 3 anticipated questions', async () => {
+  const repoPath = temp();
+  await writeFile(join(repoPath, 'foco.py'), 'def ok():\n    return True\n', 'utf8');
+  await mkdir(join(repoPath, 'tests'), { recursive: true });
+  await writeFile(
+    join(repoPath, 'tests', 'test_foco.py'),
+    'import unittest\nfrom foco import ok\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(ok())\n',
+    'utf8',
+  );
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, ['add', '-A']);
+  await runGit(repoPath, [
+    '-c',
+    'user.name=Tester',
+    '-c',
+    'user.email=test@example.test',
+    'commit',
+    '-m',
+    'seed',
+  ]);
+
+  const handle = openOrchestratorDb({ dbPath: join(temp(), 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo });
+  const { client, call } = await connectPlanner(service, repo);
+
+  try {
+    // 1. Rejects card without verifiable done_when
+    const noDoneWhen = await call<{
+      validation: { valid: boolean; errors: Array<{ code: string }> };
+    }>('plan_draft', {
+      repo_path: repoPath,
+      cards: [
+        { title: 'Sem gate', goal: 'Editar foco', touches_paths: ['foco.py'], done_when: [] },
+      ],
+    });
+    expect(noDoneWhen.validation.valid).toBe(false);
+    expect(
+      noDoneWhen.validation.errors.some((e) => e.code === 'CARD_MISSING_VERIFIABLE_DONE_WHEN'),
+    ).toBe(true);
+
+    // 2. Rejects cycle in depends_on
+    const cyclic = await call<{
+      validation: { valid: boolean; errors: Array<{ code: string }> };
+    }>('plan_draft', {
+      repo_path: repoPath,
+      cards: [
+        {
+          card_number: 1,
+          title: 'Card 1',
+          goal: 'A',
+          depends_on: ['#2'],
+          touches_paths: ['foco.py'],
+          done_when: [{ cmd: 'test', required: true }],
+        },
+        {
+          card_number: 2,
+          title: 'Card 2',
+          goal: 'B',
+          depends_on: ['#1'],
+          touches_paths: ['tests/test_foco.py'],
+          done_when: [{ cmd: 'test', required: true }],
+        },
+      ],
+    });
+    expect(cyclic.validation.valid).toBe(false);
+    expect(cyclic.validation.errors.some((e) => e.code === 'CARD_DEPENDENCY_CYCLE')).toBe(true);
+
+    // 3. Rejects > 3 anticipated questions
+    const tooManyQ = await call<{
+      validation: { valid: boolean; errors: Array<{ code: string }> };
+    }>('plan_draft', {
+      repo_path: repoPath,
+      anticipated_questions: [
+        { question: 'Q1', suggested_default: 'D1' },
+        { question: 'Q2', suggested_default: 'D2' },
+        { question: 'Q3', suggested_default: 'D3' },
+        { question: 'Q4', suggested_default: 'D4' },
+      ],
+      cards: [
+        {
+          title: 'Card 1',
+          goal: 'A',
+          touches_paths: ['foco.py'],
+          done_when: [{ cmd: 'test', required: true }],
+        },
+      ],
+    });
+    expect(tooManyQ.validation.valid).toBe(false);
+    expect(tooManyQ.validation.errors[0]?.code).toBe('TOO_MANY_ANTICIPATED_QUESTIONS');
+
+    // 4. Valid sequential cards + 2 anticipated questions -> submit -> approve -> plan_status board
+    const validDraft = await call<{ draft: PlanSpec; validation: { valid: boolean } }>(
+      'plan_draft',
+      {
+        repo_path: repoPath,
+        plan_id: 'plan-mcp-cards',
+        anticipated_questions: [
+          { question: 'Usar formato curto de saída?', suggested_default: 'Sim' },
+          { question: 'Manter CLI compatível?', suggested_default: 'Sim', answer: 'Sim, estrito' },
+        ],
+        cards: [
+          {
+            card_number: 1,
+            title: 'Adicionar soma',
+            goal: 'Criar soma em foco.py',
+            touches_paths: ['foco.py'],
+            out_of_scope: 'Não alterar testes ainda',
+            budget: { max_minutes: 10, max_attempts: 2 },
+            done_when: [{ cmd: 'test', required: true }],
+          },
+          {
+            card_number: 2,
+            title: 'Cobrir soma com testes',
+            goal: 'Adicionar testes em tests/test_foco.py',
+            depends_on: ['#1'],
+            touches_paths: ['tests/test_foco.py'],
+            done_when: [{ cmd: 'test', required: true }],
+          },
+        ],
+      },
+    );
+    expect(validDraft.validation.valid).toBe(true);
+
+    const submitted = await call<{
+      status: string;
+      challenge: { challenge_id: string };
+    }>('plan_submit', { plan: validDraft.draft });
+    expect(submitted.status).toBe('AWAITING_OUT_OF_BAND_APPROVAL');
+
+    repo.recordPlanApprovalCardSent({
+      challengeId: submitted.challenge.challenge_id,
+      chatId: '1',
+      messageId: 99,
+    });
+    const approved = repo.approveAndActivatePlanChallengeCas({
+      challengeId: submitted.challenge.challenge_id,
+      approvedBy: 'user',
+      humanMessageId: '99',
+    });
+    expect(approved.applied).toBe(true);
+
+    const status = await call<{
+      cards: Array<{ card_number: number; title: string; status: string }>;
+      anticipated_questions: Array<{ question_index: number; chosen_answer: string }>;
+      board_markdown: string;
+    }>('plan_status', { plan_id: 'plan-mcp-cards' });
+    expect(status.cards).toHaveLength(2);
+    expect(status.cards[0]).toMatchObject({
+      card_number: 1,
+      title: 'Adicionar soma',
+      status: 'todo',
+    });
+    expect(status.anticipated_questions).toHaveLength(2);
+    expect(status.anticipated_questions[1]?.chosen_answer).toBe('Sim, estrito');
+    expect(status.board_markdown).toContain('- [ ] #1 Adicionar soma');
+    expect(status.board_markdown).toContain('- [ ] #2 Cobrir soma com testes');
+  } finally {
+    await client.close();
+    handle.close();
+  }
+}, 20_000);

@@ -654,6 +654,112 @@ CREATE INDEX IF NOT EXISTS idx_telegram_run_notifications_run
   ON telegram_run_notifications (run_id, state);
 `;
 
+const MIGRATION_014_SQL = `
+CREATE TABLE IF NOT EXISTS plan_cards (
+  plan_id TEXT NOT NULL,
+  card_number INTEGER NOT NULL CHECK (card_number >= 1),
+  task_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  done_when_json TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL,
+  touches_paths_json TEXT NOT NULL,
+  out_of_scope TEXT NOT NULL DEFAULT '',
+  max_minutes INTEGER NOT NULL CHECK (max_minutes > 0),
+  max_attempts INTEGER NOT NULL CHECK (max_attempts >= 0),
+  status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'running', 'verifying', 'done', 'waiting', 'blocked')),
+  handoff_note TEXT,
+  commit_sha TEXT,
+  branch_name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, card_number),
+  UNIQUE (plan_id, task_id),
+  FOREIGN KEY (plan_id, task_id) REFERENCES tasks (plan_id, task_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_cards_plan_status
+  ON plan_cards (plan_id, status);
+
+CREATE TABLE IF NOT EXISTS plan_anticipated_questions (
+  plan_id TEXT NOT NULL,
+  question_index INTEGER NOT NULL CHECK (question_index BETWEEN 1 AND 3),
+  question TEXT NOT NULL,
+  suggested_default TEXT NOT NULL,
+  chosen_answer TEXT NOT NULL,
+  approved_with_plan INTEGER NOT NULL DEFAULT 1 CHECK (approved_with_plan IN (0, 1)),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, question_index),
+  FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS plan_publications (
+  publication_id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  branch_name TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  head_sha TEXT,
+  card_numbers_json TEXT NOT NULL,
+  consolidated_review_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (consolidated_review_status IN ('PENDING', 'PASSED', 'FAILED', 'SKIPPED')),
+  consolidated_review_summary TEXT,
+  push_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (push_status IN ('PENDING', 'PUSHED', 'FAILED', 'SKIPPED')),
+  pr_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (pr_status IN ('PENDING', 'CREATED', 'RECONCILED', 'FAILED', 'SKIPPED')),
+  pr_number INTEGER,
+  pr_url TEXT,
+  handoff_proposals_emitted INTEGER NOT NULL DEFAULT 0 CHECK (handoff_proposals_emitted >= 0),
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (plan_id, branch_name),
+  FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_publications_plan
+  ON plan_publications (plan_id);
+
+INSERT OR IGNORE INTO plan_cards (
+  plan_id, card_number, task_id, title, goal, done_when_json, depends_on_json,
+  touches_paths_json, out_of_scope, max_minutes, max_attempts, status,
+  commit_sha, branch_name, created_at, updated_at
+)
+SELECT
+  t.plan_id,
+  ROW_NUMBER() OVER (PARTITION BY t.plan_id ORDER BY t.rowid),
+  t.task_id,
+  t.title,
+  t.objective,
+  t.acceptance_json,
+  t.depends_on_json,
+  t.touches_paths_json,
+  '',
+  t.max_wall_minutes,
+  t.max_repair_attempts,
+  CASE COALESCE(r.state, 'QUEUED')
+    WHEN 'APPROVED' THEN 'done'
+    WHEN 'CLAIMED' THEN 'running'
+    WHEN 'PREPARING' THEN 'running'
+    WHEN 'EXECUTING' THEN 'running'
+    WHEN 'RECOVERING' THEN 'running'
+    WHEN 'GATE_RUNNING' THEN 'verifying'
+    WHEN 'REVIEWING' THEN 'verifying'
+    WHEN 'INTEGRATING' THEN 'verifying'
+    WHEN 'WAITING_CAPACITY' THEN 'waiting'
+    WHEN 'WAITING_QUOTA' THEN 'waiting'
+    WHEN 'BLOCKED_ON_DECISION' THEN 'blocked'
+    WHEN 'BLOCKED_ON_HUMAN' THEN 'blocked'
+    WHEN 'FAILED_TERMINAL' THEN 'blocked'
+    WHEN 'CANCELLED' THEN 'blocked'
+    ELSE 'todo'
+  END,
+  r.integrated_commit,
+  'orch/' || t.plan_id,
+  t.created_at,
+  COALESCE(r.updated_at, t.created_at)
+FROM tasks t
+LEFT JOIN task_runs r ON r.plan_id = t.plan_id AND r.task_id = t.task_id;
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -693,6 +799,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   { version: 11, name: '011_council_resolutions', sql: MIGRATION_011_SQL },
   { version: 12, name: '012_skill_pack_receipts', sql: MIGRATION_012_SQL },
   { version: 13, name: '013_telegram_run_notifications', sql: MIGRATION_013_SQL },
+  { version: 14, name: '014_sequential_cards_and_publication', sql: MIGRATION_014_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

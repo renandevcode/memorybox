@@ -30,9 +30,17 @@ import {
   computeCanonicalSpecHash,
   evaluateLevel2ActivationGate,
   MAX_ACTIVE_L2_RESOLUTIONS_PER_WORK_ITEM,
+  MAX_MEMORY_CANDIDATES_PER_PLAN,
+  normalizeHandoffNote,
+  parseAnticipatedQuestionConstraints,
+  partitionIndependentCardGroups,
+  taskRunStateToCardStatus,
   validatePlan,
   generateEntityId,
   generateUlid,
+  type CardStatus,
+  type HandoffMemoryCandidate,
+  type PrGroupingMode,
   type ResolutionMode,
   type StateTransitionOptions,
   type TaskRiskAssessment,
@@ -268,6 +276,60 @@ export interface TelegramRunNotificationRecord {
   readonly event_seq: number | null;
   readonly telegram_message_id: number | null;
   readonly sent_at: string;
+}
+
+export interface PlanCardRecord {
+  readonly plan_id: string;
+  readonly card_number: number;
+  readonly task_id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly done_when_json: string;
+  readonly depends_on_json: string;
+  readonly touches_paths_json: string;
+  readonly out_of_scope: string;
+  readonly max_minutes: number;
+  readonly max_attempts: number;
+  readonly status: CardStatus;
+  readonly handoff_note: string | null;
+  readonly commit_sha: string | null;
+  readonly branch_name: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface PlanAnticipatedQuestionRecord {
+  readonly plan_id: string;
+  readonly question_index: number;
+  readonly question: string;
+  readonly suggested_default: string;
+  readonly chosen_answer: string;
+  readonly approved_with_plan: number;
+  readonly created_at: string;
+}
+
+export type ConsolidatedReviewStatus = 'PENDING' | 'PASSED' | 'FAILED' | 'SKIPPED';
+export type PublicationPushStatus = 'PENDING' | 'PUSHED' | 'FAILED' | 'SKIPPED';
+export type PublicationPrStatus = 'PENDING' | 'CREATED' | 'RECONCILED' | 'FAILED' | 'SKIPPED';
+
+export interface PlanPublicationRecord {
+  readonly publication_id: string;
+  readonly plan_id: string;
+  readonly branch_name: string;
+  readonly base_ref: string;
+  readonly base_sha: string;
+  readonly head_sha: string | null;
+  readonly card_numbers_json: string;
+  readonly consolidated_review_status: ConsolidatedReviewStatus;
+  readonly consolidated_review_summary: string | null;
+  readonly push_status: PublicationPushStatus;
+  readonly pr_status: PublicationPrStatus;
+  readonly pr_number: number | null;
+  readonly pr_url: string | null;
+  readonly handoff_proposals_emitted: number;
+  readonly last_error: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 export type HumanDecisionCasResult =
@@ -1140,6 +1202,7 @@ export class OrchestratorRepository {
     plan: PlanSpec,
     specHash: ContentHash,
     taskRisks: readonly TaskRiskAssessment[],
+    options?: { readonly prGroupingMode?: PrGroupingMode },
   ): ImportPlanResult {
     const tx = this.db.transaction((): ImportPlanResult => {
       const existingByHash = this.db
@@ -1187,6 +1250,17 @@ export class OrchestratorRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
+      const hasPlanCardsTable = this.hasTableInternal('plan_cards');
+      const insertCard = hasPlanCardsTable
+        ? this.db.prepare(
+            `INSERT INTO plan_cards (
+              plan_id, card_number, task_id, title, goal, done_when_json, depends_on_json,
+              touches_paths_json, out_of_scope, max_minutes, max_attempts, status,
+              branch_name, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?)`,
+          )
+        : null;
+
       const insertRun = this.db.prepare(
         `INSERT INTO task_runs (
           run_id, plan_id, task_id, work_item_id, base_sha, target_ref, state,
@@ -1195,8 +1269,27 @@ export class OrchestratorRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', 0, 0, 0, 0, ?, ?)`,
       );
 
+      const groups = partitionIndependentCardGroups(
+        plan.plan_id,
+        plan.tasks.map((task, idx) => ({
+          card_number: idx + 1,
+          task_id: task.id,
+          depends_on: task.depends_on,
+          touches_paths: task.touches_paths,
+        })),
+        options?.prGroupingMode ?? 'single',
+      );
+      const branchByTaskId = new Map<string, string>();
+      for (const group of groups) {
+        for (const tid of group.task_ids) {
+          branchByTaskId.set(tid, group.branch_name);
+        }
+      }
+
       const createdRunIds: string[] = [];
-      for (const task of plan.tasks) {
+      for (let i = 0; i < plan.tasks.length; i += 1) {
+        const task = plan.tasks[i]!;
+        const cardNumber = i + 1;
         const risk = riskMap.get(task.id);
         insertTask.run(
           plan.plan_id,
@@ -1215,6 +1308,23 @@ export class OrchestratorRepository {
           task.max_idle_minutes,
           task.max_model_calls,
           JSON.stringify(task),
+          now,
+        );
+
+        insertCard?.run(
+          plan.plan_id,
+          cardNumber,
+          task.id,
+          task.title,
+          task.objective,
+          JSON.stringify(task.acceptance),
+          JSON.stringify(task.depends_on),
+          JSON.stringify(task.touches_paths),
+          task.non_goals.join('; '),
+          task.max_wall_minutes,
+          task.max_repair_attempts,
+          branchByTaskId.get(task.id) ?? null,
+          now,
           now,
         );
 
@@ -1240,11 +1350,33 @@ export class OrchestratorRepository {
           payload: {
             plan_id: plan.plan_id,
             task_id: task.id,
+            card_number: cardNumber,
             base_sha: plan.base_sha,
             target_ref: targetRef,
+            branch_name: branchByTaskId.get(task.id) ?? null,
           },
           createdAt: now,
         });
+      }
+
+      const anticipated = parseAnticipatedQuestionConstraints(plan.constraints);
+      if (anticipated.length > 0 && this.hasTableInternal('plan_anticipated_questions')) {
+        const insertQuestion = this.db.prepare(
+          `INSERT OR REPLACE INTO plan_anticipated_questions (
+            plan_id, question_index, question, suggested_default, chosen_answer,
+            approved_with_plan, created_at
+          ) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        );
+        for (const q of anticipated) {
+          insertQuestion.run(
+            plan.plan_id,
+            q.question_index,
+            q.question,
+            q.suggested_default,
+            q.chosen_answer,
+            now,
+          );
+        }
       }
 
       const planRow = this.getPlan(plan.plan_id);
@@ -1388,6 +1520,7 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(token, now, input.runId);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'CLAIMED', now);
 
       this.appendEventInternal({
         stream: `run:${input.runId}`,
@@ -1546,6 +1679,14 @@ export class OrchestratorRepository {
           input.runId,
         );
 
+      this.syncPlanCardStatusInternal(
+        current.plan_id,
+        current.task_id,
+        input.toState,
+        now,
+        u.integrated_commit !== undefined ? u.integrated_commit : undefined,
+      );
+
       this.appendEventInternal({
         stream: `run:${input.runId}`,
         runId: input.runId,
@@ -1596,6 +1737,7 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(now, runId);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'RECOVERING', now);
 
       this.appendEventInternal({
         stream: `run:${runId}`,
@@ -2104,6 +2246,13 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(input.candidateCommit, now, now, input.runId);
+      this.syncPlanCardStatusInternal(
+        current.plan_id,
+        current.task_id,
+        'APPROVED',
+        now,
+        input.candidateCommit,
+      );
 
       this.releaseLease(input.runId);
 
@@ -2535,6 +2684,7 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(feedback, now, input.runId);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'RETRY_QUEUED', now);
 
       this.releaseLease(input.runId, input.expectedFencingToken);
 
@@ -2654,6 +2804,7 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(input.blockedReason, input.agentInstructionDiffHash ?? null, now, input.runId);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'BLOCKED_ON_HUMAN', now);
 
       this.releaseLease(input.runId);
 
@@ -2873,6 +3024,7 @@ export class OrchestratorRepository {
              WHERE run_id = ?`,
           )
           .run(feedback, now, run.run_id);
+        this.syncPlanCardStatusInternal(run.plan_id, run.task_id, 'RETRY_QUEUED', now);
       }
 
       const stream = `run:${run.run_id}`;
@@ -4102,6 +4254,8 @@ export class OrchestratorRepository {
            WHERE run_id = ?`,
         )
         .run(feedback, now, input.runId);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'RETRY_QUEUED', now);
+      this.syncPlanCardStatusInternal(current.plan_id, current.task_id, 'RETRY_QUEUED', now);
 
       this.releaseLease(input.runId, input.expectedFencingToken);
 
@@ -4693,6 +4847,412 @@ export class OrchestratorRepository {
         runs: imported.runs,
         alreadyImported: imported.alreadyImported,
       };
+    });
+    return tx();
+  }
+
+  private hasTableInternal(tableName: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName) as { readonly found: number } | undefined;
+    return row !== undefined;
+  }
+
+  private syncPlanCardStatusInternal(
+    planId: string,
+    taskId: string,
+    runState: TaskRunState,
+    now: string,
+    commitSha?: string | null,
+  ): void {
+    if (!this.hasTableInternal('plan_cards')) return;
+    const cardStatus = taskRunStateToCardStatus(runState);
+    if (commitSha !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE plan_cards
+           SET status = ?,
+               commit_sha = COALESCE(?, commit_sha),
+               updated_at = ?
+           WHERE plan_id = ? AND task_id = ?`,
+        )
+        .run(cardStatus, commitSha, now, planId, taskId);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE plan_cards
+           SET status = ?,
+               updated_at = ?
+           WHERE plan_id = ? AND task_id = ?`,
+        )
+        .run(cardStatus, now, planId, taskId);
+    }
+  }
+
+  listPlanCards(planId: string): PlanCardRecord[] {
+    return this.db
+      .prepare('SELECT * FROM plan_cards WHERE plan_id = ? ORDER BY card_number ASC')
+      .all(planId) as PlanCardRecord[];
+  }
+
+  getPlanCardByTask(planId: string, taskId: string): PlanCardRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM plan_cards WHERE plan_id = ? AND task_id = ?')
+      .get(planId, taskId) as PlanCardRecord | undefined;
+    return row ?? null;
+  }
+
+  getPlanCardByNumber(planId: string, cardNumber: number): PlanCardRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM plan_cards WHERE plan_id = ? AND card_number = ?')
+      .get(planId, cardNumber) as PlanCardRecord | undefined;
+    return row ?? null;
+  }
+
+  setPlanCardHandoffNote(input: {
+    readonly planId: string;
+    readonly taskId: string;
+    readonly handoffNote: string;
+    readonly commitSha?: string | null;
+    readonly branchName?: string | null;
+    readonly nowIso?: string;
+  }): PlanCardRecord | null {
+    const now = input.nowIso ?? new Date().toISOString();
+    const normalized = normalizeHandoffNote(input.handoffNote);
+    this.db
+      .prepare(
+        `UPDATE plan_cards
+         SET handoff_note = ?,
+             commit_sha = COALESCE(?, commit_sha),
+             branch_name = COALESCE(?, branch_name),
+             updated_at = ?
+         WHERE plan_id = ? AND task_id = ?`,
+      )
+      .run(
+        normalized.length > 0 ? normalized : null,
+        input.commitSha ?? null,
+        input.branchName ?? null,
+        now,
+        input.planId,
+        input.taskId,
+      );
+    return this.getPlanCardByTask(input.planId, input.taskId);
+  }
+
+  /**
+   * Returns the ephemeral handoff note (<= 10 lines) of the immediate predecessor card
+   * (preferring completed `depends_on` predecessors, otherwise the latest completed card on the
+   * same branch).
+   */
+  getLatestPreviousCardHandoffNote(
+    planId: string,
+    taskId: string,
+  ): { readonly cardNumber: number; readonly taskId: string; readonly handoffNote: string } | null {
+    const cards = this.listPlanCards(planId);
+    const current = cards.find((c) => c.task_id === taskId);
+    if (current === undefined) return null;
+
+    const depIds = new Set<string>(JSON.parse(current.depends_on_json) as string[]);
+    const completedWithNotes = cards
+      .filter(
+        (c) =>
+          c.task_id !== taskId &&
+          c.status === 'done' &&
+          c.handoff_note !== null &&
+          c.handoff_note.trim().length > 0,
+      )
+      .sort((a, b) => b.card_number - a.card_number);
+
+    if (depIds.size > 0) {
+      const depCard = completedWithNotes.find((c) => depIds.has(c.task_id));
+      if (depCard?.handoff_note) {
+        return {
+          cardNumber: depCard.card_number,
+          taskId: depCard.task_id,
+          handoffNote: normalizeHandoffNote(depCard.handoff_note),
+        };
+      }
+    }
+
+    const sameBranchPrev = completedWithNotes.find(
+      (c) =>
+        c.card_number < current.card_number &&
+        (current.branch_name === null || c.branch_name === current.branch_name),
+    );
+    if (sameBranchPrev?.handoff_note) {
+      return {
+        cardNumber: sameBranchPrev.card_number,
+        taskId: sameBranchPrev.task_id,
+        handoffNote: normalizeHandoffNote(sameBranchPrev.handoff_note),
+      };
+    }
+
+    return null;
+  }
+
+  listPlanAnticipatedQuestions(planId: string): PlanAnticipatedQuestionRecord[] {
+    return this.db
+      .prepare(
+        'SELECT * FROM plan_anticipated_questions WHERE plan_id = ? ORDER BY question_index ASC',
+      )
+      .all(planId) as PlanAnticipatedQuestionRecord[];
+  }
+
+  upsertPlanPublicationIntent(input: {
+    readonly planId: string;
+    readonly branchName: string;
+    readonly baseRef: string;
+    readonly baseSha: string;
+    readonly cardNumbers: readonly number[];
+    readonly nowIso?: string;
+  }): PlanPublicationRecord {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): PlanPublicationRecord => {
+      const existing = this.getPlanPublication(input.planId, input.branchName);
+      if (existing !== null) {
+        this.db
+          .prepare(
+            `UPDATE plan_publications
+             SET card_numbers_json = ?, updated_at = ?
+             WHERE publication_id = ?`,
+          )
+          .run(JSON.stringify(input.cardNumbers), now, existing.publication_id);
+        return this.getPlanPublication(input.planId, input.branchName)!;
+      }
+
+      const publicationId = `pub_${generateUlid()}`;
+      this.db
+        .prepare(
+          `INSERT INTO plan_publications (
+            publication_id, plan_id, branch_name, base_ref, base_sha,
+            card_numbers_json, consolidated_review_status, push_status, pr_status,
+            handoff_proposals_emitted, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', 'PENDING', 0, ?, ?)`,
+        )
+        .run(
+          publicationId,
+          input.planId,
+          input.branchName,
+          input.baseRef,
+          input.baseSha,
+          JSON.stringify(input.cardNumbers),
+          now,
+          now,
+        );
+
+      this.appendEventInternal({
+        stream: `plan:${input.planId}`,
+        runId: null,
+        eventType: 'plan.publication_intent_recorded',
+        fencingToken: null,
+        payload: {
+          publication_id: publicationId,
+          plan_id: input.planId,
+          branch_name: input.branchName,
+          base_ref: input.baseRef,
+          base_sha: input.baseSha,
+          card_numbers: [...input.cardNumbers],
+        },
+        createdAt: now,
+      });
+
+      return this.getPlanPublication(input.planId, input.branchName)!;
+    });
+    return tx();
+  }
+
+  updatePlanPublication(input: {
+    readonly publicationId: string;
+    readonly headSha?: string | null;
+    readonly consolidatedReviewStatus?: ConsolidatedReviewStatus;
+    readonly consolidatedReviewSummary?: string | null;
+    readonly pushStatus?: PublicationPushStatus;
+    readonly prStatus?: PublicationPrStatus;
+    readonly prNumber?: number | null;
+    readonly prUrl?: string | null;
+    readonly lastError?: string | null;
+    readonly eventType?: string;
+    readonly eventPayload?: Record<string, unknown>;
+    readonly nowIso?: string;
+  }): PlanPublicationRecord {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): PlanPublicationRecord => {
+      const current = this.db
+        .prepare('SELECT * FROM plan_publications WHERE publication_id = ?')
+        .get(input.publicationId) as PlanPublicationRecord | undefined;
+      if (current === undefined) {
+        throw new EntityNotFoundError('PlanPublication', input.publicationId);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE plan_publications
+           SET head_sha = ?,
+               consolidated_review_status = ?,
+               consolidated_review_summary = ?,
+               push_status = ?,
+               pr_status = ?,
+               pr_number = ?,
+               pr_url = ?,
+               last_error = ?,
+               updated_at = ?
+           WHERE publication_id = ?`,
+        )
+        .run(
+          input.headSha !== undefined ? input.headSha : current.head_sha,
+          input.consolidatedReviewStatus ?? current.consolidated_review_status,
+          input.consolidatedReviewSummary !== undefined
+            ? input.consolidatedReviewSummary
+            : current.consolidated_review_summary,
+          input.pushStatus ?? current.push_status,
+          input.prStatus ?? current.pr_status,
+          input.prNumber !== undefined ? input.prNumber : current.pr_number,
+          input.prUrl !== undefined ? input.prUrl : current.pr_url,
+          input.lastError !== undefined ? input.lastError : current.last_error,
+          now,
+          input.publicationId,
+        );
+
+      if (input.eventType !== undefined) {
+        this.appendEventInternal({
+          stream: `plan:${current.plan_id}`,
+          runId: null,
+          eventType: input.eventType,
+          fencingToken: null,
+          payload: {
+            publication_id: current.publication_id,
+            branch_name: current.branch_name,
+            ...(input.eventPayload ?? {}),
+          },
+          createdAt: now,
+        });
+      }
+
+      return this.db
+        .prepare('SELECT * FROM plan_publications WHERE publication_id = ?')
+        .get(input.publicationId) as PlanPublicationRecord;
+    });
+    return tx();
+  }
+
+  getPlanPublication(planId: string, branchName: string): PlanPublicationRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM plan_publications WHERE plan_id = ? AND branch_name = ?')
+      .get(planId, branchName) as PlanPublicationRecord | undefined;
+    return row ?? null;
+  }
+
+  listPlanPublications(planId: string): PlanPublicationRecord[] {
+    return this.db
+      .prepare('SELECT * FROM plan_publications WHERE plan_id = ? ORDER BY created_at ASC')
+      .all(planId) as PlanPublicationRecord[];
+  }
+
+  markPlanCompleted(planId: string, nowIso: string = new Date().toISOString()): PlanRecord | null {
+    const tx = this.db.transaction((): PlanRecord | null => {
+      const plan = this.getPlan(planId);
+      if (plan === null) return null;
+      if (plan.status === 'COMPLETED') return plan;
+      this.db
+        .prepare(`UPDATE plans SET status = 'COMPLETED', updated_at = ? WHERE plan_id = ?`)
+        .run(nowIso, planId);
+      this.appendEventInternal({
+        stream: `plan:${planId}`,
+        runId: null,
+        eventType: 'plan.completed',
+        fencingToken: null,
+        payload: { plan_id: planId },
+        createdAt: nowIso,
+      });
+      return this.getPlan(planId);
+    });
+    return tx();
+  }
+
+  /**
+   * Emits at most 3 curated memory proposals derived from ephemeral card handoff notes into
+   * Memory Box human quarantine (`target_state: 'proposed'`, never auto-activated).
+   * Atomic and idempotent per `(planId, branchName)`.
+   */
+  emitHandoffMemoryProposalsCas(input: {
+    readonly planId: string;
+    readonly branchName: string;
+    readonly candidates: readonly HandoffMemoryCandidate[];
+    readonly sourceId?: string;
+    readonly nowIso?: string;
+  }): readonly string[] {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): readonly string[] => {
+      const pub = this.getPlanPublication(input.planId, input.branchName);
+      if (pub === null || pub.handoff_proposals_emitted > 0) {
+        return [];
+      }
+
+      const bounded = input.candidates.slice(0, MAX_MEMORY_CANDIDATES_PER_PLAN);
+      if (bounded.length === 0) {
+        return [];
+      }
+
+      const stream = `plan:${input.planId}`;
+      const proposalIds: string[] = [];
+
+      for (const candidate of bounded) {
+        const proposalId = generateUlid();
+        const eventInfo = this.appendEventInternal({
+          stream,
+          runId: null,
+          eventType: 'rule.proposed',
+          fencingToken: null,
+          payload: {
+            proposal_id: proposalId,
+            plan_id: input.planId,
+            branch_name: input.branchName,
+            card_numbers: [...candidate.card_numbers],
+            title: candidate.title,
+            target_state: 'proposed',
+          },
+          createdAt: now,
+        });
+
+        const envelope: OutboxEventEnvelope = {
+          schema_version: 1,
+          event_id: eventInfo.eventId,
+          source_id: input.sourceId ?? 'orchestrator',
+          stream,
+          seq: eventInfo.streamSeq,
+          epoch: null,
+          occurred_at: now,
+          provenance: {
+            origin: 'agent',
+            integrity: 'unverified',
+            taint: 'clean',
+            review: 'unreviewed',
+            channel: 'uds_orchestrator',
+          },
+          event_type: 'rule.proposed',
+          payload: {
+            proposal_id: proposalId,
+            title: candidate.title,
+            body_md: candidate.body_md,
+            scope: 'project',
+            authority: 'observation',
+            related_paths: [...candidate.related_paths],
+            target_state: 'proposed',
+          },
+        };
+        this.appendOutboxInternal(envelope, now);
+        proposalIds.push(proposalId);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE plan_publications
+           SET handoff_proposals_emitted = ?, updated_at = ?
+           WHERE publication_id = ?`,
+        )
+        .run(proposalIds.length, now, pub.publication_id);
+
+      return proposalIds;
     });
     return tx();
   }
