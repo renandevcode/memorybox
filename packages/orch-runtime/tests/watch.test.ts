@@ -225,4 +225,143 @@ describe('Phase 2.2-C — deterministic watch snapshot & PT-BR templates', () =>
       handle.close();
     }
   });
+
+  it('detects DAG deadlock when #1 is skipped (CANCELLED) and all remaining todo cards depend on it directly or transitively', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-watch-deadlock-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const deadlockPlan: PlanSpec = {
+        schema_version: 1,
+        plan_id: 'plan-dag-deadlock',
+        version: 1,
+        repo_path: '/tmp/meu-app',
+        base_ref: 'main',
+        base_sha: 'a'.repeat(40),
+        constraints: [],
+        authorized_effects: [],
+        tasks: [
+          {
+            id: '#1',
+            title: 'Base JSON',
+            objective: 'Base',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+          {
+            id: '#2',
+            title: 'Resumo',
+            objective: 'Depende de #1',
+            non_goals: [],
+            depends_on: ['#1'],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+          {
+            id: '#3',
+            title: 'Exportar CSV',
+            objective: 'Depende transitivamente via #2',
+            non_goals: [],
+            depends_on: ['#2'],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+        ],
+      };
+
+      const lint = lintPlanSpec(deadlockPlan);
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+      const r1 = imported.runs[0]!;
+      repo.transitionTaskRun({
+        runId: r1.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'workers.ineligible',
+        updates: { blocked_reason: 'No permitted Maker with an eligible exogenous Checker' },
+      });
+      repo.skipBlockedCardCas({
+        runId: r1.run_id,
+        requestedBy: 'telegram:1001',
+        humanMessageId: '36',
+      });
+
+      const snap = buildWatchSnapshot(repo, { planId: 'plan-dag-deadlock' });
+      expect(snap.cards_strip).toBe('⊘ #1  · #2  · #3');
+      expect(snap.active_card).toBeNull();
+      expect(snap.action_line).toMatch(/^Preciso de você:.*travado por dependência/);
+      expect(snap.action_line).toContain('#2, #3');
+      expect(snap.action_line).toContain('#1');
+      expect(snap.action_line).not.toContain('Você não precisa fazer nada.');
+      expect(snap.text).not.toContain('Você não precisa fazer nada.');
+      expect(snap.text).not.toContain('Atual: ▶ #2');
+
+      // When an independent runnable card #4 exists, watch selects #4 instead of deadlocked #2
+      const partialPlan: PlanSpec = {
+        ...deadlockPlan,
+        plan_id: 'plan-dag-partial',
+        tasks: [
+          ...deadlockPlan.tasks,
+          {
+            id: '#4',
+            title: 'Card independente',
+            objective: 'Sem dependência de #1',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['README.md'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+        ],
+      };
+      const lintPartial = lintPlanSpec(partialPlan);
+      const importedPartial = repo.importPlan(
+        lintPartial.plan!,
+        lintPartial.spec_hash!,
+        lintPartial.task_risks,
+      );
+      repo.transitionTaskRun({
+        runId: importedPartial.runs[0]!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'workers.ineligible',
+        updates: { blocked_reason: 'No permitted Maker' },
+      });
+      repo.skipBlockedCardCas({
+        runId: importedPartial.runs[0]!.run_id,
+        requestedBy: 'telegram:1001',
+        humanMessageId: '37',
+      });
+
+      const partialSnap = buildWatchSnapshot(repo, { planId: 'plan-dag-partial' });
+      expect(partialSnap.active_card?.card_number).toBe(4);
+      expect(partialSnap.action_line).toBe('Você não precisa fazer nada.');
+    } finally {
+      handle.close();
+    }
+  });
 });

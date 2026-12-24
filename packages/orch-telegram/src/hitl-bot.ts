@@ -253,7 +253,13 @@ export class TelegramHitlBot {
             (policy.preferred_order.indexOf(b) < 0 ? 999 : policy.preferred_order.indexOf(b)),
         )
         .map((provider) =>
-          provider === 'openai' ? 'Codex' : provider === 'google' ? 'agy' : provider,
+          provider === 'openai'
+            ? 'Codex'
+            : provider === 'google'
+              ? 'agy'
+              : provider === 'anthropic'
+                ? 'Claude'
+                : provider,
         );
 
       const rendered = renderPlanApprovalCard({
@@ -440,6 +446,16 @@ export class TelegramHitlBot {
     if (parsed.kind === 'run_retry' || parsed.kind === 'run_skip' || parsed.kind === 'run_abort') {
       const action =
         parsed.kind === 'run_retry' ? 'retry' : parsed.kind === 'run_skip' ? 'skip' : 'abort';
+      // Capture original pause reason BEFORE CAS clears or overwrites blocked_reason/last_deny_cause
+      const preActionRun = this.repo.getTaskRun(parsed.runId);
+      const messageReasonMatch =
+        typeof cq.message?.text === 'string' ? /^Motivo:\s*(.+)$/m.exec(cq.message.text) : null;
+      const originalReason =
+        preActionRun?.blocked_reason ??
+        preActionRun?.last_deny_cause ??
+        messageReasonMatch?.[1]?.trim() ??
+        null;
+
       const cas =
         action === 'retry'
           ? this.repo.retryBlockedRunCas({
@@ -486,6 +502,77 @@ export class TelegramHitlBot {
       const plan = this.repo.getPlan(cas.run.plan_id);
       const task = this.repo.getTask(cas.run.plan_id, cas.run.task_id);
       const card = this.repo.getPlanCardByTask(cas.run.plan_id, cas.run.task_id);
+
+      let hasRunnableRemainingCards: boolean | undefined;
+      let blockedDependentCardNumbers: number[] | undefined;
+      if (action === 'skip') {
+        const planRuns = this.repo.listTaskRuns(cas.run.plan_id);
+        const runByTask = new Map(planRuns.map((r) => [r.task_id, r]));
+        const planCards = this.repo.listPlanCards(cas.run.plan_id);
+        const depsByTask = new Map<string, readonly string[]>();
+        for (const planCard of planCards) {
+          let deps: readonly string[] = [];
+          try {
+            const parsedDeps = JSON.parse(planCard.depends_on_json) as unknown;
+            if (Array.isArray(parsedDeps)) {
+              deps = parsedDeps.filter((d): d is string => typeof d === 'string');
+            }
+          } catch {
+            deps = [];
+          }
+          depsByTask.set(planCard.task_id, deps);
+        }
+        const hasTerminalUnapprovedDep = (taskId: string): boolean => {
+          const visited = new Set<string>();
+          const visit = (currentTaskId: string): boolean => {
+            if (visited.has(currentTaskId)) return false;
+            visited.add(currentTaskId);
+            for (const depId of depsByTask.get(currentTaskId) ?? []) {
+              const depRun = runByTask.get(depId);
+              if (depRun?.state === 'CANCELLED' || depRun?.state === 'FAILED_TERMINAL') {
+                return true;
+              }
+              if (visit(depId)) return true;
+            }
+            return false;
+          };
+          return visit(taskId);
+        };
+
+        const blockedDeps: number[] = [];
+        let runnableCount = 0;
+        const activeStates = new Set([
+          'CLAIMED',
+          'PREPARING',
+          'EXECUTING',
+          'GATE_RUNNING',
+          'REVIEWING',
+          'INTEGRATING',
+          'RECOVERING',
+        ]);
+        const queuedStates = new Set([
+          'QUEUED',
+          'RETRY_QUEUED',
+          'WAITING_CAPACITY',
+          'WAITING_QUOTA',
+        ]);
+        for (const planCard of planCards) {
+          const r = runByTask.get(planCard.task_id);
+          if (!r || r.run_id === cas.run.run_id) continue;
+          if (activeStates.has(r.state)) {
+            runnableCount += 1;
+          } else if (queuedStates.has(r.state)) {
+            if (hasTerminalUnapprovedDep(planCard.task_id)) {
+              blockedDeps.push(planCard.card_number);
+            } else {
+              runnableCount += 1;
+            }
+          }
+        }
+        hasRunnableRemainingCards = runnableCount > 0;
+        blockedDependentCardNumbers = blockedDeps.sort((a, b) => a - b);
+      }
+
       if (cq.message !== undefined) {
         const resolved = renderRunActionResolvedMessage({
           action,
@@ -493,6 +580,9 @@ export class TelegramHitlBot {
           taskTitle: task?.title ?? cas.run.task_id,
           cardNumber: card?.card_number,
           affectedCount: cas.affectedRunIds.length,
+          originalReason,
+          hasRunnableRemainingCards,
+          blockedDependentCardNumbers,
         });
         await edit({
           chat_id: cq.message.chat.id,
@@ -507,7 +597,11 @@ export class TelegramHitlBot {
           action === 'retry'
             ? 'Nova tentativa enfileirada.'
             : action === 'skip'
-              ? 'Card pulado; cards independentes continuam.'
+              ? hasRunnableRemainingCards === false
+                ? blockedDependentCardNumbers && blockedDependentCardNumbers.length > 0
+                  ? 'Card pulado; cards dependentes ficaram bloqueados.'
+                  : 'Card pulado; não há outros cards executáveis.'
+                : 'Card pulado; cards independentes continuam.'
               : 'Plano abortado com segurança.',
       });
       return;

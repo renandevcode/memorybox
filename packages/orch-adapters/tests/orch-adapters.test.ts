@@ -14,8 +14,10 @@ import {
   runGit,
 } from '@memorybox/orch-runtime';
 import {
+  ClaudeCheckerAdapter,
   ClaudeMakerAdapter,
   FakeAdapter,
+  buildClaudeCheckerArgv,
   buildClaudeMakerArgv,
   buildClaudeMakerPrompt,
   classifyCliOutput,
@@ -407,5 +409,162 @@ describe('@memorybox/orch-adapters', () => {
     expect(prompt).toContain(
       'Previous Card Handoff Note (ephemeral, <= 10 lines):\nCard #1 concluído: Created shared schema helper in src/schema.ts',
     );
+  });
+
+  it('builds read-only sandboxed ClaudeCheckerAdapter invocations, fails closed without bwrap, and validates CheckerResult JSON', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-claude-checker-'));
+    tempDirs.push(dir);
+    const { repoPath, baseSha } = await initTempGitRepo(dir);
+    const emptyRoDir = path.join(dir, 'empty-ro');
+    const artifactDir = path.join(dir, 'artifacts');
+    await fs.mkdir(artifactDir, { recursive: true });
+
+    const argv = buildClaudeCheckerArgv('Review this diff', { model: 'claude-sonnet-4-6' });
+    expect(argv).toContain('--permission-mode');
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
+    expect(argv[argv.indexOf('--tools') + 1]).toBe('Read,Glob,Grep');
+    expect(argv[argv.indexOf('--model') + 1]).toBe('claude-sonnet-4-6');
+    expect(argv.slice(-2)).toEqual(['--', 'Review this diff']);
+
+    const failClosedAdapter = new ClaudeCheckerAdapter({
+      probeBwrap: () => ({ available: false, reason: 'bwrap missing' }),
+    });
+    expect(failClosedAdapter.modelIdentity).toMatchObject({
+      adapter: 'claude',
+      model_provider: 'anthropic',
+      identity_verified: true,
+    });
+
+    const baseCtx = {
+      plan: {
+        schema_version: 1 as const,
+        plan_id: 'plan-claude-check',
+        version: 1,
+        repo_path: repoPath,
+        base_ref: 'main',
+        base_sha: baseSha,
+        constraints: [],
+        authorized_effects: [],
+        tasks: [],
+      },
+      task: {
+        id: 't1',
+        title: 'Check change',
+        objective: 'Verify diff',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/app.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'test', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 1,
+        max_wall_minutes: 5,
+        max_idle_minutes: 2,
+        max_model_calls: 3,
+      },
+      runId: 'run_check',
+      attemptId: 'att_check',
+      attemptNumber: 1,
+      worktreePath: repoPath,
+      artifactDir,
+      emptyRoDir,
+      baseSha,
+      changes: [{ path: 'src/app.ts', status: 'modified' as const }],
+      diffRedacted: '+export const value = 2;\n',
+      gateRuns: [
+        {
+          gateId: 'test',
+          required: true,
+          status: 'passed' as const,
+          exitCode: 0,
+          durationMs: 10,
+          failureFingerprint: null,
+          outputRedacted: 'ok',
+        },
+      ],
+      wallTimeoutMs: 30_000,
+      idleTimeoutMs: 15_000,
+      supervisor: {} as never,
+      onSpawned: () => undefined,
+    };
+
+    expect(() => failClosedAdapter.buildSandboxedCommand(baseCtx, repoPath)).toThrow(
+      SandboxUnavailableError,
+    );
+
+    const okAdapter = new ClaudeCheckerAdapter({
+      probeBwrap: () => ({ available: true, reason: null }),
+    });
+    const reviewTree = path.join(dir, 'review-tree');
+    await fs.mkdir(reviewTree, { recursive: true });
+    const sandbox = okAdapter.buildSandboxedCommand(baseCtx, reviewTree);
+    expect(sandbox.executable).toBe('bwrap');
+    const roIdx = sandbox.argv.indexOf('--ro-bind', sandbox.argv.indexOf('--tmpfs'));
+    expect(roIdx).toBeGreaterThan(-1);
+    expect(sandbox.argv).toContain(reviewTree);
+    expect(sandbox.argv).not.toContain('--bind');
+
+    const approvedSupervisor = {
+      run: async () => ({
+        exitReason: 'EXITED' as const,
+        exitCode: 0,
+        signal: null,
+        durationMs: 25,
+        stdoutPath: null,
+        stderrPath: null,
+        stdout: JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: JSON.stringify({
+            verdict: 'APPROVED',
+            scope_compliant: true,
+            summary: 'Diff satisfies acceptance criteria.',
+            evidence: [],
+            concerns: [],
+          }),
+          usage: { input_tokens: 100, output_tokens: 30 },
+          total_cost_usd: 0.01,
+        }),
+        stderr: '',
+        stdoutRedacted: '',
+        stderrRedacted: '',
+      }),
+    };
+    const approved = await okAdapter.review({
+      ...baseCtx,
+      supervisor: approvedSupervisor as never,
+    });
+    expect(approved.outcome).toBe('COMPLETED');
+    expect(approved.result?.verdict).toBe('APPROVED');
+
+    const malformedSupervisor = {
+      run: async () => ({
+        exitReason: 'EXITED' as const,
+        exitCode: 0,
+        signal: null,
+        durationMs: 25,
+        stdoutPath: null,
+        stderrPath: null,
+        stdout: JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Looks good to me without JSON!',
+          usage: { input_tokens: 50, output_tokens: 10 },
+          total_cost_usd: 0.005,
+        }),
+        stderr: '',
+        stdoutRedacted: '',
+        stderrRedacted: '',
+      }),
+    };
+    const malformed = await okAdapter.review({
+      ...baseCtx,
+      supervisor: malformedSupervisor as never,
+    });
+    expect(malformed.outcome).toBe('COMPLETED');
+    expect(malformed.result?.verdict).toBe('UNAVAILABLE');
+    expect(malformed.result?.unavailable_reason).toBe('MALFORMED_CHECKER_RESULT');
   });
 });

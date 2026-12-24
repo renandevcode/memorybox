@@ -214,6 +214,14 @@ export { EXECUTOR_SKILL_DIR, prepareSkillGuidance } from './skill-packs.js';
 export { validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
 
 export {
+  checkWorkerEligibilityPreflight,
+  readConfiguredCheckerProviders,
+  type WorkerEligibilityPair,
+  type WorkerEligibilityPreflightOptions,
+  type WorkerEligibilityPreflightResult,
+} from './worker-eligibility.js';
+
+export {
   HUMAN_CARD_STATUSES,
   buildWatchSnapshot,
   cardStatusToHumanPtBr,

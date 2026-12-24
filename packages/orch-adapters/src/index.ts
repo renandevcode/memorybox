@@ -36,6 +36,13 @@ export {
 } from './claude-maker-adapter.js';
 
 export {
+  ClaudeCheckerAdapter,
+  DEFAULT_CLAUDE_CHECKER_MODEL,
+  buildClaudeCheckerArgv,
+  type ClaudeCheckerAdapterOptions,
+} from './claude-checker-adapter.js';
+
+export {
   CodexCheckerAdapter,
   buildCodexCheckerArgv,
   buildCodexCheckerPrompt,

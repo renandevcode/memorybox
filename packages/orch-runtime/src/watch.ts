@@ -456,12 +456,63 @@ export function buildWatchSnapshot(
   const progressInfo = formatProgressBar(doneCount, totalCount);
   const cardsStrip = cardEntries.map((c) => `${c.glyph} #${c.card_number}`).join('  ');
 
-  // Identify active card (priority: running/verifying -> waiting -> blocked -> first todo)
+  // Detect todo cards whose direct or transitive dependency is terminally unapproved
+  // (CANCELLED or FAILED_TERMINAL), since runner.ts requires APPROVED dependencies.
+  const depsByTask = new Map<string, readonly string[]>();
+  for (const card of cardsRaw) {
+    let parsedDeps: readonly string[] = [];
+    try {
+      const raw = JSON.parse(card.depends_on_json) as unknown;
+      if (Array.isArray(raw)) {
+        parsedDeps = raw.filter((d): d is string => typeof d === 'string');
+      }
+    } catch {
+      parsedDeps = [];
+    }
+    depsByTask.set(card.task_id, parsedDeps);
+  }
+  const cardNumberByTask = new Map(cardEntries.map((c) => [c.task_id, c.card_number]));
+  const findTerminalBlockerCards = (taskId: string): number[] => {
+    const blockers = new Set<number>();
+    const visited = new Set<string>();
+    const visit = (currentTaskId: string): void => {
+      if (visited.has(currentTaskId)) return;
+      visited.add(currentTaskId);
+      for (const depId of depsByTask.get(currentTaskId) ?? []) {
+        const depRun = runByTask.get(depId);
+        if (depRun?.state === 'CANCELLED' || depRun?.state === 'FAILED_TERMINAL') {
+          const depCardNum = cardNumberByTask.get(depId);
+          if (depCardNum !== undefined) blockers.add(depCardNum);
+        } else {
+          visit(depId);
+        }
+      }
+    };
+    visit(taskId);
+    return [...blockers].sort((a, b) => a - b);
+  };
+
+  const deadlockedTodoCards: WatchCardEntry[] = [];
+  const runnableTodoCards: WatchCardEntry[] = [];
+  const deadlockRootSet = new Set<number>();
+  for (const entry of cardEntries) {
+    if (entry.status !== 'todo') continue;
+    const blockers = findTerminalBlockerCards(entry.task_id);
+    if (blockers.length > 0) {
+      deadlockedTodoCards.push(entry);
+      for (const b of blockers) deadlockRootSet.add(b);
+    } else {
+      runnableTodoCards.push(entry);
+    }
+  }
+  const deadlockRootCards = [...deadlockRootSet].sort((a, b) => a - b);
+
+  // Identify active card (priority: running/verifying -> waiting -> blocked -> first runnable todo)
   const focusEntry =
     cardEntries.find((c) => c.status === 'running' || c.status === 'verifying') ??
     cardEntries.find((c) => c.status === 'waiting') ??
     cardEntries.find((c) => c.status === 'blocked' && c.run_state !== 'CANCELLED') ??
-    cardEntries.find((c) => c.status === 'todo') ??
+    runnableTodoCards[0] ??
     null;
 
   let activeCard: WatchActiveCardSummary | null = null;
@@ -559,11 +610,25 @@ export function buildWatchSnapshot(
   );
   const allFinished =
     totalCount > 0 && cardEntries.every((c) => c.status === 'done' || c.run_state === 'CANCELLED');
+  const dagDeadlocked =
+    !hasActivelyRunning &&
+    !hasWaiting &&
+    blockedNeedingHuman === undefined &&
+    runnableTodoCards.length === 0 &&
+    deadlockedTodoCards.length > 0;
 
   let actionLine: string;
   if (blockedNeedingHuman !== undefined) {
     const reason = blockedNeedingHuman.blocked_reason_human ?? 'precisa da sua atenção';
     actionLine = `Preciso de você: card #${blockedNeedingHuman.card_number} — ${reason}.`;
+  } else if (dagDeadlocked) {
+    const blockedList = deadlockedTodoCards.map((c) => `#${c.card_number}`).join(', ');
+    const rootList = deadlockRootCards.map((n) => `#${n}`).join(', ');
+    const depPhrase =
+      deadlockedTodoCards.length === 1
+        ? `card ${blockedList} depende`
+        : `cards ${blockedList} dependem`;
+    actionLine = `Preciso de você: plano travado por dependência — ${depPhrase} de ${rootList} (pulado/encerrado). Retome ou aborte o plano.`;
   } else if (hasWaiting && !hasActivelyRunning) {
     actionLine =
       quotaResumeAt !== null

@@ -45,6 +45,10 @@ import {
 import { resolveGateCatalogAtCommit, resolveGateCatalogForRepo } from './repo-stack.js';
 import { DEFAULT_DECISION_TTL_MS } from './runner.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
+import {
+  checkWorkerEligibilityPreflight,
+  type WorkerEligibilityPreflightResult,
+} from './worker-eligibility.js';
 
 export class PlanValidationError extends Error {
   readonly validation: ValidatePlanResponse;
@@ -120,6 +124,7 @@ export type McpSubmitPlanResult =
         | 'APPROVAL_DENIED_OR_EXPIRED'
         | 'FORBIDDEN_SELF_APPROVAL_FIELD'
         | 'PREFLIGHT_FAILED'
+        | 'PREFLIGHT_NO_ELIGIBLE_WORKERS'
         | 'PREFLIGHT_MISSING_HEAD'
         | 'PREFLIGHT_UNCOMMITTED_CHANGES'
         | 'PREFLIGHT_BASELINE_FAILED';
@@ -127,6 +132,7 @@ export type McpSubmitPlanResult =
       readonly validation?: ValidatePlanResponse;
       readonly preflight?: {
         readonly doctor?: DoctorReport;
+        readonly workers?: WorkerEligibilityPreflightResult;
         readonly repo?: RepoPreflightReport;
         readonly baseline?: BaselineGatePreflightResult;
       };
@@ -258,7 +264,10 @@ export class PlanSubmissionService {
   private readonly repo: OrchestratorRepository;
   private readonly defaultTtlMs: number;
   private readonly contextClient?: ContextCompilerPort;
+  private readonly orchestratorHome?: string;
   private readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
+  private readonly workerEligibilityChecker?: () =>
+    Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
   private readonly runBaselineGate: boolean;
   private readonly onPlanApprovalRequested?: (
     approval: PlanApprovalRecord,
@@ -268,14 +277,19 @@ export class PlanSubmissionService {
     readonly repo: OrchestratorRepository;
     readonly defaultTtlMs?: number;
     readonly contextClient?: ContextCompilerPort;
+    readonly orchestratorHome?: string;
     readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
+    readonly workerEligibilityChecker?: () =>
+      Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
     readonly runBaselineGate?: boolean;
     readonly onPlanApprovalRequested?: (approval: PlanApprovalRecord) => Promise<boolean> | boolean;
   }) {
     this.repo = options.repo;
     this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_DECISION_TTL_MS;
     this.contextClient = options.contextClient;
+    this.orchestratorHome = options.orchestratorHome;
     this.preflightChecker = options.preflightChecker;
+    this.workerEligibilityChecker = options.workerEligibilityChecker;
     this.runBaselineGate = options.runBaselineGate ?? true;
     this.onPlanApprovalRequested = options.onPlanApprovalRequested;
   }
@@ -810,8 +824,8 @@ export class PlanSubmissionService {
     const plan = validation.plan;
     const specHash = validation.spec_hash;
 
-    // Pre-approval mandatory preflight (Fase 2.2-A): surface environment, HEAD, uncommitted
-    // changes, and baseline Gate failures BEFORE sending a Telegram approval card.
+    // Pre-approval mandatory preflight (Fase 2.2-A): surface environment, worker eligibility,
+    // HEAD, uncommitted changes, and baseline Gate failures BEFORE sending a Telegram card.
     if (this.preflightChecker !== undefined) {
       const doctor = await this.preflightChecker();
       if (!doctor.ok) {
@@ -822,6 +836,27 @@ export class PlanSubmissionService {
           message: redactText(`Preflight (orch doctor) failed before approval: ${doctor.summary}`)
             .redacted,
           preflight: { doctor },
+        };
+      }
+    }
+
+    if (this.workerEligibilityChecker !== undefined || this.orchestratorHome !== undefined) {
+      const workers =
+        this.workerEligibilityChecker !== undefined
+          ? await this.workerEligibilityChecker()
+          : await checkWorkerEligibilityPreflight({
+              repo: this.repo,
+              orchestratorHome: this.orchestratorHome,
+            });
+      if (!workers.ok) {
+        return {
+          status: 'REJECTED',
+          auto_approved: false,
+          code: 'PREFLIGHT_NO_ELIGIBLE_WORKERS',
+          message: redactText(
+            `Preflight worker eligibility failed before approval: ${workers.summary}`,
+          ).redacted,
+          preflight: { workers },
         };
       }
     }

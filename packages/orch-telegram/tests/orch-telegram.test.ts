@@ -17,6 +17,7 @@ import {
   renderDecisionCard,
   renderMorningDigestMessage,
   renderPlanApprovalCard,
+  renderRunActionResolvedMessage,
   renderRunStatusCard,
   renderRunStatusNotification,
   type AnswerCallbackQueryParams,
@@ -1302,6 +1303,186 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       expect(finalCard.text).toContain('- Regra 3');
       expect(finalCard.text).not.toContain('Regra 4 ignorada');
       expect(finalCard.replyMarkup.inline_keyboard).toEqual([]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('preserves original pause reason in editMessageText on retry/skip/abort and warns when skip deadlocks dependent cards', async () => {
+    // Direct template checks
+    const skipDeadlockMsg = renderRunActionResolvedMessage({
+      action: 'skip',
+      projectTitle: 'meu-app',
+      taskTitle: 'Base JSON',
+      cardNumber: 1,
+      originalReason: 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
+      hasRunnableRemainingCards: false,
+      blockedDependentCardNumbers: [2, 3],
+    });
+    expect(skipDeadlockMsg.text).toMatch(/^Motivo da pausa: /);
+    expect(skipDeadlockMsg.text.indexOf('Motivo da pausa:')).toBeLessThan(
+      skipDeadlockMsg.text.indexOf('⏭ Card pulado'),
+    );
+    expect(skipDeadlockMsg.text).toContain('#2, #3');
+    expect(skipDeadlockMsg.text).toContain('ficaram bloqueados');
+    expect(skipDeadlockMsg.text).not.toContain('Cards independentes continuam executando');
+    expect(skipDeadlockMsg.replyMarkup.inline_keyboard).toEqual([]);
+
+    const skipIndependentMsg = renderRunActionResolvedMessage({
+      action: 'skip',
+      projectTitle: 'meu-app',
+      taskTitle: 'Base JSON',
+      cardNumber: 1,
+      originalReason: 'AUTH_ERROR: expired',
+      hasRunnableRemainingCards: true,
+      blockedDependentCardNumbers: [],
+    });
+    expect(skipIndependentMsg.text).toContain('Motivo da pausa:');
+    expect(skipIndependentMsg.text).toContain(
+      'Cards independentes continuam executando normalmente.',
+    );
+
+    // End-to-end TelegramHitlBot callback check on dependent 3-card DAG (#1 -> #2, #3)
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-reason-deadlock-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 1001,
+        allowedPrivateChatId: 1001,
+      });
+
+      const depPlan: PlanSpec = {
+        schema_version: 1,
+        plan_id: 'plan-tg-dep-deadlock',
+        version: 1,
+        repo_path: '/tmp/meu-app',
+        base_ref: 'main',
+        base_sha: 'd'.repeat(40),
+        constraints: [],
+        authorized_effects: [],
+        tasks: [
+          {
+            id: '#1',
+            title: 'Base JSON',
+            objective: 'Base',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+          {
+            id: '#2',
+            title: 'Resumo',
+            objective: 'Resumo',
+            non_goals: [],
+            depends_on: ['#1'],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+          {
+            id: '#3',
+            title: 'CSV',
+            objective: 'CSV',
+            non_goals: [],
+            depends_on: ['#1'],
+            touches_paths: ['foco.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 2,
+            max_wall_minutes: 10,
+            max_idle_minutes: 5,
+            max_model_calls: 6,
+          },
+        ],
+      };
+
+      const lint = lintPlanSpec(depPlan);
+      const [run1] = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs;
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'workers.ineligible',
+        updates: {
+          blocked_reason: 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
+        },
+      });
+
+      // Retry preserves original pause reason above "🔄 Nova tentativa enfileirada"
+      api.enqueueUpdates({
+        update_id: 701,
+        callback_query: {
+          id: 'cq-retry-reason',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: 301,
+            date: 1700000100,
+            chat: { id: 1001, type: 'private' },
+            text: '⏸ Tarefa pausada',
+          },
+          data: encodeRunActionCallbackData(run1!.run_id, 'retry'),
+        },
+      });
+      await bot.pollOnce();
+      const retryEdit = api.editedMessages.at(-1)!;
+      expect(retryEdit.reply_markup?.inline_keyboard).toEqual([]);
+      expect(retryEdit.text).toContain('Motivo da pausa:');
+      expect(retryEdit.text.indexOf('Motivo da pausa:')).toBeLessThan(
+        retryEdit.text.indexOf('🔄 Nova tentativa enfileirada'),
+      );
+
+      // Re-pause and click Skip -> preserves pause reason AND warns that #2, #3 are blocked
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'workers.ineligible',
+        updates: {
+          blocked_reason: 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
+        },
+      });
+      api.enqueueUpdates({
+        update_id: 702,
+        callback_query: {
+          id: 'cq-skip-deadlock',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: 302,
+            date: 1700000105,
+            chat: { id: 1001, type: 'private' },
+            text: '⏸ Tarefa pausada',
+          },
+          data: encodeRunActionCallbackData(run1!.run_id, 'skip'),
+        },
+      });
+      await bot.pollOnce();
+      const skipEdit = api.editedMessages.at(-1)!;
+      expect(skipEdit.reply_markup?.inline_keyboard).toEqual([]);
+      expect(skipEdit.text).toContain('Motivo da pausa:');
+      expect(skipEdit.text.indexOf('Motivo da pausa:')).toBeLessThan(
+        skipEdit.text.indexOf('⏭ Card pulado'),
+      );
+      expect(skipEdit.text).toContain('#2, #3');
+      expect(skipEdit.text).toContain('ficaram bloqueados');
+      expect(skipEdit.text).not.toContain('Cards independentes continuam executando');
+      expect(api.answeredCallbacks.at(-1)?.text).toContain('cards dependentes ficaram bloqueados');
     } finally {
       handle.close();
     }

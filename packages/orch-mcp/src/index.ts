@@ -15,6 +15,7 @@ import {
   ContextCompilerClient,
   CouncilService,
   buildOfflineFallbackContext,
+  checkWorkerEligibilityPreflight,
   deriveOrchestratorRepoId,
   daemonStatus,
   PlanSubmissionService,
@@ -98,9 +99,12 @@ export async function runOrchMcp(args: string[]): Promise<number> {
         (values.db ? path.dirname(path.resolve(values.db)) : resolveDefaultOrchestratorHome());
       const service = new PlanSubmissionService({
         repo,
+        orchestratorHome: home,
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
         preflightChecker: () => runOrchDoctor({ orchestratorHome: home, socketPath }),
+        workerEligibilityChecker: () =>
+          checkWorkerEligibilityPreflight({ repo, orchestratorHome: home }),
       });
       const maskDirs = [process.cwd(), path.dirname(path.resolve(dbPath))].filter(
         (dir) => dir !== os.homedir() && dir !== path.parse(dir).root && dir !== os.tmpdir(),
@@ -182,7 +186,13 @@ export async function runOrchMcp(args: string[]): Promise<number> {
           { plan, task, role: 'planner' },
         );
       };
-      const server = createOrchMcpServer({ service, repo, council, councilSnapshot });
+      const server = createOrchMcpServer({
+        service,
+        repo,
+        council,
+        councilSnapshot,
+        orchestratorHome: home,
+      });
       const closed = new Promise<void>((resolve) => {
         server.server.onclose = resolve;
       });

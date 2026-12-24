@@ -795,6 +795,9 @@ export function renderRunActionResolvedMessage(input: {
   readonly taskTitle?: string;
   readonly cardNumber?: number;
   readonly affectedCount?: number;
+  readonly originalReason?: string | null;
+  readonly hasRunnableRemainingCards?: boolean;
+  readonly blockedDependentCardNumbers?: readonly number[];
 }): RenderedTelegramCard {
   const safeProject = input.projectTitle
     ? truncateLine(humanizeName(sanitizeForTelegramTemplate(input.projectTitle)), 70)
@@ -805,7 +808,34 @@ export function renderRunActionResolvedMessage(input: {
     : undefined;
   const subject = [safeProject, safeTask].filter(Boolean).join(' · ');
 
-  const lines =
+  const cleanedOriginalReason =
+    input.originalReason !== undefined &&
+    input.originalReason !== null &&
+    input.originalReason.trim().length > 0
+      ? truncateLine(translateAttentionReason(input.originalReason), 140)
+      : null;
+
+  const blockedDeps = [...new Set(input.blockedDependentCardNumbers ?? [])].sort((a, b) => a - b);
+  const depsList = blockedDeps.map((n) => `#${n}`).join(', ');
+
+  let skipDetailLine: string;
+  if (input.hasRunnableRemainingCards === false) {
+    skipDetailLine =
+      blockedDeps.length > 0
+        ? `Plano travado: ${blockedDeps.length === 1 ? `o card dependente (${depsList}) ficou bloqueado` : `os cards dependentes (${depsList}) ficaram bloqueados`} e não há outros cards executáveis.`
+        : 'Não há outros cards executáveis restantes neste plano.';
+  } else if (input.hasRunnableRemainingCards === true) {
+    skipDetailLine =
+      blockedDeps.length > 0
+        ? `Cards independentes continuam executando; ${blockedDeps.length === 1 ? `o card dependente (${depsList}) ficou bloqueado` : `os cards dependentes (${depsList}) ficaram bloqueados`}.`
+        : 'Cards independentes continuam executando normalmente.';
+  } else if (blockedDeps.length > 0) {
+    skipDetailLine = `Plano travado: ${blockedDeps.length === 1 ? `o card dependente (${depsList}) ficou bloqueado` : `os cards dependentes (${depsList}) ficaram bloqueados`} e não há outros cards executáveis.`;
+  } else {
+    skipDetailLine = 'Cards independentes continuam executando normalmente.';
+  }
+
+  const statusLines =
     input.action === 'retry'
       ? [
           '🔄 Nova tentativa enfileirada',
@@ -813,16 +843,17 @@ export function renderRunActionResolvedMessage(input: {
           'O daemon vai retomar este card automaticamente.',
         ]
       : input.action === 'skip'
-        ? [
-            '⏭ Card pulado',
-            ...(subject ? ['', subject] : []),
-            'Cards independentes continuam executando normalmente.',
-          ]
+        ? ['⏭ Card pulado', ...(subject ? ['', subject] : []), skipDetailLine]
         : [
             '🛑 Plano abortado',
             ...(subject ? ['', subject] : []),
             'Nenhuma nova tarefa será iniciada. Commits já concluídos permanecem preservados na branch local.',
           ];
+
+  const lines =
+    cleanedOriginalReason !== null
+      ? [`Motivo da pausa: ${cleanedOriginalReason}`, '', ...statusLines]
+      : statusLines;
 
   return {
     text: redactText(lines.join('\n')).redacted,

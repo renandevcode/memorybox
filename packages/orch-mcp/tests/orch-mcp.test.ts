@@ -1015,3 +1015,116 @@ it('returns structured Council output (recommendation, strongest objection, prop
     handle.close();
   }
 });
+
+it('rejects plan_submit with PREFLIGHT_NO_ELIGIBLE_WORKERS before creating a Telegram challenge when policy.json + provider_policy leave no exogenous Maker/Checker pair', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-mcp-workers-preflight-'));
+  roots.push(dir);
+  const home = join(dir, 'orch-home');
+  const repoPath = join(dir, 'repo');
+  await mkdir(home, { recursive: true });
+  await mkdir(repoPath, { recursive: true });
+
+  await writeFile(
+    join(repoPath, 'package.json'),
+    JSON.stringify({ name: 'demo', scripts: { test: 'node -e "process.exit(0)"' } }),
+    'utf8',
+  );
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, ['-c', 'user.name=T', '-c', 'user.email=t@e.org', 'add', 'package.json']);
+  await runGit(repoPath, ['-c', 'user.name=T', '-c', 'user.email=t@e.org', 'commit', '-m', 'init']);
+
+  // Policy only configures codex (openai) as Maker
+  await writeFile(
+    join(home, 'policy.json'),
+    JSON.stringify({
+      version: 2,
+      makers: [{ adapter: 'codex' }],
+      checkers: [{ adapter: 'agy' }, { adapter: 'codex' }],
+    }),
+    'utf8',
+  );
+
+  const handle = openOrchestratorDb({ dbPath: join(home, 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  // Active provider_policy excludes openai -> zero eligible Makers!
+  repo.setProviderPolicy({
+    allowedProviders: ['google', 'anthropic'],
+    excludedProviders: ['openai'],
+    preferredOrder: ['google', 'anthropic'],
+  });
+
+  const service = new PlanSubmissionService({
+    repo,
+    orchestratorHome: home,
+    runBaselineGate: false,
+  });
+  const { client, call } = await connectPlanner(service, repo);
+  try {
+    const drafted = await call<{ draft: Record<string, unknown> }>('plan_draft', {
+      plan_id: 'plan-no-workers',
+      repo_path: repoPath,
+      tasks: [
+        {
+          id: 't1',
+          title: 'Simple edit',
+          objective: 'Edit file',
+          touches_paths: ['package.json'],
+          acceptance: [{ cmd: 'test', required: true }],
+        },
+      ],
+    });
+
+    const rejected = await call<{
+      status: string;
+      code: string;
+      message: string;
+      preflight?: { workers?: { ok: boolean; eligiblePairs: unknown[] } };
+    }>('plan_submit', { plan: drafted.draft });
+    expect(rejected).toMatchObject({
+      status: 'REJECTED',
+      code: 'PREFLIGHT_NO_ELIGIBLE_WORKERS',
+    });
+    expect(rejected.preflight?.workers?.ok).toBe(false);
+    expect(rejected.preflight?.workers?.eligiblePairs).toEqual([]);
+    // Must NOT create any Telegram approval challenge when preflight fails
+    expect(repo.listPlanApprovalChallenges({ planId: 'plan-no-workers' })).toHaveLength(0);
+
+    // Same-provider policy (agy Maker + agy Checker only) still fails closed (SEC-006)
+    await writeFile(
+      join(home, 'policy.json'),
+      JSON.stringify({
+        version: 2,
+        makers: [{ adapter: 'agy' }],
+        checkers: [{ adapter: 'agy' }],
+      }),
+      'utf8',
+    );
+    const sameProviderRejected = await call<{ status: string; code: string }>('plan_submit', {
+      plan: drafted.draft,
+    });
+    expect(sameProviderRejected).toMatchObject({
+      status: 'REJECTED',
+      code: 'PREFLIGHT_NO_ELIGIBLE_WORKERS',
+    });
+
+    // Adding agy Maker + claude exogenous Checker passes preflight under google+anthropic policy
+    await writeFile(
+      join(home, 'policy.json'),
+      JSON.stringify({
+        version: 2,
+        makers: [{ adapter: 'agy' }, { adapter: 'codex' }],
+        checkers: [{ adapter: 'claude' }, { adapter: 'agy' }, { adapter: 'codex' }],
+      }),
+      'utf8',
+    );
+    const submitted = await call<{
+      status: string;
+      challenge: { challenge_id: string };
+    }>('plan_submit', { plan: drafted.draft });
+    expect(submitted.status).toBe('AWAITING_OUT_OF_BAND_APPROVAL');
+    expect(submitted.challenge.challenge_id).toBeTruthy();
+  } finally {
+    await client.close();
+    handle.close();
+  }
+});

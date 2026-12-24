@@ -4,6 +4,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
   buildWatchSnapshot,
+  readConfiguredCheckerProviders,
   type CouncilService,
   type PlanSubmissionService,
 } from '@memorybox/orch-runtime';
@@ -55,11 +56,13 @@ export function createOrchMcpServer({
   repo,
   council,
   councilSnapshot,
+  orchestratorHome,
 }: {
   readonly service: PlanSubmissionService;
   readonly repo?: OrchestratorRepository;
   readonly council?: CouncilService;
   readonly councilSnapshot?: (brief: unknown) => Promise<unknown>;
+  readonly orchestratorHome?: string;
 }): McpServer {
   if (process.env.MEMORYBOX_ROLE === 'executor') throw new Error('Executor cannot start orch-mcp');
   const server = new OrchMcpServer({ name: 'orch-mcp', version: '0.1.0' });
@@ -244,9 +247,9 @@ export function createOrchMcpServer({
       description: 'Set allowed, excluded and preferred providers for the configured worker pools.',
       inputSchema: ProviderPolicyInputSchema,
     },
-    (input) => {
+    async (input) => {
       if (!repo) return result({ message: 'Provider policy is unavailable.' }, true);
-      const configured = new Set(['openai', 'google']);
+      const configured = new Set(await readConfiguredCheckerProviders(orchestratorHome));
       const requested = new Set(input.allowed_providers);
       const excluded = new Set(input.excluded_providers);
       const eligiblePool = [...configured].filter(
@@ -256,7 +259,7 @@ export function createOrchMcpServer({
         return result(
           {
             message:
-              'This restriction leaves no configured exogenous Checker. Choose Codex (OpenAI) or agy (Google), or use the automatic default. The exogeneity rule will not be relaxed.',
+              'This restriction leaves no configured exogenous Checker. Choose from the configured Checker providers or use the automatic default. The exogeneity rule will not be relaxed.',
           },
           true,
         );

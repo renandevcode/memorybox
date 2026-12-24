@@ -7,6 +7,7 @@ import {
 } from '@memorybox/contracts';
 import {
   AgyCheckerAdapter,
+  ClaudeCheckerAdapter,
   ClaudeMakerAdapter,
   CodexCheckerAdapter,
   PooledMakerAdapter,
@@ -107,7 +108,8 @@ export async function loadDaemonPolicy(
     if (entry['adapter'] === 'agy') {
       return new AgyCheckerAdapter({ model: modelId, credentialHome: credentialHome(entry) });
     }
-    throw new Error('Supported version 1 Checker adapters are codex and agy');
+    if (entry['adapter'] === 'claude') return new ClaudeCheckerAdapter({ model: modelId });
+    throw new Error('Supported Checker adapters are codex, agy and claude');
   });
   if (checkers.some((candidate) => !candidate.modelIdentity.identity_verified)) {
     throw new Error('Orchestrator policy contains an unverified Checker model');
