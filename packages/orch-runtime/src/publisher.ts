@@ -582,6 +582,7 @@ export async function publishCompletedPlanBranches(input: {
               const exo = validateExogenousChecker({
                 candidate: checker.modelIdentity,
                 diffAuthors,
+                checkerMode: plan.checker_mode ?? 'exogenous',
               });
               if (!exo.eligible) {
                 reviewOutcome = {

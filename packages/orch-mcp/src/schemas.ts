@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   AcceptanceCheckSchema,
   AuthorizedEffectSchema,
+  CheckerModeSchema,
   CommitShaSchema,
   ContentHashSchema,
   PlanConstraintSchema,
@@ -53,6 +54,7 @@ export const PlanDraftInputSchema = z
     repo_path: id,
     base_ref: id.optional(),
     base_sha: CommitShaSchema.optional(),
+    checker_mode: CheckerModeSchema.optional(),
     constraints: z.array(PlanConstraintSchema).optional(),
     authorized_effects: z.array(AuthorizedEffectSchema).optional(),
     fetch_memory_constraints: z.boolean().optional(),

@@ -103,8 +103,12 @@ export async function runOrchMcp(args: string[]): Promise<number> {
         contextClient:
           token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
         preflightChecker: () => runOrchDoctor({ orchestratorHome: home, socketPath }),
-        workerEligibilityChecker: () =>
-          checkWorkerEligibilityPreflight({ repo, orchestratorHome: home }),
+        workerEligibilityChecker: (plan) =>
+          checkWorkerEligibilityPreflight({
+            repo,
+            orchestratorHome: home,
+            checkerMode: plan.checker_mode ?? 'exogenous',
+          }),
       });
       const maskDirs = [process.cwd(), path.dirname(path.resolve(dbPath))].filter(
         (dir) => dir !== os.homedir() && dir !== path.parse(dir).root && dir !== os.tmpdir(),

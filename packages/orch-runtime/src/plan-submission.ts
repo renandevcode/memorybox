@@ -5,6 +5,7 @@ import {
   type ApprovalChallenge,
   type ContentHash,
   type PlanConstraint,
+  type PlanSpec,
 } from '@memorybox/contracts';
 import {
   buildAnticipatedQuestionConstraints,
@@ -266,8 +267,9 @@ export class PlanSubmissionService {
   private readonly contextClient?: ContextCompilerPort;
   private readonly orchestratorHome?: string;
   private readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
-  private readonly workerEligibilityChecker?: () =>
-    Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
+  private readonly workerEligibilityChecker?: (
+    plan: PlanSpec,
+  ) => Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
   private readonly runBaselineGate: boolean;
   private readonly onPlanApprovalRequested?: (
     approval: PlanApprovalRecord,
@@ -279,8 +281,9 @@ export class PlanSubmissionService {
     readonly contextClient?: ContextCompilerPort;
     readonly orchestratorHome?: string;
     readonly preflightChecker?: () => Promise<DoctorReport> | DoctorReport;
-    readonly workerEligibilityChecker?: () =>
-      Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
+    readonly workerEligibilityChecker?: (
+      plan: PlanSpec,
+    ) => Promise<WorkerEligibilityPreflightResult> | WorkerEligibilityPreflightResult;
     readonly runBaselineGate?: boolean;
     readonly onPlanApprovalRequested?: (approval: PlanApprovalRecord) => Promise<boolean> | boolean;
   }) {
@@ -843,10 +846,11 @@ export class PlanSubmissionService {
     if (this.workerEligibilityChecker !== undefined || this.orchestratorHome !== undefined) {
       const workers =
         this.workerEligibilityChecker !== undefined
-          ? await this.workerEligibilityChecker()
+          ? await this.workerEligibilityChecker(plan)
           : await checkWorkerEligibilityPreflight({
               repo: this.repo,
               orchestratorHome: this.orchestratorHome,
+              checkerMode: plan.checker_mode ?? 'exogenous',
             });
       if (!workers.ok) {
         return {

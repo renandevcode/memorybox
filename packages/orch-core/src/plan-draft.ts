@@ -1,6 +1,7 @@
 import type {
   AcceptanceCheck,
   AuthorizedEffect,
+  CheckerMode,
   PlanConstraint,
   PlanSpec,
   RiskLevel,
@@ -40,6 +41,7 @@ export interface PlanDraftInput {
   readonly repo_path: string;
   readonly base_ref?: string;
   readonly base_sha: string;
+  readonly checker_mode?: CheckerMode;
   readonly constraints?: readonly PlanConstraint[];
   readonly authorized_effects?: readonly AuthorizedEffect[];
   readonly tasks: readonly PlanDraftTaskInput[];
@@ -109,6 +111,7 @@ export function buildPlanDraft(
     repo_path: input.repo_path,
     base_ref: input.base_ref ?? 'main',
     base_sha: input.base_sha,
+    ...(input.checker_mode !== undefined ? { checker_mode: input.checker_mode } : {}),
     constraints: [...(input.constraints ?? [])],
     authorized_effects: [...(input.authorized_effects ?? [])],
     tasks: input.tasks.map((task) => ({

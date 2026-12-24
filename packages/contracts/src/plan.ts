@@ -49,6 +49,10 @@ export const RISK_LEVELS = [0, 1, 2, 3] as const;
 export const RiskLevelSchema = z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]);
 export type RiskLevel = z.infer<typeof RiskLevelSchema>;
 
+export const CHECKER_MODES = ['exogenous', 'same_provider_clean_session'] as const;
+export const CheckerModeSchema = z.enum(CHECKER_MODES);
+export type CheckerMode = z.infer<typeof CheckerModeSchema>;
+
 export const PlanConstraintSchema = z.object({
   id: z.string().min(1),
   authority: AuthoritySchema,
@@ -84,6 +88,7 @@ export const PlanSpecSchema = z
     repo_path: z.string().min(1),
     base_ref: z.string().min(1),
     base_sha: CommitShaSchema,
+    checker_mode: CheckerModeSchema.optional(),
     constraints: z.array(PlanConstraintSchema),
     authorized_effects: z.array(AuthorizedEffectSchema).default([]),
     tasks: z.array(PlanTaskSchema).min(1),

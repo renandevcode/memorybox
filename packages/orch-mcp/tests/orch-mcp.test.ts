@@ -1112,7 +1112,7 @@ it('rejects plan_submit with PREFLIGHT_NO_ELIGIBLE_WORKERS before creating a Tel
       join(home, 'policy.json'),
       JSON.stringify({
         version: 2,
-        makers: [{ adapter: 'agy' }, { adapter: 'codex' }],
+        makers: [{ adapter: 'agy' }, { adapter: 'codex' }, { adapter: 'claude' }],
         checkers: [{ adapter: 'claude' }, { adapter: 'agy' }, { adapter: 'codex' }],
       }),
       'utf8',
@@ -1123,6 +1123,44 @@ it('rejects plan_submit with PREFLIGHT_NO_ELIGIBLE_WORKERS before creating a Tel
     }>('plan_submit', { plan: drafted.draft });
     expect(submitted.status).toBe('AWAITING_OUT_OF_BAND_APPROVAL');
     expect(submitted.challenge.challenge_id).toBeTruthy();
+
+    // Restricting provider_policy to 1 provider (google only):
+    // - default exogenous plan fails preflight with PREFLIGHT_NO_ELIGIBLE_WORKERS
+    // - explicit opt-in checker_mode: 'same_provider_clean_session' passes preflight
+    repo.setProviderPolicy({
+      allowedProviders: ['google'],
+      excludedProviders: ['openai', 'anthropic'],
+      preferredOrder: ['google'],
+    });
+    const singleProviderExogenousRejected = await call<{ status: string; code: string }>(
+      'plan_submit',
+      { plan: drafted.draft },
+    );
+    expect(singleProviderExogenousRejected).toMatchObject({
+      status: 'REJECTED',
+      code: 'PREFLIGHT_NO_ELIGIBLE_WORKERS',
+    });
+
+    const singleProviderDraft = await call<{ draft: Record<string, unknown> }>('plan_draft', {
+      plan_id: 'plan-single-provider-opt-in',
+      repo_path: repoPath,
+      checker_mode: 'same_provider_clean_session',
+      tasks: [
+        {
+          id: 't1',
+          title: 'Simple edit',
+          objective: 'Edit file',
+          touches_paths: ['package.json'],
+          acceptance: [{ cmd: 'test', required: true }],
+        },
+      ],
+    });
+    const singleProviderSubmitted = await call<{
+      status: string;
+      challenge: { challenge_id: string };
+    }>('plan_submit', { plan: singleProviderDraft.draft });
+    expect(singleProviderSubmitted.status).toBe('AWAITING_OUT_OF_BAND_APPROVAL');
+    expect(singleProviderSubmitted.challenge.challenge_id).toBeTruthy();
   } finally {
     await client.close();
     handle.close();

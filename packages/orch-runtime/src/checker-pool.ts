@@ -1,3 +1,4 @@
+import type { CheckerMode } from '@memorybox/contracts';
 import { validateExogenousChecker } from '@memorybox/orch-core';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import type { CheckerExecutor, CheckerOutcomeKind } from './runner.js';
@@ -59,10 +60,17 @@ export class CheckerPool {
     return new CheckerPool(this.repo, { version: 1, checkers });
   }
 
-  eligible(diffAuthors: readonly (string | null)[]): readonly CheckerExecutor[] {
+  eligible(
+    diffAuthors: readonly (string | null)[],
+    checkerMode: CheckerMode = 'exogenous',
+  ): readonly CheckerExecutor[] {
     return this.policy.checkers.filter(
       (candidate) =>
-        validateExogenousChecker({ candidate: candidate.modelIdentity, diffAuthors }).eligible,
+        validateExogenousChecker({
+          candidate: candidate.modelIdentity,
+          diffAuthors,
+          checkerMode,
+        }).eligible,
     );
   }
 

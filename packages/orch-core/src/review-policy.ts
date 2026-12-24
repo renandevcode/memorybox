@@ -1,6 +1,7 @@
 import {
   CheckerResultSchema,
   type CheckerEvidence,
+  type CheckerMode,
   type CheckerResult,
   type RiskLevel,
 } from '@memorybox/contracts';
@@ -16,6 +17,11 @@ export interface ModelIdentity {
 export interface ValidateExogenousCheckerInput {
   readonly candidate: ModelIdentity | null | undefined;
   readonly diffAuthors: readonly (string | null)[];
+  /**
+   * Explicit plan review mode (`'exogenous'` by default). Only when the approved plan opts into
+   * `'same_provider_clean_session'` is same-provider review in a clean isolated session permitted.
+   */
+  readonly checkerMode?: CheckerMode;
 }
 
 export type ExogenousCheckerValidation =
@@ -65,7 +71,10 @@ export function validateExogenousChecker(
     input.diffAuthors.flatMap((author) => (author === null ? [] : [normalizeProvider(author)])),
   );
 
-  if (normalizedAuthors.has(normalizedChecker)) {
+  if (
+    input.checkerMode !== 'same_provider_clean_session' &&
+    normalizedAuthors.has(normalizedChecker)
+  ) {
     return {
       eligible: false,
       reason: `SEC-006 violation: checker provider "${input.candidate.model_provider}" is in diff_authors [${Array.from(normalizedAuthors).join(', ')}]`,

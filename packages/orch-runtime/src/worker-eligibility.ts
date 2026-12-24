@@ -1,6 +1,10 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { ProcessingPolicySchema, type ProcessingPolicy } from '@memorybox/contracts';
+import {
+  ProcessingPolicySchema,
+  type CheckerMode,
+  type ProcessingPolicy,
+} from '@memorybox/contracts';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 
@@ -32,6 +36,7 @@ export interface WorkerEligibilityPreflightResult {
   readonly ok: boolean;
   readonly policyVersion: 1 | 2;
   readonly policySource: 'file' | 'default';
+  readonly checkerMode: CheckerMode;
   readonly configuredMakers: readonly string[];
   readonly configuredCheckers: readonly string[];
   readonly allowedProviders: readonly string[];
@@ -44,6 +49,7 @@ export interface WorkerEligibilityPreflightOptions {
   readonly repo: OrchestratorRepository;
   readonly orchestratorHome?: string;
   readonly policyPath?: string;
+  readonly checkerMode?: CheckerMode;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -152,6 +158,7 @@ export async function readConfiguredCheckerProviders(
 export async function checkWorkerEligibilityPreflight(
   options: WorkerEligibilityPreflightOptions,
 ): Promise<WorkerEligibilityPreflightResult> {
+  const checkerMode: CheckerMode = options.checkerMode ?? 'exogenous';
   const providerPolicy = options.repo.getProviderPolicy();
   const hasOverride = providerPolicy.updated_at !== null;
   const allowedProviders = providerPolicy.allowed_providers;
@@ -165,6 +172,7 @@ export async function checkWorkerEligibilityPreflight(
       ok: false,
       policyVersion: 1,
       policySource: 'file',
+      checkerMode,
       configuredMakers: [],
       configuredCheckers: [],
       allowedProviders,
@@ -182,6 +190,7 @@ export async function checkWorkerEligibilityPreflight(
       ok: false,
       policyVersion: 1,
       policySource: loaded.source,
+      checkerMode,
       configuredMakers: [],
       configuredCheckers: [],
       allowedProviders,
@@ -203,6 +212,7 @@ export async function checkWorkerEligibilityPreflight(
       ok: false,
       policyVersion: version,
       policySource: loaded.source,
+      checkerMode,
       configuredMakers: [],
       configuredCheckers: [],
       allowedProviders,
@@ -222,6 +232,7 @@ export async function checkWorkerEligibilityPreflight(
         ok: false,
         policyVersion: version,
         policySource: loaded.source,
+        checkerMode,
         configuredMakers: makers.map((m) => `${m.adapter}(${m.modelProvider})`),
         configuredCheckers: [],
         allowedProviders,
@@ -241,6 +252,7 @@ export async function checkWorkerEligibilityPreflight(
         ok: false,
         policyVersion: version,
         policySource: loaded.source,
+        checkerMode,
         configuredMakers: makers.map((m) => `${m.adapter}(${m.modelProvider})`),
         configuredCheckers: checkers.map((c) => `${c.adapter}(${c.modelProvider})`),
         allowedProviders,
@@ -260,6 +272,7 @@ export async function checkWorkerEligibilityPreflight(
         ok: false,
         policyVersion: version,
         policySource: loaded.source,
+        checkerMode,
         configuredMakers: makers.map((m) => `${m.adapter}(${m.modelProvider})`),
         configuredCheckers: checkers.map((c) => `${c.adapter}(${c.modelProvider})`),
         allowedProviders,
@@ -286,8 +299,14 @@ export async function checkWorkerEligibilityPreflight(
     for (const checker of checkers) {
       if (!processingPolicyAllows(checker, processingPolicy)) continue;
       if (!overrideAllows(checker)) continue;
-      // SEC-006: exogenous Checker must come from a distinct model_provider
-      if (checker.modelProvider === maker.modelProvider) continue;
+      // SEC-006: exogenous Checker must come from a distinct model_provider unless the plan
+      // explicitly opted into same_provider_clean_session.
+      if (
+        checkerMode !== 'same_provider_clean_session' &&
+        checker.modelProvider === maker.modelProvider
+      ) {
+        continue;
+      }
       eligiblePairs.push({
         maker: `${maker.adapter}(${maker.modelProvider})`,
         checker: `${checker.adapter}(${checker.modelProvider})`,
@@ -301,17 +320,22 @@ export async function checkWorkerEligibilityPreflight(
   if (eligiblePairs.length === 0) {
     const allowedText = allowedProviders.length > 0 ? allowedProviders.join(', ') : 'auto';
     const excludedText = excludedProviders.length > 0 ? excludedProviders.join(', ') : 'none';
+    const requirement =
+      checkerMode === 'same_provider_clean_session'
+        ? 'No permitted Maker with an eligible clean-session Checker'
+        : 'No permitted Maker with an eligible exogenous Checker (SEC-006)';
     return {
       ok: false,
       policyVersion: version,
       policySource: loaded.source,
+      checkerMode,
       configuredMakers,
       configuredCheckers,
       allowedProviders,
       excludedProviders,
       eligiblePairs: [],
       summary: redactText(
-        `No permitted Maker with an eligible exogenous Checker (SEC-006). Configured makers=[${configuredMakers.join(', ')}], checkers=[${configuredCheckers.join(', ')}]; provider_policy allowed=[${allowedText}], excluded=[${excludedText}]. Update policy.json or provider_policy before submitting.`,
+        `${requirement} (checker_mode=${checkerMode}). Configured makers=[${configuredMakers.join(', ')}], checkers=[${configuredCheckers.join(', ')}]; provider_policy allowed=[${allowedText}], excluded=[${excludedText}]. Update policy.json, provider_policy, or opt into checker_mode="same_provider_clean_session" before submitting.`,
       ).redacted,
     };
   }
@@ -320,11 +344,12 @@ export async function checkWorkerEligibilityPreflight(
     ok: true,
     policyVersion: version,
     policySource: loaded.source,
+    checkerMode,
     configuredMakers,
     configuredCheckers,
     allowedProviders,
     excludedProviders,
     eligiblePairs,
-    summary: `Found ${eligiblePairs.length} eligible Maker/exogenous-Checker pair(s).`,
+    summary: `Found ${eligiblePairs.length} eligible Maker/Checker pair(s) (checker_mode=${checkerMode}).`,
   };
 }

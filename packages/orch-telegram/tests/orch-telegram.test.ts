@@ -1487,4 +1487,32 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       handle.close();
     }
   });
+
+  it('displays explicit 1-provider warning in Telegram plan approval card when checker_mode is same_provider_clean_session', () => {
+    const singlePlan: PlanSpec = {
+      ...makeSimplePlan('/tmp/meu-app', 'e'.repeat(40), 'plan-single-mode-tg'),
+      checker_mode: 'same_provider_clean_session',
+    };
+    const card = renderPlanApprovalCard({
+      challengeId: 'chl_single_01',
+      planId: singlePlan.plan_id,
+      specHash: `sha256:${'a'.repeat(64)}`,
+      expiresAt: '2026-12-27T00:00:00.000Z',
+      plan: singlePlan,
+      providers: ['agy'],
+    });
+    expect(card.text).toContain(
+      '⚠ Modo 1 provedor (agy): Checker em sessão limpa, sem provedor exógeno',
+    );
+
+    const exoCard = renderPlanApprovalCard({
+      challengeId: 'chl_exo_01',
+      planId: 'plan-exo-tg',
+      specHash: `sha256:${'b'.repeat(64)}`,
+      expiresAt: '2026-12-27T00:00:00.000Z',
+      plan: makeSimplePlan('/tmp/meu-app', 'e'.repeat(40), 'plan-exo-tg'),
+      providers: ['agy', 'Claude'],
+    });
+    expect(exoCard.text).not.toContain('Modo 1 provedor');
+  });
 });

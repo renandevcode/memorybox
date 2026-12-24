@@ -411,11 +411,20 @@ export function renderPlanApprovalCard(input: RenderPlanApprovalCardInput): Rend
   const providerSummary = input.providers?.length
     ? input.providers.join(' + ')
     : 'seleção automática';
+  const isSingleProviderMode = input.plan?.checker_mode === 'same_provider_clean_session';
+  const singleProviderLabel = input.providers?.length
+    ? input.providers.join(' / ')
+    : 'provedor único';
   const lines = [
     '🚀 Novo plano pronto',
     '',
     safePlanTitle,
     `${taskCount} ${taskCount === 1 ? 'tarefa' : 'tarefas'} · ${providerSummary}`,
+    ...(isSingleProviderMode
+      ? [
+          `⚠ Modo 1 provedor (${singleProviderLabel}): Checker em sessão limpa, sem provedor exógeno`,
+        ]
+      : []),
   ];
 
   return {

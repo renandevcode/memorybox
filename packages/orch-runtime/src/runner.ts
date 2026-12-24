@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
   isBlockingAutonomousDegradation,
+  type CheckerMode,
   type CheckerResult,
   type CheckerVerdict,
   type GateStatus,
@@ -804,7 +805,13 @@ export class OrchestratorRunner {
     });
   }
 
+  private planCheckerMode(planId: string): CheckerMode {
+    return this.repo.getPlanSpec(planId).checker_mode ?? 'exogenous';
+  }
+
   private eligibleMakers(run: TaskRunRecord): MakerExecutor[] {
+    const plan = this.repo.getPlanSpec(run.plan_id);
+    const checkerMode: CheckerMode = plan.checker_mode ?? 'exogenous';
     return this.orderProviders(
       this.makers.filter(
         (maker) =>
@@ -812,11 +819,12 @@ export class OrchestratorRunner {
           (!this.flexibleMakers || this.overrideAllows(maker)) &&
           (this.allowDirectIntegration ||
             this.checkerPool === undefined ||
-            this.checkerCandidates(this.prospectiveDiffAuthors(run, maker)).length > 0),
+            this.checkerCandidates(this.prospectiveDiffAuthors(run, maker), checkerMode).length >
+              0),
       ),
       {
         role: 'maker',
-        plan: this.repo.getPlanSpec(run.plan_id),
+        plan,
         task: this.repo.getPlanTask(run.plan_id, run.task_id),
       },
     );
@@ -853,8 +861,9 @@ export class OrchestratorRunner {
     | undefined
   > {
     const waiting = run.state === 'WAITING_QUOTA' || run.state === 'WAITING_CAPACITY';
+    const checkerMode = this.planCheckerMode(run.plan_id);
     if (run.pending_review_hash !== null) {
-      const candidates = this.checkerCandidates(this.repo.listDiffAuthors(run.run_id));
+      const candidates = this.checkerCandidates(this.repo.listDiffAuthors(run.run_id), checkerMode);
       if (candidates.length > 0 && !(await this.hasCheckerCapacity(candidates))) return undefined;
       if (this.repo.getTaskRun(run.run_id)?.state !== run.state) return undefined;
       this.resumeCapacity(run);
@@ -873,7 +882,10 @@ export class OrchestratorRunner {
           toState: 'BLOCKED_ON_HUMAN',
           eventType: 'workers.ineligible',
           updates: {
-            blocked_reason: 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
+            blocked_reason:
+              checkerMode === 'same_provider_clean_session'
+                ? 'No permitted Maker with an eligible clean-session Checker'
+                : 'No permitted Maker with an eligible exogenous Checker (SEC-006)',
             last_deny_cause: this.makers.some((maker) => this.providerAllowed(maker))
               ? null
               : 'AUTHORIZATION_UNAVAILABLE',
@@ -889,7 +901,7 @@ export class OrchestratorRunner {
         this.checkerPool &&
         !this.allowDirectIntegration &&
         !(await this.hasCheckerCapacity(
-          this.checkerCandidates(this.prospectiveDiffAuthors(run, maker)),
+          this.checkerCandidates(this.prospectiveDiffAuthors(run, maker), checkerMode),
           false,
         ))
       )
@@ -948,9 +960,12 @@ export class OrchestratorRunner {
     return false;
   }
 
-  private checkerCandidates(diffAuthors: readonly (string | null)[]): readonly CheckerExecutor[] {
+  private checkerCandidates(
+    diffAuthors: readonly (string | null)[],
+    checkerMode: CheckerMode = 'exogenous',
+  ): readonly CheckerExecutor[] {
     const candidates =
-      this.checkerPool?.eligible(diffAuthors) ?? (this.checker ? [this.checker] : []);
+      this.checkerPool?.eligible(diffAuthors, checkerMode) ?? (this.checker ? [this.checker] : []);
     return this.orderProviders(
       candidates.filter(
         (candidate) =>
@@ -959,6 +974,7 @@ export class OrchestratorRunner {
           validateExogenousChecker({
             candidate: sanitizeModelIdentity(candidate.modelIdentity),
             diffAuthors,
+            checkerMode,
           }).eligible,
       ),
     );
@@ -2811,8 +2827,10 @@ export class OrchestratorRunner {
       !this.allowDirectIntegration &&
       (initial.state === 'QUEUED' || initial.state === 'RETRY_QUEUED')
     ) {
+      const checkerMode: CheckerMode = plan.checker_mode ?? 'exogenous';
       const candidates = this.checkerCandidates(
         this.prospectiveDiffAuthors(initial, assignedMaker),
+        checkerMode,
       );
       const currentState = initial.state;
       if (candidates.length === 0 || !this.providerAllowed(assignedMaker)) {
@@ -2821,7 +2839,10 @@ export class OrchestratorRunner {
           toState: 'BLOCKED_ON_HUMAN',
           eventType: 'checker.ineligible_sec006',
           updates: {
-            blocked_reason: 'No verified exogenous Checker in the configured pool (SEC-006)',
+            blocked_reason:
+              checkerMode === 'same_provider_clean_session'
+                ? 'No verified clean-session Checker in the configured pool'
+                : 'No verified exogenous Checker in the configured pool (SEC-006)',
           },
         });
       }
@@ -3197,7 +3218,8 @@ export class OrchestratorRunner {
     if (!this.allowDirectIntegration) {
       this.refreshProviderPolicy();
       const diffAuthors = this.repo.listDiffAuthors(runId);
-      const candidates = this.orderProviders(this.checkerCandidates(diffAuthors), {
+      const checkerMode: CheckerMode = plan.checker_mode ?? 'exogenous';
+      const candidates = this.orderProviders(this.checkerCandidates(diffAuthors, checkerMode), {
         role: 'checker',
         plan,
         task,
@@ -3215,10 +3237,13 @@ export class OrchestratorRunner {
           toState: 'BLOCKED_ON_HUMAN',
           expectedFencingToken: fencingToken,
           eventType: 'checker.ineligible_sec006',
-          eventPayload: { diff_authors: diffAuthors },
+          eventPayload: { diff_authors: diffAuthors, checker_mode: checkerMode },
           updates: {
             last_diff_hash: gateResult.diffHash,
-            blocked_reason: 'No verified exogenous Checker for diff authors (SEC-006)',
+            blocked_reason:
+              checkerMode === 'same_provider_clean_session'
+                ? 'No verified clean-session Checker for diff authors'
+                : 'No verified exogenous Checker for diff authors (SEC-006)',
           },
         });
       }
