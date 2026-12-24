@@ -17,6 +17,7 @@ import {
   ClaudeCheckerAdapter,
   ClaudeMakerAdapter,
   FakeAdapter,
+  PooledMakerAdapter,
   buildClaudeCheckerArgv,
   buildClaudeMakerArgv,
   buildClaudeMakerPrompt,
@@ -566,5 +567,140 @@ describe('@memorybox/orch-adapters', () => {
     expect(malformed.outcome).toBe('COMPLETED');
     expect(malformed.result?.verdict).toBe('UNAVAILABLE');
     expect(malformed.result?.unavailable_reason).toBe('MALFORMED_CHECKER_RESULT');
+
+    // Structured JSON 401 auth error on stdout with empty stderr and exitCode 1 -> AUTH_ERROR
+    const expiredOauthSupervisor = {
+      run: async () => ({
+        exitReason: 'EXITED' as const,
+        exitCode: 1,
+        signal: null,
+        durationMs: 25,
+        stdoutPath: null,
+        stderrPath: null,
+        stdout: JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: true,
+          api_error_status: 401,
+          api_error_type: 'authentication_error',
+          result:
+            'Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.',
+        }),
+        stderr: '',
+        stdoutRedacted: '',
+        stderrRedacted: '',
+      }),
+    };
+    const authErr = await okAdapter.review({
+      ...baseCtx,
+      supervisor: expiredOauthSupervisor as never,
+    });
+    expect(authErr.outcome).toBe('AUTH_ERROR');
+    expect(authErr.summary).toContain('401 OAuth access token has expired');
+  });
+
+  it('classifies agy OAuth prompts as AUTH_ERROR and aborts PooledMakerAdapter(agy) immediately when file-backed tokens are absent', async () => {
+    const agyAuthOutput = classifyCliOutput({
+      cli: 'agy',
+      exitCode: 1,
+      trustedDiagnosticsOnly: true,
+      stdout: JSON.stringify({
+        status: 'ERROR',
+        error: 'authentication failed or timed out',
+      }),
+      stderr:
+        'Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/o/oauth2/auth?state=abc\nError: authentication timed out.\nerror: authentication failed or timed out',
+    });
+    expect(agyAuthOutput).toMatchObject({ ok: false, errorKind: 'AUTH_ERROR' });
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-agy-maker-auth-'));
+    tempDirs.push(dir);
+    const worktreePath = path.join(dir, 'wt');
+    const emptyRoDir = path.join(dir, 'empty-ro');
+    const credentialHome = path.join(dir, 'cred-home');
+    await fs.mkdir(worktreePath, { recursive: true });
+    await fs.mkdir(credentialHome, { recursive: true });
+
+    let spawnCount = 0;
+    const baseCtx = {
+      plan: {
+        schema_version: 1 as const,
+        plan_id: 'plan-agy-auth',
+        version: 1,
+        repo_path: dir,
+        base_ref: 'main',
+        base_sha: 'a'.repeat(40),
+        constraints: [],
+        authorized_effects: [],
+        tasks: [],
+      },
+      task: {
+        id: '#1',
+        title: 'Test agy auth',
+        objective: 'Check immediate AUTH_ERROR',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/a.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'test', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 5,
+        max_idle_minutes: 2,
+        max_model_calls: 6,
+      },
+      runId: 'run_agy_auth',
+      attemptId: 'att_agy_auth',
+      attemptNumber: 1,
+      worktreePath,
+      artifactDir: path.join(dir, 'art'),
+      emptyRoDir,
+      baseSha: 'a'.repeat(40),
+      previousGateFeedback: null,
+      previousDecisionFeedback: null,
+      wallTimeoutMs: 30_000,
+      idleTimeoutMs: 15_000,
+      supervisor: {
+        run: async () => {
+          spawnCount += 1;
+          return {
+            exitReason: 'EXITED' as const,
+            exitCode: 1,
+            signal: null,
+            durationMs: 10,
+            stdoutPath: null,
+            stderrPath: null,
+            stdout: JSON.stringify({
+              status: 'ERROR',
+              error: 'authentication failed or timed out',
+            }),
+            stderr:
+              'Authentication required. Please visit the URL to log in:\nerror: authentication failed or timed out',
+            stdoutRedacted: JSON.stringify({
+              status: 'ERROR',
+              error: 'authentication failed or timed out',
+            }),
+            stderrRedacted:
+              'Authentication required. Please visit the URL to log in:\nerror: authentication failed or timed out',
+          };
+        },
+      } as never,
+      onSpawned: () => undefined,
+    };
+
+    // 1. No token files in credentialHome -> immediate AUTH_ERROR without spawning bwrap/agy
+    const agyMaker = new PooledMakerAdapter({ adapter: 'agy', credentialHome });
+    const missingTokenResult = await agyMaker.execute(baseCtx);
+    expect(missingTokenResult.outcome).toBe('AUTH_ERROR');
+    expect(missingTokenResult.summary).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login');
+    expect(spawnCount).toBe(0);
+
+    // 2. Token file present, CLI still reports authentication failed -> AUTH_ERROR preserved
+    const tokenDir = path.join(credentialHome, '.gemini', 'antigravity-cli');
+    await fs.mkdir(tokenDir, { recursive: true });
+    await fs.writeFile(path.join(tokenDir, 'antigravity-oauth-token'), 'dummy', { mode: 0o600 });
+    const runtimeAuthFailure = await agyMaker.execute(baseCtx);
+    expect(spawnCount).toBe(1);
+    expect(runtimeAuthFailure.outcome).toBe('AUTH_ERROR');
   });
 });

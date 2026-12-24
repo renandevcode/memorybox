@@ -11,6 +11,7 @@ import {
   type MakerInvocationResult,
   type QuotaAvailability,
 } from '@memorybox/orch-runtime';
+import { redactText } from '@memorybox/redaction';
 import { AgyCheckerAdapter } from './agy-checker-adapter.js';
 import { buildClaudeMakerPrompt } from './claude-maker-adapter.js';
 import { CodexCheckerAdapter, buildCodexCheckerArgv } from './codex-checker-adapter.js';
@@ -54,6 +55,25 @@ export class PooledMakerAdapter implements MakerExecutor {
     const prompt = buildClaudeMakerPrompt(ctx);
     const runtime = { reviewSource: ctx.worktreePath, access: 'maker' as const };
     const codex = this.agy === undefined;
+    const agyTokenFiles = this.agy !== undefined ? await this.agy.credentials() : undefined;
+    if (this.agy !== undefined && agyTokenFiles !== undefined && agyTokenFiles.length === 0) {
+      return {
+        outcome: 'AUTH_ERROR',
+        provider: this.provider,
+        model,
+        billingMode: this.billingMode,
+        exitCode: null,
+        signal: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: 0,
+        stdoutPath: null,
+        stderrPath: null,
+        summary:
+          'agy requires a dedicated file-backed login for isolated Maker sessions (run AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login)',
+      };
+    }
     const authPath = path.join(this.options.credentialHome ?? os.homedir(), '.codex', 'auth.json');
     const auth = codex
       ? await fs.lstat(authPath).catch((error: unknown) => {
@@ -81,7 +101,7 @@ export class PooledMakerAdapter implements MakerExecutor {
       skillGuidanceDir: ctx.skillGuidanceDir,
       ...(this.agy === undefined
         ? { codexRuntime: { ...runtime, credentialsFile: auth ? authPath : undefined } }
-        : { agyRuntime: { ...runtime, tokenFiles: await this.agy.credentials() } }),
+        : { agyRuntime: { ...runtime, tokenFiles: agyTokenFiles ?? [] } }),
       command: codex
         ? ['codex', ...buildCodexCheckerArgv(CHECKER_REVIEW_DIR, prompt, { model, maker: true })]
         : [
@@ -134,6 +154,16 @@ export class PooledMakerAdapter implements MakerExecutor {
             ...providerErrorMessages(this.options.adapter, result.stdoutRedacted),
           ].join('\n');
     const failure = classifyCheckerFailure(diagnostic);
+    if (failure === 'AUTH_ERROR') {
+      return {
+        ...base,
+        outcome: 'AUTH_ERROR',
+        summary: redactText(diagnostic.trim() || 'Provider authentication failed').redacted.slice(
+          0,
+          1000,
+        ),
+      };
+    }
     if (failure === 'QUOTA_EXHAUSTED' || failure === 'RATE_LIMIT') {
       return {
         ...base,

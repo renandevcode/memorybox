@@ -59,6 +59,12 @@ export function computeFailureFingerprint(
 ): ContentHash {
   const { redacted } = redactText(rawOutput);
   const normalized = redacted
+    .replace(
+      /https?:\/\/[^\s"'<>]*(?:\/oauth[^\s"'<>]*|[?&](?:code_challenge|state|nonce)=[^\s"'<>]*)/gi,
+      '<OAUTH_URL>',
+    )
+    .replace(/([?&](?:code_challenge|state|nonce)=)[^&\s"'<>]+/gi, '$1<REDACTED>')
+    .replace(/\b((?:code_challenge|state|nonce)\s*[=:]\s*)[^\s&,"'<>]+/gi, '$1<REDACTED>')
     .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<ISO_TS>')
     .replace(/\/tmp\/[A-Za-z0-9._/-]+/g, '<TMP_PATH>')
     .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/g, '<DURATION>')

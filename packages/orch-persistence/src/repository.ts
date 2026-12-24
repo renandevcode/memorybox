@@ -193,6 +193,7 @@ export interface ExecutionRecord {
   readonly stdout_path: string | null;
   readonly stderr_path: string | null;
   readonly summary: string | null;
+  readonly invocation_outcome?: string | null;
   readonly started_at: string;
   readonly finished_at: string | null;
 }

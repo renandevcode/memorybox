@@ -84,6 +84,8 @@ export {
 
 export {
   buildEffectiveDaemonPath,
+  checkAgyFileBackedAuth,
+  checkClaudeOAuthCredentials,
   checkMaskedBinarySymlinks,
   findExecutableOnPath,
   formatDoctorReportCli,

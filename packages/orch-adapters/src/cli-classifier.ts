@@ -47,7 +47,7 @@ export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
   const combined = input.trustedDiagnosticsOnly ? input.stderr : `${input.stdout}\n${input.stderr}`;
 
   if (
-    /401\s+Unauthorized|Missing bearer or basic authentication|Not logged in|invalid api key|authentication_error/i.test(
+    /401\s+Unauthorized|Missing bearer or basic authentication|Not logged in|invalid api key|authentication_error|authentication\s+required|authentication\s+failed(?:\s+or\s+timed\s+out)?|oauth\s+access\s+token\s+has\s+expired/i.test(
       combined,
     )
   ) {

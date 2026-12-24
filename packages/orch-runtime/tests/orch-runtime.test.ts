@@ -677,6 +677,10 @@ describe('@memorybox/orch-runtime primitives', () => {
         MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS,
       );
       expect(notifiedStates).toEqual([`${run1.run_id}:BLOCKED_ON_HUMAN`]);
+      expect(repo.getProviderHealth('claude-code')?.status).toBe('COOLDOWN');
+      expect(repo.getProviderHealth('claude-code')?.resume_at).not.toBeNull();
+      // Reset provider health before independent scenario #2 sharing this SQLite DB
+      repo.recordProviderSuccess('claude-code');
 
       // 2. Checker CLI_ERROR failover -> codex fails twice with identical CLI_ERROR, fails over to exogenous agy -> APPROVED!
       const lint2 = lintPlanSpec(makePlan('plan-checker-failover'));
@@ -1173,8 +1177,140 @@ describe('@memorybox/orch-runtime primitives', () => {
       expect(transCalls).toBe(3);
       expect(recordedSleeps).toEqual([10_000, 60_000]);
       expect(repo.getTaskRun(transRun.run_id)?.state).toBe('BLOCKED_ON_HUMAN');
+      expect(repo.getProviderHealth('claude-code')?.status).toBe('COOLDOWN');
+
+      // 7. 3 consecutive CLI_ERRORs with varying messages still fail fast at 3 calls and mark provider COOLDOWN
+      const varyingLint = lintPlanSpec({ ...basePlan, plan_id: 'plan-varying-cli-errors' });
+      const varyingRun = repo.importPlan(
+        varyingLint.plan!,
+        varyingLint.spec_hash!,
+        varyingLint.task_risks,
+      ).runs[0]!;
+      let varyingCalls = 0;
+      const varyingMaker: MakerExecutor = {
+        ...envErrorMaker,
+        provider: 'agy',
+        modelIdentity: {
+          adapter: 'agy',
+          model_provider: 'google',
+          model_id: 'gemini-4-neon-medium',
+          quota_pool_id: 'google:agy:varying',
+          identity_verified: true,
+        },
+        execute: async () => {
+          varyingCalls += 1;
+          return {
+            outcome: 'CLI_ERROR',
+            provider: 'agy',
+            billingMode: 'subscription',
+            exitCode: 1,
+            signal: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            durationMs: 5,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: `transient failure variant #${varyingCalls}`,
+          };
+        },
+      };
+      const varyingRunner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: orchHome,
+        maker: varyingMaker,
+        allowDirectIntegration: true,
+        sleep: async () => undefined,
+      });
+      await varyingRunner.runAll({ runId: varyingRun.run_id });
+      expect(varyingCalls).toBe(3);
+      expect(repo.getTaskRun(varyingRun.run_id)?.state).toBe('BLOCKED_ON_HUMAN');
+      expect(repo.getProviderHealth('agy')?.status).toBe('COOLDOWN');
+      expect(repo.getProviderHealth('agy')?.resume_at).not.toBeNull();
     } finally {
       handle.close();
     }
   }, 20_000);
+
+  it('probes agy file-backed auth and Claude OAuth expiry in orch doctor when configured in policy.json', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-doctor-auth-'));
+    tempDirs.push(dir);
+    const fakeHome = path.join(dir, 'home');
+    const orchHome = path.join(fakeHome, '.orchestrator');
+    const fakeBin = path.join(fakeHome, '.local', 'bin');
+    await fs.mkdir(orchHome, { recursive: true });
+    await fs.mkdir(fakeBin, { recursive: true });
+    for (const bin of ['codex', 'codex-code-mode-host', 'agy', 'claude']) {
+      await fs.writeFile(path.join(fakeBin, bin), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    }
+    await fs.writeFile(
+      path.join(orchHome, 'policy.json'),
+      JSON.stringify({
+        version: 2,
+        makers: [{ adapter: 'agy' }, { adapter: 'claude' }],
+        checkers: [{ adapter: 'claude' }, { adapter: 'agy' }],
+      }),
+      'utf8',
+    );
+
+    const fixedNow = Date.parse('2026-12-24T06:00:00.000Z');
+    // Missing agy token + expired Claude token -> both probes FAIL with actionable remediation
+    await fs.mkdir(path.join(fakeHome, '.claude'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.claude', '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          expiresAt: Date.parse('2026-12-23T00:00:00.000Z'),
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const failedReport = await runOrchDoctor({
+      homeDir: fakeHome,
+      orchestratorHome: orchHome,
+      pathEnv: fakeBin,
+      socketPath: path.join(dir, 'missing.sock'),
+      nowMs: fixedNow,
+      probeBwrap: () => ({ available: true, reason: null }),
+      execSyncProbe: () => ({ ok: true, stdout: 'v1.0.0', stderr: '' }),
+    });
+    expect(failedReport.ok).toBe(false);
+    const agyFail = failedReport.checks.find((c) => c.id === 'agy_auth');
+    const claudeFail = failedReport.checks.find((c) => c.id === 'claude_auth');
+    expect(agyFail?.status).toBe('fail');
+    expect(agyFail?.remediation).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login');
+    expect(claudeFail?.status).toBe('fail');
+    expect(claudeFail?.remediation).toContain('claude /login');
+
+    // Present private agy token + valid future Claude expiresAt -> both probes PASS
+    await fs.mkdir(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'token-data',
+      { mode: 0o600 },
+    );
+    await fs.writeFile(
+      path.join(fakeHome, '.claude', '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          expiresAt: Date.parse('2026-12-26T00:00:00.000Z'),
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const okReport = await runOrchDoctor({
+      homeDir: fakeHome,
+      orchestratorHome: orchHome,
+      pathEnv: fakeBin,
+      socketPath: path.join(dir, 'missing.sock'),
+      nowMs: fixedNow,
+      probeBwrap: () => ({ available: true, reason: null }),
+      execSyncProbe: () => ({ ok: true, stdout: 'v1.0.0', stderr: '' }),
+    });
+    expect(okReport.ok).toBe(true);
+    expect(okReport.checks.find((c) => c.id === 'agy_auth')?.status).toBe('pass');
+    expect(okReport.checks.find((c) => c.id === 'claude_auth')?.status).toBe('pass');
+  });
 });

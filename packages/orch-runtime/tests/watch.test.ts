@@ -364,4 +364,119 @@ describe('Phase 2.2-C — deterministic watch snapshot & PT-BR templates', () =>
       handle.close();
     }
   });
+
+  it('surfaces attempt counter (tentativa N/M) and explicit retry warning on Atual: and action_line after recent CLI_ERROR failures', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-watch-retries-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec({
+        ...makeFiveCardPlan('plan-retry-visibility'),
+        tasks: [makeFiveCardPlan().tasks[0]!],
+      });
+      const run = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+      const { lease } = repo.acquireLease({ runId: run.run_id, holderId: 'h-retry' });
+      repo.transitionTaskRun({
+        runId: run.run_id,
+        toState: 'PREPARING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'run.started',
+      });
+
+      for (let i = 1; i <= 2; i += 1) {
+        const att = repo.createAttempt({
+          runId: run.run_id,
+          role: 'maker',
+          expectedFencingToken: lease.fencing_token,
+        });
+        const exec = repo.recordExecutionSpawned({
+          attemptId: att.attempt_id,
+          runId: run.run_id,
+          provider: 'agy',
+          model: 'gemini-4-neon-medium',
+          modelIdentity: {
+            adapter: 'agy',
+            model_provider: 'google',
+            model_id: 'gemini-4-neon-medium',
+            quota_pool_id: 'google:agy:gemini',
+            identity_verified: true,
+          },
+          billingMode: 'subscription',
+          pid: null,
+          pgid: null,
+          procStartTime: null,
+        });
+        repo.recordExecutionFinished({
+          executionId: exec.execution_id,
+          status: 'INFRA_FAILURE',
+          exitCode: 1,
+          signal: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          durationMs: 1000,
+          stdoutPath: null,
+          stderrPath: null,
+          summary: 'CLI_ERROR failure',
+          outcome: 'CLI_ERROR',
+          repairCount: 0,
+          capacityWaitMs: 0,
+        });
+        repo.finishAttempt({
+          attemptId: att.attempt_id,
+          status: 'FAILED',
+          countedAgainstRepair: false,
+        });
+      }
+
+      const att3 = repo.createAttempt({
+        runId: run.run_id,
+        role: 'maker',
+        expectedFencingToken: lease.fencing_token,
+      });
+      repo.transitionTaskRun({
+        runId: run.run_id,
+        toState: 'EXECUTING',
+        expectedFencingToken: lease.fencing_token,
+        eventType: 'attempt.started',
+        updates: { model_calls_used: 3 },
+      });
+      repo.recordExecutionSpawned({
+        attemptId: att3.attempt_id,
+        runId: run.run_id,
+        provider: 'agy',
+        model: 'gemini-4-neon-medium',
+        modelIdentity: {
+          adapter: 'agy',
+          model_provider: 'google',
+          model_id: 'gemini-4-neon-medium',
+          quota_pool_id: 'google:agy:gemini',
+          identity_verified: true,
+        },
+        billingMode: 'subscription',
+        pid: null,
+        pgid: null,
+        procStartTime: null,
+      });
+
+      const snap = buildWatchSnapshot(repo, { planId: 'plan-retry-visibility' });
+      expect(snap.active_card).toMatchObject({
+        card_number: 1,
+        attempt_number: 3,
+        max_attempts: 6,
+        failed_attempts: 2,
+        last_error_kind: 'CLI_ERROR',
+        retrying_after_failure: true,
+      });
+      expect(snap.text).toContain('tentativa 3/6');
+      expect(snap.text).toContain('⚠ retry em andamento (2 falha(s): CLI_ERROR)');
+      expect(snap.action_line).toContain('em retry (CLI_ERROR)');
+      expect(snap.action_line).not.toContain('Você não precisa fazer nada.');
+      expect(snap.short_line).not.toContain('Você não precisa fazer nada.');
+    } finally {
+      handle.close();
+    }
+  });
 });

@@ -756,6 +756,32 @@ export class OrchestratorRunner {
     return count;
   }
 
+  private countConsecutiveMakerInfraFailures(runId: string): number {
+    const events = this.repo.listEvents(runId);
+    let lastResumeAt: string | null = null;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.event_type === 'run.resume_requested') {
+        lastResumeAt = events[i]!.created_at;
+        break;
+      }
+    }
+    const attempts = this.repo
+      .listAttempts(runId)
+      .filter(
+        (att) => att.role === 'maker' && (lastResumeAt === null || att.started_at >= lastResumeAt),
+      );
+    let count = 0;
+    for (let i = attempts.length - 1; i >= 0; i -= 1) {
+      const att = attempts[i]!;
+      if (att.status === 'FAILED' && att.counted_against_repair === 0) {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
   private readyRuns(planId?: string, runId?: string): TaskRunRecord[] {
     const runs =
       runId !== undefined
@@ -1849,15 +1875,35 @@ export class OrchestratorRunner {
         exitCode: makerResult.exitCode,
       });
 
-      this.repo.recordProviderFailure({
-        provider: makerResult.provider,
-        errorKind: makerResult.outcome,
-      });
       this.repo.finishAttempt({
         attemptId: attempt.attempt_id,
         status: 'FAILED',
         failureFingerprint: cliErrorFingerprint,
         countedAgainstRepair: false,
+      });
+
+      const consecutiveIdentical = this.countConsecutiveIdenticalMakerInfraFailures(
+        runId,
+        cliErrorFingerprint,
+      );
+      const consecutiveInfra = this.countConsecutiveMakerInfraFailures(runId);
+      const effectiveConsecutive = Math.max(consecutiveIdentical, consecutiveInfra);
+      const maxTransientAttempts = Math.min(
+        MAX_TRANSIENT_RETRY_ATTEMPTS,
+        MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS,
+      );
+      const failFastCooldownMs = Math.max(
+        1_000,
+        getTransientBackoffDelayMs(maxTransientAttempts - 1, this.transientBackoffMs),
+      );
+      const reachedFailFastThreshold =
+        classified.failureClass !== 'ENVIRONMENT_ERROR' &&
+        effectiveConsecutive >= maxTransientAttempts;
+
+      this.repo.recordProviderFailure({
+        provider: makerResult.provider,
+        errorKind: makerResult.outcome,
+        ...(reachedFailFastThreshold ? { cooldownMs: failFastCooldownMs } : {}),
       });
       this.repo.markRunRecovering(runId, `maker_${makerResult.outcome.toLowerCase()}`);
 
@@ -1908,23 +1954,11 @@ export class OrchestratorRunner {
 
       // 2. Transient network/CLI error: exponential backoff (10s, 1m, 5m, max 3 attempts)
       //    before eligible failover (preserving Checker exogeneity, SEC-006).
-      const consecutiveIdentical = this.countConsecutiveIdenticalMakerInfraFailures(
-        runId,
-        cliErrorFingerprint,
-      );
-      const maxTransientAttempts = Math.min(
-        MAX_TRANSIENT_RETRY_ATTEMPTS,
-        MAX_CONSECUTIVE_IDENTICAL_MAKER_CLI_ERRORS,
-      );
-      if (consecutiveIdentical >= maxTransientAttempts) {
-        const cooldownMs = getTransientBackoffDelayMs(
-          maxTransientAttempts - 1,
-          this.transientBackoffMs,
-        );
+      if (effectiveConsecutive >= maxTransientAttempts) {
         this.repo.recordProviderFailure({
           provider: 'quota-pool:' + maker.modelIdentity.quota_pool_id,
           errorKind: makerResult.outcome,
-          cooldownMs: Math.max(1_000, cooldownMs),
+          cooldownMs: failFastCooldownMs,
         });
         const hasEligibleAlternateMaker = this.eligibleMakers(currentAfter).some(
           (candidate) =>
@@ -1939,14 +1973,19 @@ export class OrchestratorRunner {
             eventPayload: {
               attempt_id: attempt.attempt_id,
               outcome: makerResult.outcome,
-              consecutive_failures: consecutiveIdentical,
+              consecutive_failures: effectiveConsecutive,
+              consecutive_identical_failures: consecutiveIdentical,
               failure_fingerprint: cliErrorFingerprint,
               cooled_down_pool: maker.modelIdentity.quota_pool_id,
-              backoff_ms: cooldownMs,
+              backoff_ms: failFastCooldownMs,
             },
           });
         }
 
+        const repeatedLabel =
+          consecutiveIdentical >= maxTransientAttempts
+            ? `Repeated identical ${makerResult.outcome} (${consecutiveIdentical} consecutive failures)`
+            : `Repeated ${makerResult.outcome} (${effectiveConsecutive} consecutive infra failures)`;
         return this.repo.transitionTaskRun({
           runId,
           toState: 'BLOCKED_ON_HUMAN',
@@ -1954,19 +1993,20 @@ export class OrchestratorRunner {
           eventPayload: {
             attempt_id: attempt.attempt_id,
             outcome: makerResult.outcome,
-            consecutive_failures: consecutiveIdentical,
+            consecutive_failures: effectiveConsecutive,
+            consecutive_identical_failures: consecutiveIdentical,
             failure_fingerprint: cliErrorFingerprint,
             summary: sanitizedSummary,
           },
           updates: {
             last_failure_fingerprint: cliErrorFingerprint,
-            blocked_reason: `Repeated identical ${makerResult.outcome} (${consecutiveIdentical} consecutive failures): ${sanitizedSummary}`,
+            blocked_reason: `${repeatedLabel}: ${sanitizedSummary}`,
           },
         });
       }
 
       const backoffMs = getTransientBackoffDelayMs(
-        Math.max(0, consecutiveIdentical - 1),
+        Math.max(0, effectiveConsecutive - 1),
         this.transientBackoffMs,
       );
       await this.sleepFn(backoffMs, input.signal);
@@ -1978,7 +2018,7 @@ export class OrchestratorRunner {
         eventPayload: {
           attempt_id: attempt.attempt_id,
           outcome: makerResult.outcome,
-          consecutive_failures: consecutiveIdentical,
+          consecutive_failures: effectiveConsecutive,
           backoff_ms: backoffMs,
           summary: sanitizedSummary,
         },

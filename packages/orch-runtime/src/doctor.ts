@@ -37,6 +37,7 @@ export interface RunOrchDoctorOptions {
   readonly socketPath?: string;
   readonly bwrapBinary?: string;
   readonly minFreeBytes?: number;
+  readonly nowMs?: number;
   readonly probeBwrap?: (bwrapBinary?: string) => BwrapProbeResult;
   /** Optional custom command runner for deterministic unit tests. */
   readonly execSyncProbe?: (
@@ -266,6 +267,166 @@ function checkDiskSpace(targetDir: string, minFreeBytes: number): DoctorCheckRes
   }
 }
 
+const AGY_TOKEN_FILENAMES = [
+  'antigravity-oauth-token',
+  'antigravity-oauth-token-unified',
+  'antigravity-oauth-token-unified-session',
+] as const;
+
+function readPolicyConfiguredAdapters(orchestratorHome: string): ReadonlySet<string> {
+  const adapters = new Set<string>();
+  const policyPath = path.join(orchestratorHome, 'policy.json');
+  try {
+    const rawText = fs.readFileSync(policyPath, 'utf8');
+    const parsed: unknown = JSON.parse(rawText);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return adapters;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const collect = (entry: unknown) => {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return;
+      const adapter = (entry as Record<string, unknown>)['adapter'];
+      if (typeof adapter === 'string' && adapter.trim().length > 0) {
+        adapters.add(adapter.trim().toLowerCase());
+      }
+    };
+    collect(obj['maker']);
+    if (Array.isArray(obj['makers'])) {
+      for (const item of obj['makers']) collect(item);
+    }
+    if (Array.isArray(obj['checkers'])) {
+      for (const item of obj['checkers']) collect(item);
+    }
+  } catch {
+    // Missing or unreadable policy.json — skip policy-gated auth probes
+  }
+  return adapters;
+}
+
+export function checkAgyFileBackedAuth(homeDir: string): DoctorCheckResult {
+  const tokenDir = path.join(homeDir, '.gemini', 'antigravity-cli');
+  const found: string[] = [];
+  const unsafePerms: string[] = [];
+  for (const name of AGY_TOKEN_FILENAMES) {
+    const candidate = path.join(tokenDir, name);
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (!stat.isFile()) continue;
+      if ((stat.mode & 0o077) !== 0) {
+        unsafePerms.push(name);
+      } else {
+        found.push(name);
+      }
+    } catch {
+      // ignore missing token file
+    }
+  }
+
+  if (unsafePerms.length > 0 && found.length === 0) {
+    return {
+      id: 'agy_auth',
+      status: 'fail',
+      message: `Credencial do agy em ${tokenDir} com permissões abertas (${unsafePerms.join(', ')}); o sandbox exige arquivo privado (0600).`,
+      remediation:
+        'Execute: chmod 600 ~/.gemini/antigravity-cli/antigravity-oauth-token* ou AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login',
+    };
+  }
+
+  if (found.length === 0) {
+    return {
+      id: 'agy_auth',
+      status: 'fail',
+      message: `Nenhum arquivo antigravity-oauth-token* encontrado em ${tokenDir} (obrigatório para executar agy dentro do bwrap).`,
+      remediation: 'Execute no host: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login',
+    };
+  }
+
+  return {
+    id: 'agy_auth',
+    status: 'pass',
+    message: `Credencial file-backed do agy pronta em ${tokenDir} (${found.join(', ')}).`,
+  };
+}
+
+function parseCredentialExpiryMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1_000_000_000_000 ? value * 1000 : value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function checkClaudeOAuthCredentials(
+  homeDir: string,
+  nowMs: number = Date.now(),
+): DoctorCheckResult {
+  const credPath = path.join(homeDir, '.claude', '.credentials.json');
+  if (!fs.existsSync(credPath)) {
+    return {
+      id: 'claude_auth',
+      status: 'fail',
+      message: `Credenciais OAuth do Claude ausentes em ${credPath}.`,
+      remediation: 'Execute no host: claude /login',
+    };
+  }
+  try {
+    const raw = fs.readFileSync(credPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {
+        id: 'claude_auth',
+        status: 'fail',
+        message: `Arquivo ${credPath} inválido (JSON não-objeto).`,
+        remediation: 'Execute no host: claude /login',
+      };
+    }
+    const oauth = (parsed as Record<string, unknown>)['claudeAiOauth'];
+    if (typeof oauth !== 'object' || oauth === null || Array.isArray(oauth)) {
+      return {
+        id: 'claude_auth',
+        status: 'fail',
+        message: `Seção claudeAiOauth ausente em ${credPath}.`,
+        remediation: 'Execute no host: claude /login',
+      };
+    }
+    const expiresAtMs = parseCredentialExpiryMs((oauth as Record<string, unknown>)['expiresAt']);
+    if (expiresAtMs === null) {
+      return {
+        id: 'claude_auth',
+        status: 'fail',
+        message: `Campo expiresAt ausente ou inválido em ${credPath}.`,
+        remediation: 'Execute no host: claude /login',
+      };
+    }
+    const expiresIso = new Date(expiresAtMs).toISOString();
+    if (expiresAtMs <= nowMs) {
+      return {
+        id: 'claude_auth',
+        status: 'fail',
+        message: `Token OAuth do Claude em ${credPath} está expirado (expirou em ${expiresIso}); dentro do bwrap somente-leitura não é possível renovar.`,
+        remediation: 'Execute no host: claude /login',
+      };
+    }
+    return {
+      id: 'claude_auth',
+      status: 'pass',
+      message: `Token OAuth do Claude em ${credPath} válido até ${expiresIso}.`,
+    };
+  } catch (err) {
+    return {
+      id: 'claude_auth',
+      status: 'fail',
+      message: redactText(
+        `Falha ao ler ${credPath}: ${err instanceof Error ? err.message : String(err)}`,
+      ).redacted,
+      remediation: 'Execute no host: claude /login',
+    };
+  }
+}
+
 /**
  * Mandatory host preflight (`orch doctor`, Fase 2.2-A):
  * Runs probes under the same user, effective daemon `PATH`, and real `bwrap` sandbox used by
@@ -458,6 +619,15 @@ export async function runOrchDoctor(options: RunOrchDoctorOptions = {}): Promise
   } finally {
     fs.rmSync(probeRoot, { recursive: true, force: true });
     fs.rmSync(emptyRoDir, { recursive: true, force: true });
+  }
+
+  // 5b. Policy-gated authentication probes (agy file-backed tokens & Claude OAuth expiry)
+  const policyAdapters = readPolicyConfiguredAdapters(orchestratorHome);
+  if (policyAdapters.has('agy')) {
+    checks.push(checkAgyFileBackedAuth(homeDir));
+  }
+  if (policyAdapters.has('claude')) {
+    checks.push(checkClaudeOAuthCredentials(homeDir, options.nowMs ?? Date.now()));
   }
 
   // 6. Memory Box UDS daemon.sock

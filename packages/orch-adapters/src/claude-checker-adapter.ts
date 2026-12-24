@@ -24,6 +24,31 @@ import type {
 
 export const DEFAULT_CLAUDE_CHECKER_MODEL = 'claude-sonnet-4-6';
 
+function extractStructuredClaudeAuthError(stdout: string): string | null {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const row = parsed as Record<string, unknown>;
+    if (row['is_error'] !== true) return null;
+    const apiStatus = row['api_error_status'];
+    const apiType = row['api_error_type'];
+    const result = typeof row['result'] === 'string' ? row['result'].trim() : '';
+    const isAuthError =
+      apiStatus === 401 ||
+      apiType === 'authentication_error' ||
+      /\b401\b.*(?:auth|oauth|token)|authentication_error|oauth\s+access\s+token\s+has\s+expired|failed to authenticate/i.test(
+        result,
+      );
+    if (!isAuthError) return null;
+    return redactText(result || 'Claude Checker reported authentication failure (HTTP 401)')
+      .redacted;
+  } catch {
+    return null;
+  }
+}
+
 export interface ClaudeCheckerAdapterOptions {
   readonly claudeBinary?: string;
   readonly bwrapBinary?: string;
@@ -201,6 +226,27 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
         stderrPath: supervised.stderrPath,
         summary: `Claude Checker reported ${operationalFailure}`,
       };
+    }
+
+    if (supervised.exitCode !== 0 && supervised.stderr.trim().length === 0) {
+      const structuredAuthError = extractStructuredClaudeAuthError(supervised.stdout);
+      if (structuredAuthError !== null) {
+        return {
+          outcome: 'AUTH_ERROR',
+          provider: this.provider,
+          model: this.model,
+          billingMode: this.billingMode,
+          exitCode: supervised.exitCode,
+          signal: supervised.signal,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          durationMs: supervised.durationMs,
+          stdoutPath: supervised.stdoutPath,
+          stderrPath: supervised.stderrPath,
+          summary: structuredAuthError,
+        };
+      }
     }
 
     const classified = classifyCliOutput({

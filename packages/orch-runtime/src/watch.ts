@@ -45,6 +45,11 @@ export interface WatchActiveCardSummary {
   readonly stage_elapsed_seconds: number;
   readonly last_signal_seconds_ago: number;
   readonly stale_warning: boolean;
+  readonly attempt_number: number;
+  readonly max_attempts: number;
+  readonly failed_attempts: number;
+  readonly last_error_kind: string | null;
+  readonly retrying_after_failure: boolean;
 }
 
 export interface WatchSnapshot {
@@ -271,11 +276,76 @@ function computeRunSignalAndStage(
   readonly stageElapsedSeconds: number;
   readonly lastSignalSecondsAgo: number;
   readonly latestExecution: ExecutionRecord | null;
+  readonly attemptNumber: number;
+  readonly maxAttempts: number;
+  readonly failedAttempts: number;
+  readonly lastErrorKind: string | null;
+  readonly retryingAfterFailure: boolean;
 } {
   const lease = repo.getLease(run.run_id);
   const events = repo.listEvents(run.run_id);
   const executions = repo.listExecutions(run.run_id);
+  const attempts = repo.listAttempts(run.run_id);
   const gateRuns = repo.listGateRuns(run.run_id);
+  const task = repo.getTask(run.plan_id, run.task_id);
+
+  let lastResumeAt: string | null = null;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i]?.event_type === 'run.resume_requested') {
+      lastResumeAt = events[i]!.created_at;
+      break;
+    }
+  }
+  const recentAttempts = attempts.filter(
+    (att) => lastResumeAt === null || att.started_at >= lastResumeAt,
+  );
+  const recentExecutions = executions.filter(
+    (exec) => lastResumeAt === null || exec.started_at >= lastResumeAt,
+  );
+  const recentEvents = events.filter(
+    (ev) => lastResumeAt === null || ev.created_at >= lastResumeAt,
+  );
+  const attemptNumber = Math.max(recentAttempts.at(-1)?.attempt_number ?? 0, run.model_calls_used);
+  const maxAttempts = task?.max_model_calls ?? 12;
+  const failedAttempts = recentAttempts.filter((att) => att.status === 'FAILED').length;
+  const lastFailedExec = [...recentExecutions]
+    .reverse()
+    .find(
+      (exec) =>
+        exec.status === 'INFRA_FAILURE' ||
+        exec.status === 'TIMED_OUT' ||
+        (typeof exec.invocation_outcome === 'string' &&
+          [
+            'CLI_ERROR',
+            'INFRA_FAILURE',
+            'AUTH_ERROR',
+            'INVALID_FLAG',
+            'TIMEOUT_IDLE',
+            'TIMEOUT_WALL',
+            'QUOTA_EXHAUSTED',
+          ].includes(exec.invocation_outcome)),
+    );
+  const lastErrorKind =
+    lastFailedExec?.invocation_outcome ??
+    (lastFailedExec?.status === 'TIMED_OUT'
+      ? 'TIMEOUT'
+      : lastFailedExec?.status === 'INFRA_FAILURE'
+        ? 'INFRA_FAILURE'
+        : null);
+  const hasRecentInfraRetryEvent = recentEvents.some(
+    (ev) =>
+      ev.event_type === 'attempt.infra_requeued' ||
+      ev.event_type === 'attempt.maker_cli_error_failover',
+  );
+  const isRetryingState =
+    run.state === 'EXECUTING' ||
+    run.state === 'PREPARING' ||
+    run.state === 'CLAIMED' ||
+    run.state === 'RETRY_QUEUED' ||
+    run.state === 'RECOVERING' ||
+    run.state === 'GATE_RUNNING' ||
+    run.state === 'REVIEWING';
+  const retryingAfterFailure = isRetryingState && (failedAttempts > 0 || hasRecentInfraRetryEvent);
 
   const signalTimestamps: number[] = [];
   const parseTs = (iso: string | null | undefined): number | null => {
@@ -329,6 +399,11 @@ function computeRunSignalAndStage(
     stageElapsedSeconds,
     lastSignalSecondsAgo,
     latestExecution: latestExec,
+    attemptNumber,
+    maxAttempts,
+    failedAttempts,
+    lastErrorKind,
+    retryingAfterFailure,
   };
 }
 
@@ -518,11 +593,16 @@ export function buildWatchSnapshot(
   let activeCard: WatchActiveCardSummary | null = null;
   if (focusEntry !== null && focusEntry.run_id !== null) {
     const run = runByTask.get(focusEntry.task_id)!;
-    const { stageElapsedSeconds, lastSignalSecondsAgo, latestExecution } = computeRunSignalAndStage(
-      repo,
-      run,
-      nowMs,
-    );
+    const {
+      stageElapsedSeconds,
+      lastSignalSecondsAgo,
+      latestExecution,
+      attemptNumber,
+      maxAttempts,
+      failedAttempts,
+      lastErrorKind,
+      retryingAfterFailure,
+    } = computeRunSignalAndStage(repo, run, nowMs);
     const role: 'maker' | 'checker' | 'gate' | null =
       run.state === 'REVIEWING'
         ? 'checker'
@@ -560,6 +640,11 @@ export function buildWatchSnapshot(
       stage_elapsed_seconds: stageElapsedSeconds,
       last_signal_seconds_ago: lastSignalSecondsAgo,
       stale_warning: isActivelyWorking && lastSignalSecondsAgo >= staleThresholdSeconds,
+      attempt_number: attemptNumber,
+      max_attempts: maxAttempts,
+      failed_attempts: failedAttempts,
+      last_error_kind: lastErrorKind,
+      retrying_after_failure: retryingAfterFailure,
     };
   }
 
@@ -642,6 +727,13 @@ export function buildWatchSnapshot(
     } else {
       actionLine = 'Concluído! Você não precisa fazer nada.';
     }
+  } else if (activeCard?.retrying_after_failure) {
+    const errTag = activeCard.last_error_kind ? ` (${activeCard.last_error_kind})` : '';
+    const attemptInfo =
+      activeCard.attempt_number > 0
+        ? `, tentativa ${activeCard.attempt_number}/${activeCard.max_attempts}`
+        : '';
+    actionLine = `Atenção: card #${activeCard.card_number} em retry${errTag} — ${activeCard.failed_attempts} falha(s) recente(s)${attemptInfo}.`;
   } else {
     actionLine = 'Você não precisa fazer nada.';
   }
@@ -652,9 +744,16 @@ export function buildWatchSnapshot(
   const lines: string[] = [header, progressInfo.bar];
 
   if (activeCard !== null) {
+    const attemptTag =
+      activeCard.attempt_number > 0
+        ? ` · tentativa ${activeCard.attempt_number}/${activeCard.max_attempts}`
+        : '';
+    const retryTag = activeCard.retrying_after_failure
+      ? ` · ⚠ retry em andamento (${activeCard.failed_attempts} falha(s)${activeCard.last_error_kind ? `: ${activeCard.last_error_kind}` : ''})`
+      : '';
     const staleTag = activeCard.stale_warning ? ' ⚠ sem sinal recente' : '';
     lines.push(
-      `Atual: ▶ #${activeCard.card_number} ${activeCard.title} (${activeCard.human_status}) · ${activeCard.actor_label} · etapa há ${formatSecondsShort(activeCard.stage_elapsed_seconds)} · último sinal há ${formatSecondsShort(activeCard.last_signal_seconds_ago)}${staleTag}`,
+      `Atual: ▶ #${activeCard.card_number} ${activeCard.title} (${activeCard.human_status}) · ${activeCard.actor_label}${attemptTag}${retryTag} · etapa há ${formatSecondsShort(activeCard.stage_elapsed_seconds)} · último sinal há ${formatSecondsShort(activeCard.last_signal_seconds_ago)}${staleTag}`,
     );
   } else if (allFinished && prUrl) {
     lines.push(`PR: ${redactText(prUrl).redacted}`);

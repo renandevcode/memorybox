@@ -550,4 +550,34 @@ gates:
     expect(independent[0]).toMatchObject({ branch_name: 'orch/p1', card_numbers: [1, 2] });
     expect(independent[1]).toMatchObject({ branch_name: 'orch/p1-g2', card_numbers: [3] });
   });
+
+  it('normalizes volatile OAuth URLs and code_challenge/state/nonce params in computeFailureFingerprint', () => {
+    const out1 = [
+      'Authentication required. Please visit the URL to log in:',
+      '  https://accounts.google.com/o/oauth2/auth?access_type=offline&code_challenge=tjV91RkRVNvT6nWYyqYSTwwElG9GNMZk3Npz7ddvXIE&code_challenge_method=S256&state=6zJxJwn4YHOuosGhJOZ5XA&nonce=aaa111',
+      'Error: authentication timed out.',
+    ].join('\n');
+    const out2 = [
+      'Authentication required. Please visit the URL to log in:',
+      '  https://accounts.google.com/o/oauth2/auth?access_type=offline&code_challenge=ByxR58szMdbo55rscZAkP7w-XmbU3QM12YnV30PbfGk&code_challenge_method=S256&state=mz71agnw-ugSezwqaOkJQA&nonce=zzz999',
+      'Error: authentication timed out.',
+    ].join('\n');
+
+    expect(computeFailureFingerprint('maker:agy:CLI_ERROR', 1, out1)).toBe(
+      computeFailureFingerprint('maker:agy:CLI_ERROR', 1, out2),
+    );
+    expect(
+      computeFailureFingerprint(
+        'maker:agy:CLI_ERROR',
+        1,
+        'oauth failed code_challenge=abc123 state=def456 nonce=ghi789',
+      ),
+    ).toBe(
+      computeFailureFingerprint(
+        'maker:agy:CLI_ERROR',
+        1,
+        'oauth failed code_challenge=xyz987 state=uvw654 nonce=rst321',
+      ),
+    );
+  });
 });
