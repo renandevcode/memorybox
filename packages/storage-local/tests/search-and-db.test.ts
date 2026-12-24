@@ -620,4 +620,285 @@ describe('LocalDatabase PRAGMAs, schema & FTS5 search', () => {
       expect(latest.value?.id).toBe(agyPacket.id);
     }
   });
+
+  it('guarantees FTS5/BM25 statistical non-interference across tenants, forbidden scopes, revoked lifecycles, and expired records', async () => {
+    const db = await openTempDb();
+    const asOf = '2026-12-24T12:00:00.000Z';
+
+    // Seed authorized corpus for tenant A / repo-a (Stage 1 exact AND & Stage 2 relaxed OR)
+    const authDoc1 = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      title: 'Pagamento boleto webhook idempotencia',
+      summary: 'Garantir idempotencia em webhooks de pagamento.',
+      body_md: 'Processar eventos de pagamento com chave idempotente no banco.',
+      updated_at: '2026-12-20T10:00:00.000Z',
+    });
+    const authDoc2 = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      title: 'Conciliacao diaria de pagamento',
+      summary: 'Relatorio noturno de boleto e liquidacao.',
+      body_md: 'Verifica divergencias de boleto sem repetir cobrancas.',
+      updated_at: '2026-12-20T11:00:00.000Z',
+    });
+    const authDoc3 = makeItem({
+      scope: 'project',
+      tenant_id: 'ten_a',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      title: 'Politica de retry para fila',
+      summary: 'Backoff exponencial para envio de emails.',
+      body_md: 'Sem relacao direta com cobrancas bancarias.',
+      updated_at: '2026-12-20T12:00:00.000Z',
+    });
+
+    for (const item of [authDoc1, authDoc2, authDoc3]) {
+      expect(db.upsertMemoryItem(item).ok).toBe(true);
+    }
+
+    const stage1Query = {
+      query: 'pagamento boleto',
+      scopes: ['project'] as const,
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      asOf,
+    };
+    const stage2Query = {
+      query: 'pagamentos boletos webhooks inexistente',
+      scopes: ['project'] as const,
+      tenantId: 'ten_a',
+      projectId: 'repo-a',
+      asOf,
+    };
+
+    const baselineStage1 = db.searchMemoryCardsWithScores(stage1Query);
+    const baselineStage2 = db.searchMemoryCardsWithScores(stage2Query);
+    expect(baselineStage1.ok && baselineStage2.ok).toBe(true);
+    if (!baselineStage1.ok || !baselineStage2.ok) return;
+    expect(baselineStage1.value.length).toBe(2);
+    expect(baselineStage2.value.length).toBe(2);
+    expect(baselineStage1.value.every((r) => r.score > 0)).toBe(true);
+    expect(baselineStage2.value.every((r) => r.score > 0)).toBe(true);
+
+    // 1. Insert massive adversarial noise in OTHER tenant (ten_b), FORBIDDEN scopes (personal, org),
+    //    OTHER project (repo-b), INACTIVE lifecycles, and EXPIRED active records (valid_to <= asOf).
+    const tenantBIds: string[] = [];
+    const inactiveStates: Lifecycle[] = [
+      'proposed',
+      'superseded',
+      'expired',
+      'contested',
+      'rejected',
+    ];
+
+    for (let i = 0; i < 20; i += 1) {
+      const otherTenantItem = makeItem({
+        scope: 'project',
+        tenant_id: 'ten_b',
+        project_id: 'repo-a',
+        lifecycle: 'active',
+        title: `Pagamento pagamento boleto boleto #${String(i)}`,
+        summary: 'Pagamento boleto webhook pagamento boleto '.repeat(4).trim(),
+        body_md: 'Corpo extremamente longo '.repeat(25) + 'pagamento boleto webhook',
+      });
+      tenantBIds.push(otherTenantItem.id);
+      expect(db.upsertMemoryItem(otherTenantItem).ok).toBe(true);
+
+      const personalItem = makeItem({
+        scope: 'personal',
+        tenant_id: null,
+        project_id: 'repo-a',
+        lifecycle: 'active',
+        title: `Nota pessoal pagamento boleto #${String(i)}`,
+        summary: 'Anotacao pessoal sobre pagamento boleto webhook',
+        body_md: 'Texto pessoal que nao pode alterar IDF do escopo project.',
+      });
+      expect(db.upsertMemoryItem(personalItem).ok).toBe(true);
+
+      const orgItem = makeItem({
+        scope: 'org',
+        tenant_id: 'ten_a',
+        project_id: null,
+        lifecycle: 'active',
+        title: `Org pagamento boleto #${String(i)}`,
+        summary: 'Documento de org fora do escopo autorizado da busca.',
+        body_md: 'Pagamento boleto webhook org',
+      });
+      expect(db.upsertMemoryItem(orgItem).ok).toBe(true);
+
+      const inactiveItem = makeItem({
+        scope: 'project',
+        tenant_id: 'ten_a',
+        project_id: 'repo-a',
+        lifecycle: inactiveStates[i % inactiveStates.length]!,
+        origin: 'agent',
+        title: `Inativo pagamento boleto #${String(i)}`,
+        summary: 'Registro revogado ou pendente na mesma fronteira.',
+        body_md: 'Pagamento boleto webhook inativo.',
+      });
+      expect(db.upsertMemoryItem(inactiveItem).ok).toBe(true);
+
+      const expiredActiveItem = makeItem({
+        scope: 'project',
+        tenant_id: 'ten_a',
+        project_id: 'repo-a',
+        lifecycle: 'active',
+        valid_from: '2026-01-01T00:00:00.000Z',
+        valid_to: '2026-12-01T00:00:00.000Z',
+        title: `Expirado pagamento boleto #${String(i)}`,
+        summary: 'Registro expirado por valid_to <= asOf.',
+        body_md: 'Pagamento boleto webhook expirado.',
+      });
+      expect(db.upsertMemoryItem(expiredActiveItem).ok).toBe(true);
+    }
+
+    const afterInsertStage1 = db.searchMemoryCardsWithScores(stage1Query);
+    const afterInsertStage2 = db.searchMemoryCardsWithScores(stage2Query);
+    expect(afterInsertStage1.ok && afterInsertStage2.ok).toBe(true);
+    if (!afterInsertStage1.ok || !afterInsertStage2.ok) return;
+    expect(afterInsertStage1.value).toEqual(baselineStage1.value);
+    expect(afterInsertStage2.value).toEqual(baselineStage2.value);
+
+    // 2. Mutate documents in forbidden tenant (ten_b) -> authorized results, order, and scores stay identical
+    const mutatedOtherTenant = makeItem({
+      id: tenantBIds[0]!,
+      scope: 'project',
+      tenant_id: 'ten_b',
+      project_id: 'repo-a',
+      lifecycle: 'active',
+      title: 'Mutated ten_b pagamento '.repeat(6).trim(),
+      summary: 'Updated ten_b document',
+      body_md: 'Completely different document length '.repeat(50),
+      version: 2,
+    });
+    expect(db.upsertMemoryItem(mutatedOtherTenant).ok).toBe(true);
+
+    const afterMutateStage1 = db.searchMemoryCardsWithScores(stage1Query);
+    const afterMutateStage2 = db.searchMemoryCardsWithScores(stage2Query);
+    expect(afterMutateStage1.ok && afterMutateStage2.ok).toBe(true);
+    if (!afterMutateStage1.ok || !afterMutateStage2.ok) return;
+    expect(afterMutateStage1.value).toEqual(baselineStage1.value);
+    expect(afterMutateStage2.value).toEqual(baselineStage2.value);
+
+    // 3. Revoke & purge tenant B -> authorized results, order, and scores stay identical
+    const purgeRes = db.purgeTenantRecords('ten_b');
+    expect(purgeRes.ok).toBe(true);
+
+    const afterRevokeStage1 = db.searchMemoryCardsWithScores(stage1Query);
+    const afterRevokeStage2 = db.searchMemoryCardsWithScores(stage2Query);
+    expect(afterRevokeStage1.ok && afterRevokeStage2.ok).toBe(true);
+    if (!afterRevokeStage1.ok || !afterRevokeStage2.ok) return;
+    expect(afterRevokeStage1.value).toEqual(baselineStage1.value);
+    expect(afterRevokeStage2.value).toEqual(baselineStage2.value);
+  });
+
+  it('migrates legacy memory_items without fts_doc_tokens cleanly and computes isolated BM25 scores', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'mb-legacy-fts-tokens-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'index.sqlite');
+
+    const require = createRequire(import.meta.url);
+    const DatabaseConstructor = require('better-sqlite3') as typeof BetterSqlite3;
+    const rawDb = new DatabaseConstructor(dbPath);
+    const legacyItem = makeItem({
+      scope: 'personal',
+      tenant_id: null,
+      project_id: 'repo-legacy',
+      title: 'Migracao limpa de indice FTS5',
+      summary: 'Banco legado sem coluna fts_doc_tokens.',
+      body_md: 'Deve preencher fts_doc_tokens automaticamente na abertura.',
+    });
+    rawDb.exec(`
+      CREATE TABLE memory_items (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT,
+        project_id TEXT,
+        scope TEXT NOT NULL CHECK (scope IN ('personal', 'project', 'org')),
+        epistemic_type TEXT NOT NULL CHECK (epistemic_type IN ('observation', 'proposal', 'decision', 'constraint', 'gotcha')),
+        lifecycle TEXT NOT NULL CHECK (lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
+        origin TEXT NOT NULL CHECK (origin IN ('human', 'agent')),
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        body_md TEXT NOT NULL,
+        valid_from TEXT NOT NULL,
+        valid_to TEXT,
+        replaces_id TEXT,
+        related_paths_json TEXT NOT NULL DEFAULT '[]',
+        commit_sha TEXT,
+        provenance_json TEXT NOT NULL,
+        file_path TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        content_hash TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE memory_items_fts USING fts5(
+        id UNINDEXED,
+        title,
+        summary,
+        body_md,
+        related_paths_json,
+        content='memory_items',
+        content_rowid='rowid',
+        tokenize='unicode61 remove_diacritics 2'
+      );
+      CREATE TRIGGER memory_items_ai AFTER INSERT ON memory_items BEGIN
+        INSERT INTO memory_items_fts(rowid, id, title, summary, body_md, related_paths_json)
+        VALUES (new.rowid, new.id, new.title, new.summary, new.body_md, new.related_paths_json);
+      END;
+    `);
+    rawDb
+      .prepare(
+        `INSERT INTO memory_items (
+          id, tenant_id, project_id, scope, epistemic_type, lifecycle, origin,
+          title, summary, body_md, valid_from, valid_to, replaces_id,
+          related_paths_json, commit_sha, provenance_json, file_path,
+          version, content_hash, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        legacyItem.id,
+        legacyItem.tenant_id,
+        legacyItem.project_id,
+        legacyItem.scope,
+        legacyItem.epistemic_type,
+        legacyItem.lifecycle,
+        legacyItem.origin,
+        legacyItem.title,
+        legacyItem.summary,
+        legacyItem.body_md,
+        legacyItem.valid_from,
+        legacyItem.valid_to,
+        legacyItem.replaces_id,
+        JSON.stringify(legacyItem.related_paths),
+        legacyItem.commit_sha,
+        JSON.stringify(legacyItem.provenance),
+        null,
+        legacyItem.version,
+        legacyItem.content_hash,
+        legacyItem.updated_at,
+      );
+    rawDb.close();
+
+    const opened = LocalDatabase.open(dbPath);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    openDbs.push(opened.value);
+
+    expect(opened.value.getTableColumns('memory_items')).toContain('fts_doc_tokens');
+    const searchRes = opened.value.searchMemoryCardsWithScores({
+      query: 'migracao indice FTS5',
+      scopes: ['personal'],
+      projectId: 'repo-legacy',
+    });
+    expect(searchRes.ok).toBe(true);
+    if (!searchRes.ok) return;
+    expect(searchRes.value).toHaveLength(1);
+    expect(searchRes.value[0]?.card.id).toBe(legacyItem.id);
+    expect(searchRes.value[0]?.score).toBeGreaterThan(0);
+  });
 });

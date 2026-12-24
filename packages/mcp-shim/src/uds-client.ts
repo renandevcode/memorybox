@@ -3,6 +3,8 @@ import {
   ContextBootstrapOutputSchema,
   DaemonHealthOutputSchema,
   DaemonResponseSchema,
+  McpContextCompileOutputSchema,
+  McpSkillsResolveOutputSchema,
   MemoryGetOutputSchema,
   MemoryHandoffOutputSchema,
   MemoryProposeOutputSchema,
@@ -15,6 +17,10 @@ import {
   type DaemonHealthOutput,
   type DaemonMethod,
   type DaemonRequest,
+  type McpContextCompileInput,
+  type McpContextCompileOutput,
+  type McpSkillsResolveInput,
+  type McpSkillsResolveOutput,
   type MemoryGetInput,
   type MemoryGetOutput,
   type MemoryHandoffInput,
@@ -70,6 +76,18 @@ export class DaemonUdsClient {
 
   public memoryHandoff(input: MemoryHandoffInput): Promise<Result<MemoryHandoffOutput, ShimError>> {
     return this.call('memory_handoff', input, MemoryHandoffOutputSchema);
+  }
+
+  public contextCompile(
+    input: McpContextCompileInput,
+  ): Promise<Result<McpContextCompileOutput, ShimError>> {
+    return this.call('context_compile', input, McpContextCompileOutputSchema);
+  }
+
+  public skillsResolve(
+    input: McpSkillsResolveInput,
+  ): Promise<Result<McpSkillsResolveOutput, ShimError>> {
+    return this.call('skills_resolve', input, McpSkillsResolveOutputSchema);
   }
 
   public call<T>(

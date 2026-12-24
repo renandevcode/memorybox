@@ -15,6 +15,7 @@ import {
   type HandoffPacket,
   type HandoffSummary,
   type MemoryCard,
+  type MemoryItem,
   type MemoryReceipt,
   type Result,
   type Scope,
@@ -22,6 +23,7 @@ import {
   type TeamNotificationCard,
   type WorkCheckpointSummary,
 } from '@memorybox/core';
+import { redactText } from '@memorybox/redaction';
 import type {
   BootstrapActiveCard,
   InvalidatedLifecycle,
@@ -57,6 +59,114 @@ export const DEFAULT_BOOTSTRAP_SECTION_BUDGETS: BootstrapSectionBudgets = {
 
 const MAX_BOOTSTRAP_CARDS_QUERY = 200;
 const MAX_PRIOR_RECEIPTS_LOOKBACK = 20;
+
+export const COMPACT_CARD_MAX_TOKENS = 45;
+const COMPACT_CARD_MAX_BYTES = 154;
+const COMPACT_CARD_MAX_ANCHOR_BYTES = 24;
+
+export type CompactCardSource = Pick<MemoryItem, 'id' | 'title' | 'summary'> & {
+  readonly anchor?: string | null;
+  readonly related_paths?: readonly string[];
+};
+
+function truncateUtf8Bytes(raw: string, maxBytes: number): string {
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  if (maxBytes <= 0 || normalized.length === 0) {
+    return '';
+  }
+  if (Buffer.byteLength(normalized, 'utf8') <= maxBytes) {
+    return normalized;
+  }
+  const ellipsis = '…';
+  const ellipsisBytes = Buffer.byteLength(ellipsis, 'utf8');
+  if (maxBytes <= ellipsisBytes) {
+    return '';
+  }
+  const targetBytes = maxBytes - ellipsisBytes;
+  let acc = '';
+  let usedBytes = 0;
+  for (const ch of normalized) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (usedBytes + chBytes > targetBytes) {
+      break;
+    }
+    acc += ch;
+    usedBytes += chBytes;
+  }
+  return `${acc.trimEnd()}${ellipsis}`;
+}
+
+function formatShortAnchor(item: CompactCardSource): string | null {
+  const rawAnchor =
+    item.anchor !== undefined && item.anchor !== null && item.anchor.trim().length > 0
+      ? item.anchor.trim()
+      : undefined;
+  if (rawAnchor !== undefined) {
+    const safe = redactText(rawAnchor).redacted.trim();
+    const clamped = truncateUtf8Bytes(safe, COMPACT_CARD_MAX_ANCHOR_BYTES);
+    return clamped.length > 0 ? clamped : null;
+  }
+
+  const firstPath = item.related_paths?.find((p) => p.trim().length > 0)?.trim();
+  if (firstPath === undefined) {
+    return null;
+  }
+  const normalizedPath = firstPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const segments = normalizedPath.split('/').filter((s) => s.length > 0);
+  const candidate =
+    segments.length >= 2
+      ? `${segments[segments.length - 2]}/${segments[segments.length - 1]}`
+      : (segments[0] ?? normalizedPath);
+  const safe = redactText(candidate).redacted.trim();
+  const clamped = truncateUtf8Bytes(safe, COMPACT_CARD_MAX_ANCHOR_BYTES);
+  return clamped.length > 0 ? clamped : null;
+}
+
+/**
+ * Formats a memory item into the compact LLM briefing card format (`<= 45` tokens/card):
+ * `- [id] title — summary/action (short-anchor)`
+ *
+ * Strips verbose provenance (`author_id`, `source_ref`, `session_id`, `valid_from`, body dumps)
+ * from LLM-facing text; full provenance remains in `memory_receipts` and SQLite audit tables.
+ */
+export function formatCompactBriefingCard(item: CompactCardSource): string {
+  const safeTitle = redactText(item.title).redacted.replace(/\s+/g, ' ').trim();
+  const safeSummary = redactText(item.summary).redacted.replace(/\s+/g, ' ').trim();
+  const shortAnchor = formatShortAnchor(item);
+
+  const prefix = `- [${item.id}] `;
+  const separator = ' — ';
+  const anchorSuffix = shortAnchor !== null ? ` (${shortAnchor})` : '';
+
+  const fixedBytes =
+    Buffer.byteLength(prefix, 'utf8') +
+    Buffer.byteLength(separator, 'utf8') +
+    Buffer.byteLength(anchorSuffix, 'utf8');
+  const contentBudget = Math.max(24, COMPACT_CARD_MAX_BYTES - fixedBytes);
+  const maxTitleBytes = Math.min(48, Math.floor(contentBudget * 0.45));
+  const compactTitle = truncateUtf8Bytes(safeTitle, maxTitleBytes);
+  const remainingSummaryBytes = Math.max(
+    12,
+    contentBudget - Buffer.byteLength(compactTitle, 'utf8'),
+  );
+  const compactSummary = truncateUtf8Bytes(safeSummary, remainingSummaryBytes);
+
+  if (compactSummary.length === 0) {
+    return `${prefix}${compactTitle}${anchorSuffix}`;
+  }
+  return `${prefix}${compactTitle}${separator}${compactSummary}${anchorSuffix}`;
+}
+
+/**
+ * Renders bootstrap delta cards into lean LLM-ready Markdown lines (`<= 45` tokens/card),
+ * keeping full provenance exclusively in `MemoryReceipt` and audit storage.
+ */
+export function renderCompactBootstrapBriefing(output: ContextBootstrapOutput): string {
+  if (output.delta_items.length === 0) {
+    return '';
+  }
+  return output.delta_items.map((card) => formatCompactBriefingCard(card)).join('\n');
+}
 
 export interface PendingNotificationsContext {
   readonly session: SessionRecord;

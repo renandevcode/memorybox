@@ -1,5 +1,7 @@
 import {
   ContextBootstrapInputSchema,
+  McpContextCompileInputSchema,
+  McpSkillsResolveInputSchema,
   MemoryGetInputSchema,
   MemoryHandoffInputSchema,
   MemoryProposeInputSchema,
@@ -104,6 +106,26 @@ export function createMcpShimServer(options: McpShimServerOptions): McpServer {
     MemoryHandoffInputSchema.shape,
     async (args) => {
       const result = await client.memoryHandoff(args);
+      return toMcpToolResult(result);
+    },
+  );
+
+  server.tool(
+    'context_compile',
+    'Compile task-oriented surgical context (applicable policies, anchored decisions, and code.db snippets) with strict session ACL enforcement and explicit abstention when nothing applies.',
+    McpContextCompileInputSchema.shape,
+    async (args) => {
+      const result = await client.contextCompile(args);
+      return toMcpToolResult(result);
+    },
+  );
+
+  server.tool(
+    'skills_resolve',
+    'Discover verified Skill Packs progressively (mode="catalog" returns name/description/scope/version only) or load full verified content for a selected skill (mode="full").',
+    McpSkillsResolveInputSchema.shape,
+    async (args) => {
+      const result = await client.skillsResolve(args);
       return toMcpToolResult(result);
     },
   );

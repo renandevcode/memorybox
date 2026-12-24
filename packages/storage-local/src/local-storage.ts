@@ -48,6 +48,7 @@ import {
   type ReviewAuditWindowFilter,
   type ReviewAuditWindowResult,
   type ReviewQueueFilter,
+  type ScoredMemoryCard,
   type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
   type SyncOutboxRecord,
@@ -166,6 +167,10 @@ export class LocalStorage implements LeaseStateRepository {
 
   public search(query: MemorySearchQuery): Result<MemoryCard[], StorageError> {
     return this.db.searchMemoryCards(query);
+  }
+
+  public searchWithScores(query: MemorySearchQuery): Result<ScoredMemoryCard[], StorageError> {
+    return this.db.searchMemoryCardsWithScores(query);
   }
 
   public listContested(filter: ContestedFilter): Result<MemoryCard[], StorageError> {

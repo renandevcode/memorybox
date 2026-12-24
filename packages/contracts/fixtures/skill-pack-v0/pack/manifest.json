@@ -9,17 +9,17 @@
     {
       "id": "engineering-conventions",
       "path": "skills/engineering-conventions.md",
-      "sha256": "b85a9343d873b75ff21ec8d90ffda6a5f5bc86088dcaae2d32977c925d2e1979"
+      "sha256": "8a3e2df6c0874db4a7fc08ea7c981ab572fd536f093c7a3854f5d9512e1e75c7"
     },
     {
       "id": "planning",
       "path": "skills/planning.md",
-      "sha256": "4eaa25b79d66b8fa8245db61df33083f125fa9c7b66337d1ec7de5de42990c18"
+      "sha256": "eefefa3642bbb22e896a9b923f6923465bbe0d261c29e68e2f58063f1021907a"
     },
     {
       "id": "validation-testing",
       "path": "skills/validation-testing.md",
-      "sha256": "ef98015e7d42f8b22f7b7020155ccd39840a1399a1fbea78b68065fc626bb558"
+      "sha256": "04296db4fc81fd51f43cefc5d9d726433cdc4d5ae952bc0416ad8d62324aed81"
     }
   ],
   "expires_at": "2099-01-01T00:00:00Z",

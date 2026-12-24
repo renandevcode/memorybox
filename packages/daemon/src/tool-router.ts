@@ -1,4 +1,12 @@
-import { SkillResolveRequestSchema, SkillResolveResponseSchema } from '@memorybox/contracts';
+import {
+  SKILL_LOCK_FILENAME,
+  SkillLockSchema,
+  SkillResolveRequestSchema,
+  SkillResolveResponseSchema,
+  type SkillAgent,
+  type SkillLock,
+  type SkillScope,
+} from '@memorybox/contracts';
 import { redactText } from '@memorybox/redaction';
 import type { KeyObject } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -12,6 +20,10 @@ import {
   CodeIndexInputSchema,
   ContextBootstrapInputSchema,
   LintRepoInputSchema,
+  McpContextCompileInputSchema,
+  McpContextCompileOutputSchema,
+  McpSkillsResolveInputSchema,
+  McpSkillsResolveOutputSchema,
   MemoryGetInputSchema,
   MemoryHandoffInputSchema,
   MemoryItemSchema,
@@ -28,6 +40,7 @@ import {
   SessionTaintInputSchema,
   SessionUntaintInputSchema,
   SyncRunInputSchema,
+  readSkillJson,
   resolveSkills,
   TEAM_NOTIFY_DEFAULT_TTL_MS,
   TEAM_NOTIFY_MAX_TTL_MS,
@@ -57,6 +70,8 @@ import {
   type DaemonHealthOutput,
   type DaemonMethod,
   type LintRepoOutput,
+  type McpContextCompileOutput,
+  type McpSkillsResolveOutput,
   type MemoryGetOutput,
   type MemoryHandoffOutput,
   type MemoryItem,
@@ -110,6 +125,7 @@ import { GitHandoffMetadataProvider, PassiveHandoffEngine } from './handoff/inde
 import { lintRepositoryMemory, resolveGitHeadSha, resolveGitRepoRoot } from './lint/index.js';
 import { inspectMemoryReceiptForAudit, listMemoryReceiptsForAudit } from './receipt-audit.js';
 import {
+  PLACEHOLDER_HEAD_SHA,
   deriveRepoId,
   type ConstitutionHashProvider,
   type HandoffMetadataProvider,
@@ -373,6 +389,8 @@ export class ToolRouter {
         return this.handleMetricsSummary(session, params);
       case 'context_bootstrap':
         return this.handleContextBootstrap(session, params);
+      case 'context_compile':
+        return this.handleMcpContextCompile(session, params);
       case 'memory_search':
         return this.handleMemorySearch(session, params);
       case 'memory_get':
@@ -381,6 +399,8 @@ export class ToolRouter {
         return this.writeMutex.runExclusive(() => this.handleMemoryPropose(session, params));
       case 'memory_handoff':
         return this.writeMutex.runExclusive(() => this.handleMemoryHandoff(session, params));
+      case 'skills_resolve':
+        return this.handleMcpSkillsResolve(session, params);
       case 'events.append':
         return this.writeMutex.runExclusive(() =>
           Promise.resolve(handleEventsAppend(this.getV2Context(), session, params)),
@@ -438,6 +458,394 @@ export class ToolRouter {
         text: winner!.text,
       }));
       return ok(SkillResolveResponseSchema.parse({ skills }));
+    } catch (error) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          redactText(error instanceof Error ? error.message : String(error)).redacted,
+        ),
+      );
+    }
+  }
+
+  private mapClientKindToSkillAgent(clientKind: ClientKind): SkillAgent {
+    switch (clientKind) {
+      case 'codex':
+        return 'codex';
+      case 'antigravity':
+        return 'agy';
+      case 'claude-code':
+      case 'cli':
+      case 'orchestrator':
+        return 'claude';
+    }
+  }
+
+  /**
+   * Interactive MCP `context_compile` handler (B0-B / SEC-003):
+   * Translates task-oriented MCP input into `context.compile` while guaranteeing that
+   * model-supplied parameters can ONLY narrow `scope`/`project_id` and can NEVER widen
+   * `scope`, `tenant_id`, or permissions beyond the authenticated channel session.
+   */
+  private handleMcpContextCompile(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<McpContextCompileOutput, DaemonError> {
+    const parsed = McpContextCompileInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid context_compile parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const objective = input.task_summary ?? input.query;
+    if (objective === undefined || objective.trim().length === 0) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'context_compile requires either "task_summary" or "query"',
+        ),
+      );
+    }
+
+    // SEC-003: Model parameters can NEVER switch or widen tenant_id beyond the authenticated session.
+    if (input.tenant_id !== undefined && input.tenant_id !== session.tenant_id) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          `Session for "${session.client_kind}" is not authorized to access tenant "${input.tenant_id}" (SEC-003)`,
+          {
+            details: {
+              requested_tenant_id: input.tenant_id,
+              authenticated_tenant_id: session.tenant_id,
+            },
+          },
+        ),
+      );
+    }
+
+    // SEC-003: Scope parameter can ONLY restrict authenticated session scopes, never widen.
+    const scopeCheck = resolveEffectiveSearchScopes(session, input.scope);
+    if (!scopeCheck.ok) {
+      return scopeCheck;
+    }
+
+    const repoId = input.project_id ?? deriveRepoId(input.repo_path);
+    const projectCheck = assertProjectAllowed(session, repoId);
+    if (!projectCheck.ok) {
+      return projectCheck;
+    }
+
+    const narrowedSession: SessionRecord = {
+      ...session,
+      allowed_scopes: scopeCheck.value,
+    };
+
+    const metaRes = this.codeIndex?.getMeta(repoId);
+    const baseSha =
+      metaRes !== undefined && metaRes.ok && metaRes.value?.base_commit != null
+        ? metaRes.value.base_commit
+        : PLACEHOLDER_HEAD_SHA;
+
+    let workItemId = input.work_item_id;
+    if (workItemId === undefined) {
+      const latestItem = this.storage.getLatestActiveWorkItemByRepo(repoId);
+      workItemId =
+        latestItem.ok && latestItem.value !== null ? latestItem.value.work_item_id : generateUlid();
+    }
+
+    const nowIso = this.now().toISOString();
+    const compiled = handleContextCompile(
+      {
+        storage: this.storage,
+        codeIndex: this.codeIndex,
+        leaseGuard: this.leaseGuard,
+        moduleMapResolver: this.moduleMapResolver,
+        repoPaths: { ...this.repoPaths, [repoId]: input.repo_path },
+        continuityOnly: this.continuityOnly,
+        now: this.now,
+        clockMs: this.clockMs,
+      },
+      narrowedSession,
+      {
+        schema_version: 1,
+        principal: {
+          principal_type: session.client_kind === 'cli' ? 'human' : 'agent',
+          principal_id: session.user_id,
+          ...(session.tenant_id !== null ? { tenant_id: session.tenant_id } : {}),
+          workspace_id: 'local',
+        },
+        execution: {
+          run_id: `mcp_${generateUlid()}`,
+          attempt_id: `att_${generateUlid()}`,
+          execution_id: `exec_${generateUlid()}`,
+          role: 'interactive',
+          provider: session.client_kind,
+        },
+        work_item: {
+          work_item_id: workItemId,
+          workspace_id: 'local',
+          repo_id: repoId,
+          epoch: 0,
+          title: objective.slice(0, 200),
+          touches_paths: input.paths ?? [],
+        },
+        objective,
+        acceptance_criteria: [],
+        repository: {
+          base_sha: baseSha,
+          touches_paths: input.paths ?? [],
+        },
+        token_budget: input.token_budget ?? 1500,
+        deadline_ms: 300,
+        processing_policy: {
+          allowed_providers: [session.client_kind],
+          local_only: false,
+          external_transmission_allowed: true,
+        },
+      },
+    );
+
+    if (!compiled.ok) {
+      return compiled;
+    }
+
+    const res = compiled.value;
+    return ok(
+      McpContextCompileOutputSchema.parse({
+        schema_version: 1,
+        as_of: nowIso,
+        snapshot_id: res.snapshot_id,
+        briefing: res.briefing,
+        briefing_hash: res.briefing_hash,
+        knowledge_revision: res.knowledge_revision,
+        policy_revision: res.policy_revision,
+        ...(res.code_index_revision !== undefined
+          ? { code_index_revision: res.code_index_revision }
+          : {}),
+        fact_ids: res.fact_ids,
+        symbols: res.symbols,
+        degradation_reasons: res.degradation_reasons,
+        warnings: res.warnings,
+        abstained: res.abstained ?? false,
+        ...(res.abstention_reason !== undefined
+          ? { abstention_reason: res.abstention_reason }
+          : {}),
+      }),
+    );
+  }
+
+  /**
+   * Interactive MCP `skills_resolve` handler (B0-B / SEC-003):
+   * - `mode: 'catalog'` (default): lightweight progressive discovery (`id`, `name`, `description`, `scope`, `version`).
+   * - `mode: 'full'`: returns verified skill content for the selected skill (`skill_id` or `skill_name`).
+   * - Enforces authenticated session scope/tenant ceiling (model parameters can only restrict).
+   */
+  private async handleMcpSkillsResolve(
+    session: SessionRecord,
+    params: unknown,
+  ): Promise<Result<McpSkillsResolveOutput, DaemonError>> {
+    const parsed = McpSkillsResolveInputSchema.safeParse(params);
+    if (!parsed.success) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Invalid skills_resolve parameters', {
+          details: { issues: parsed.error.issues },
+        }),
+      );
+    }
+
+    const input = parsed.data;
+    const mode = input.mode ?? 'catalog';
+
+    // SEC-003: Model parameters can NEVER switch or widen tenant_id beyond authenticated session.
+    if (input.tenant_id !== undefined && input.tenant_id !== session.tenant_id) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          `Session for "${session.client_kind}" is not authorized to access tenant "${input.tenant_id}" (SEC-003)`,
+          {
+            details: {
+              requested_tenant_id: input.tenant_id,
+              authenticated_tenant_id: session.tenant_id,
+            },
+          },
+        ),
+      );
+    }
+
+    if (input.repo_path !== undefined) {
+      const projectCheck = assertProjectAllowed(session, deriveRepoId(input.repo_path));
+      if (!projectCheck.ok) {
+        return projectCheck;
+      }
+    }
+
+    // Derive eligible SkillScopes strictly from authenticated session scopes + corporate lease state.
+    const allowedSkillScopes = new Set<SkillScope>();
+    if (session.allowed_scopes.includes('personal') || session.allowed_scopes.includes('project')) {
+      allowedSkillScopes.add('repo');
+      allowedSkillScopes.add('project');
+    }
+
+    let orgScopeAllowed = session.allowed_scopes.includes('org');
+    if (orgScopeAllowed && session.tenant_id !== null) {
+      const leaseDecision = this.leaseGuard.checkCorporateAccess({
+        tenantId: session.tenant_id,
+        userId: session.user_id,
+        now: this.now(),
+      });
+      if (!leaseDecision.allowed) {
+        orgScopeAllowed = false;
+      }
+    }
+    if (orgScopeAllowed) {
+      allowedSkillScopes.add('team');
+      allowedSkillScopes.add('corporate');
+    }
+
+    if (input.scope !== undefined && !allowedSkillScopes.has(input.scope)) {
+      return err(
+        new DaemonError(
+          'SCOPE_VIOLATION',
+          `Session for "${session.client_kind}" is not authorized to resolve skill scope "${input.scope}" (SEC-003)`,
+          {
+            details: {
+              requested_scope: input.scope,
+              allowed_skill_scopes: [...allowedSkillScopes],
+            },
+          },
+        ),
+      );
+    }
+
+    const effectiveSkillScopes =
+      input.scope !== undefined ? new Set<SkillScope>([input.scope]) : allowedSkillScopes;
+
+    if (mode === 'full' && input.skill_id === undefined && input.skill_name === undefined) {
+      return err(
+        new DaemonError(
+          'INVALID_REQUEST',
+          'skills_resolve with mode="full" requires "skill_id" or "skill_name"',
+        ),
+      );
+    }
+
+    const agent = this.mapClientKindToSkillAgent(session.client_kind);
+    const nowIso = this.now().toISOString();
+
+    if (this.skillPackCache === undefined) {
+      if (mode === 'catalog') {
+        return ok(
+          McpSkillsResolveOutputSchema.parse({
+            as_of: nowIso,
+            mode: 'catalog',
+            agent,
+            catalog: [],
+          }),
+        );
+      }
+      return err(new DaemonError('NOT_FOUND', 'Skill Pack cache is not available'));
+    }
+
+    let lock: SkillLock | undefined;
+    if (input.repo_path !== undefined) {
+      const repoRoot = await resolveGitRepoRoot(input.repo_path);
+      const lockPath = path.join(repoRoot ?? input.repo_path, SKILL_LOCK_FILENAME);
+      try {
+        lock = SkillLockSchema.parse(await readSkillJson(lockPath, 64 * 1024));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return err(
+            new DaemonError(
+              'INVALID_REQUEST',
+              redactText(error instanceof Error ? error.message : String(error)).redacted,
+            ),
+          );
+        }
+      }
+    }
+
+    try {
+      const selectedPacks = (await this.skillPackCache.selected(lock)).filter((pack) =>
+        effectiveSkillScopes.has(pack.pin.scope),
+      );
+      const resolvedMap = resolveSkills(selectedPacks, agent);
+
+      if (mode === 'catalog') {
+        const catalog = Array.from(resolvedMap.entries())
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([id, [winner]]) => ({
+            id,
+            name: winner!.name,
+            description: winner!.description,
+            scope: winner!.pack.scope,
+            version: winner!.pack.version,
+          }));
+        return ok(
+          McpSkillsResolveOutputSchema.parse({
+            as_of: nowIso,
+            mode: 'catalog',
+            agent,
+            catalog,
+          }),
+        );
+      }
+
+      let matchedId: string | undefined;
+      let matchedWinner: ReturnType<typeof resolveSkills> extends Map<string, Array<infer T>>
+        ? T | undefined
+        : never;
+
+      if (input.skill_id !== undefined) {
+        const candidates = resolvedMap.get(input.skill_id);
+        if (candidates?.[0] !== undefined) {
+          matchedId = input.skill_id;
+          matchedWinner = candidates[0];
+        }
+      } else if (input.skill_name !== undefined) {
+        const targetLower = input.skill_name.trim().toLowerCase();
+        for (const [id, candidates] of resolvedMap.entries()) {
+          const winner = candidates[0];
+          if (
+            winner !== undefined &&
+            (winner.name.toLowerCase() === targetLower || id.toLowerCase() === targetLower)
+          ) {
+            matchedId = id;
+            matchedWinner = winner;
+            break;
+          }
+        }
+      }
+
+      if (matchedId === undefined || matchedWinner === undefined) {
+        return err(
+          new DaemonError(
+            'NOT_FOUND',
+            `No authorized skill found matching "${input.skill_id ?? input.skill_name ?? ''}"`,
+          ),
+        );
+      }
+
+      return ok(
+        McpSkillsResolveOutputSchema.parse({
+          as_of: nowIso,
+          mode: 'full',
+          agent,
+          skill: {
+            id: matchedId,
+            name: matchedWinner.name,
+            description: matchedWinner.description,
+            scope: matchedWinner.pack.scope,
+            version: matchedWinner.pack.version,
+            pack_id: matchedWinner.pack.pack_id,
+            digest: matchedWinner.pack.digest,
+            content: matchedWinner.text,
+          },
+        }),
+      );
     } catch (error) {
       return err(
         new DaemonError(

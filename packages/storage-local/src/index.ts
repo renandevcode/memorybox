@@ -10,13 +10,22 @@ export {
 } from './markdown.js';
 export { PersonalVault, type VaultReadResult, type VaultWriteResult } from './personal-vault.js';
 export {
+  BM25_B,
+  BM25_K1,
+  FTS_COLUMN_WEIGHTS,
   buildFts5Query,
+  buildFts5TermClause,
   buildRelaxedFts5Query,
+  countDocumentSearchTokens,
   countMatchedSearchTerms,
   extractSearchTerms,
   normalizeSearchText,
+  scoreDocumentIsolatedBm25,
+  tokenizeSearchField,
+  type IsolatedBm25CorpusStats,
   type RelaxedFts5Query,
   type SearchQueryTerm,
+  type SearchableDocumentFields,
 } from './fts-query.js';
 export { LOCAL_SCHEMA_DDL } from './schema.js';
 export {
@@ -63,6 +72,7 @@ export {
   type ReviewAuditWindowFilter,
   type ReviewAuditWindowResult,
   type ReviewQueueFilter,
+  type ScoredMemoryCard,
   type SqliteIntegrityStatus,
   type SqlitePragmaStatus,
   type SyncOutboxRecord,
@@ -135,6 +145,7 @@ export {
   CodeIndexDatabase,
   ModuleMapResolver,
   TypeScriptCodeParser,
+  isExplicitGlobalPolicy,
   isTestFilePath,
   scoreMemoryItemAffinity,
   type CodeBfsQueryInput,
@@ -143,6 +154,7 @@ export {
   type CodeEdgeRecord,
   type CodeExpansionPointer,
   type CodeFileRecord,
+  type CodeGraphAffinityHints,
   type CodeIndexDatabaseOptions,
   type CodeIndexMetaRecord,
   type CodeIndexReport,

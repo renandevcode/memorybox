@@ -234,6 +234,29 @@ export interface RelaxedFts5Query {
   readonly minMatchedTerms: number;
 }
 
+export interface SearchableDocumentFields {
+  readonly title: string;
+  readonly summary: string;
+  readonly bodyMd: string;
+  readonly relatedPathsJson: string;
+}
+
+export interface IsolatedBm25CorpusStats {
+  readonly totalDocs: number;
+  readonly avgDocTokens: number;
+  readonly termDocFrequencies: ReadonlyMap<string, number>;
+}
+
+export const FTS_COLUMN_WEIGHTS = {
+  title: 4.0,
+  summary: 2.0,
+  bodyMd: 1.0,
+  relatedPathsJson: 1.5,
+} as const;
+
+export const BM25_K1 = 1.2;
+export const BM25_B = 0.75;
+
 export function normalizeSearchText(text: string): string {
   return text
     .normalize('NFD')
@@ -241,8 +264,29 @@ export function normalizeSearchText(text: string): string {
     .toLowerCase();
 }
 
+export function tokenizeSearchField(text: string): readonly string[] {
+  const normalized = normalizeSearchText(text);
+  return normalized.match(WORD_SPLIT_REGEX) ?? [];
+}
+
+export function countDocumentSearchTokens(doc: SearchableDocumentFields): number {
+  return (
+    tokenizeSearchField(doc.title).length +
+    tokenizeSearchField(doc.summary).length +
+    tokenizeSearchField(doc.bodyMd).length +
+    tokenizeSearchField(doc.relatedPathsJson).length
+  );
+}
+
 function escapeFtsPhrase(token: string): string {
   return `"${token.replace(/"/g, '""')}"`;
+}
+
+export function buildFts5TermClause(term: SearchQueryTerm, allowStemPrefix: boolean): string {
+  if (allowStemPrefix && term.stem !== null) {
+    return `${escapeFtsPhrase(term.stem)}*`;
+  }
+  return escapeFtsPhrase(term.raw);
 }
 
 function computePrefixStem(normalized: string, hasUnderscore: boolean): string | null {
@@ -315,7 +359,7 @@ export function buildFts5Query(rawQuery: string): string | null {
     return null;
   }
 
-  return terms.map((term) => escapeFtsPhrase(term.raw)).join(' AND ');
+  return terms.map((term) => buildFts5TermClause(term, false)).join(' AND ');
 }
 
 /**
@@ -329,20 +373,134 @@ export function buildRelaxedFts5Query(rawQuery: string): RelaxedFts5Query | null
     return null;
   }
 
-  const clauses: string[] = [];
-  for (const term of terms) {
-    if (term.stem !== null) {
-      clauses.push(`${escapeFtsPhrase(term.stem)}*`);
-    } else {
-      clauses.push(escapeFtsPhrase(term.raw));
-    }
-  }
+  const clauses = terms.map((term) => buildFts5TermClause(term, true));
 
   return {
     ftsQuery: clauses.join(' OR '),
     terms,
     minMatchedTerms: Math.max(2, Math.ceil(terms.length * 0.5)),
   };
+}
+
+function countTermOccurrencesInTokens(
+  tokens: readonly string[],
+  term: SearchQueryTerm,
+  allowStemPrefix: boolean,
+): number {
+  if (tokens.length === 0) {
+    return 0;
+  }
+
+  if (term.hasUnderscore) {
+    const parts = term.normalized.split('_').filter((part) => part.length > 0);
+    if (parts.length === 0) {
+      return 0;
+    }
+    if (parts.length === 1) {
+      const target = parts[0]!;
+      let count = 0;
+      for (const token of tokens) {
+        if (token === target) {
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    let phraseCount = 0;
+    const limit = tokens.length - parts.length;
+    for (let i = 0; i <= limit; i += 1) {
+      let allMatch = true;
+      for (let j = 0; j < parts.length; j += 1) {
+        if (tokens[i + j] !== parts[j]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        phraseCount += 1;
+      }
+    }
+    if (phraseCount > 0 || !allowStemPrefix) {
+      return phraseCount;
+    }
+
+    let minPartCount = Number.POSITIVE_INFINITY;
+    for (const part of parts) {
+      let partCount = 0;
+      for (const token of tokens) {
+        if (token === part) {
+          partCount += 1;
+        }
+      }
+      if (partCount === 0) {
+        return 0;
+      }
+      if (partCount < minPartCount) {
+        minPartCount = partCount;
+      }
+    }
+    return Number.isFinite(minPartCount) ? minPartCount : 0;
+  }
+
+  let count = 0;
+  const stem = allowStemPrefix ? term.stem : null;
+  for (const token of tokens) {
+    if (token === term.normalized) {
+      count += 1;
+    } else if (stem !== null && token.startsWith(stem)) {
+      count += 0.9;
+    }
+  }
+  return count;
+}
+
+/**
+ * Deterministic BM25 scorer computed strictly over an already-authorized, active, and
+ * temporally-valid corpus boundary. Never reads global FTS5 IDF/BM25 statistics.
+ */
+export function scoreDocumentIsolatedBm25(
+  doc: SearchableDocumentFields,
+  terms: readonly SearchQueryTerm[],
+  stats: IsolatedBm25CorpusStats,
+  options: { readonly allowStemPrefix?: boolean } = {},
+): number {
+  if (terms.length === 0) {
+    return 0;
+  }
+
+  const allowStemPrefix = options.allowStemPrefix === true;
+  const titleTokens = tokenizeSearchField(doc.title);
+  const summaryTokens = tokenizeSearchField(doc.summary);
+  const bodyTokens = tokenizeSearchField(doc.bodyMd);
+  const pathsTokens = tokenizeSearchField(doc.relatedPathsJson);
+
+  const docLen = titleTokens.length + summaryTokens.length + bodyTokens.length + pathsTokens.length;
+  const avgdl = Math.max(1, stats.avgDocTokens);
+  const totalDocs = Math.max(1, stats.totalDocs);
+  const lengthNorm = 1 - BM25_B + BM25_B * (Math.max(1, docLen) / avgdl);
+
+  let score = 0;
+  for (const term of terms) {
+    const tf =
+      FTS_COLUMN_WEIGHTS.title * countTermOccurrencesInTokens(titleTokens, term, allowStemPrefix) +
+      FTS_COLUMN_WEIGHTS.summary *
+        countTermOccurrencesInTokens(summaryTokens, term, allowStemPrefix) +
+      FTS_COLUMN_WEIGHTS.bodyMd * countTermOccurrencesInTokens(bodyTokens, term, allowStemPrefix) +
+      FTS_COLUMN_WEIGHTS.relatedPathsJson *
+        countTermOccurrencesInTokens(pathsTokens, term, allowStemPrefix);
+
+    if (tf <= 0) {
+      continue;
+    }
+
+    const rawDf = stats.termDocFrequencies.get(term.normalized) ?? 0;
+    const df = Math.max(0, Math.min(totalDocs, rawDf));
+    const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
+    score += idf * ((tf * (BM25_K1 + 1)) / (tf + BM25_K1 * lengthNorm));
+  }
+
+  return Math.round(score * 1e12) / 1e12;
 }
 
 export function countMatchedSearchTerms(

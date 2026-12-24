@@ -3,12 +3,15 @@ import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
+  SKILL_FRONTMATTER_ALLOWED_KEYS,
   SKILL_SCOPE_ORDER,
   SKILL_TEXT_MAX_BYTES,
+  SkillFrontmatterSchema,
   SkillIdentifierSchema,
   SkillPackManifestSchema,
   SkillScopeSchema,
   type SkillAgent,
+  type SkillFrontmatter,
   type SkillLock,
   type SkillPackManifest,
   type SkillPackPin,
@@ -80,18 +83,238 @@ function releasePin(manifest: SkillPackManifest): SkillPackPin {
   };
 }
 
-export function validateSkillText(text: string): void {
+export interface ParsedSkillDocument {
+  readonly frontmatter: SkillFrontmatter | null;
+  readonly name: string;
+  readonly description: string;
+  readonly body: string;
+  readonly rawText: string;
+}
+
+const ALLOWED_FRONTMATTER_KEY_SET: ReadonlySet<string> = new Set(SKILL_FRONTMATTER_ALLOWED_KEYS);
+
+function parseYamlScalar(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) {
+    throw new Error('Invalid SKILL.md frontmatter: empty scalar value');
+  }
   if (
-    Buffer.byteLength(text) > SKILL_TEXT_MAX_BYTES ||
+    trimmed.startsWith('!') ||
+    trimmed.startsWith('&') ||
+    trimmed.startsWith('*') ||
+    trimmed.startsWith('{') ||
+    trimmed === '|' ||
+    trimmed === '>' ||
+    trimmed.startsWith('|-') ||
+    trimmed.startsWith('>-')
+  ) {
+    throw new Error(
+      'Invalid SKILL.md frontmatter: YAML tags, anchors, objects or block scalars are forbidden',
+    );
+  }
+  if (trimmed.startsWith('"')) {
+    if (!trimmed.endsWith('"') || trimmed.length < 2) {
+      throw new Error('Invalid SKILL.md frontmatter: unterminated double-quoted string');
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed !== 'string') {
+        throw new Error('Invalid SKILL.md frontmatter: expected string scalar');
+      }
+      return parsed;
+    } catch {
+      throw new Error('Invalid SKILL.md frontmatter: malformed double-quoted string');
+    }
+  }
+  if (trimmed.startsWith("'")) {
+    if (!trimmed.endsWith("'") || trimmed.length < 2) {
+      throw new Error('Invalid SKILL.md frontmatter: unterminated single-quoted string');
+    }
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  if (/(?:^|\s)![A-Za-z0-9_!/:.-]+/.test(trimmed)) {
+    throw new Error('Invalid SKILL.md frontmatter: YAML tags are forbidden');
+  }
+  return trimmed;
+}
+
+function parseInlineYamlList(rawValue: string): string[] {
+  const inner = rawValue.trim().slice(1, -1).trim();
+  if (inner.length === 0) {
+    return [];
+  }
+  const items: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote && inner[i - 1] !== '\\') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ',') {
+      items.push(parseYamlScalar(current));
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) {
+    throw new Error('Invalid SKILL.md frontmatter: unterminated string in list');
+  }
+  if (current.trim().length > 0) {
+    items.push(parseYamlScalar(current));
+  }
+  return items;
+}
+
+/**
+ * Strictly parses standardized `SKILL.md` YAML frontmatter without executable constructs,
+ * YAML tags/anchors, or arbitrary keys outside `SKILL_FRONTMATTER_ALLOWED_KEYS`.
+ */
+export function parseSkillFrontmatter(frontmatterBlock: string): SkillFrontmatter {
+  const lines = frontmatterBlock.split(/\r?\n/);
+  const record: Record<string, unknown> = {};
+  let activeListKey: string | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) {
+      continue;
+    }
+
+    if (/^\s*-\s+/.test(rawLine)) {
+      if (activeListKey === null) {
+        throw new Error('Invalid SKILL.md frontmatter: unexpected list item without key');
+      }
+      const itemRaw = rawLine.replace(/^\s*-\s+/, '');
+      const list = record[activeListKey];
+      if (!Array.isArray(list)) {
+        throw new Error('Invalid SKILL.md frontmatter: list item attached to non-list key');
+      }
+      list.push(parseYamlScalar(itemRaw));
+      continue;
+    }
+
+    const match = /^([a-z][a-z0-9_]*)\s*:(.*)$/.exec(rawLine);
+    if (match?.[1] === undefined || match[2] === undefined) {
+      throw new Error('Invalid SKILL.md frontmatter: malformed key-value entry');
+    }
+
+    const key = match[1];
+    const rest = match[2].trim();
+    if (!ALLOWED_FRONTMATTER_KEY_SET.has(key)) {
+      throw new Error(`Invalid SKILL.md frontmatter: disallowed key "${key}"`);
+    }
+    if (key in record) {
+      throw new Error(`Invalid SKILL.md frontmatter: duplicate key "${key}"`);
+    }
+
+    if (rest.length === 0) {
+      record[key] = [];
+      activeListKey = key;
+    } else if (rest.startsWith('[')) {
+      if (!rest.endsWith(']')) {
+        throw new Error(`Invalid SKILL.md frontmatter: unterminated inline list for "${key}"`);
+      }
+      record[key] = parseInlineYamlList(rest);
+      activeListKey = null;
+    } else {
+      record[key] = parseYamlScalar(rest);
+      activeListKey = null;
+    }
+  }
+
+  const parsed = SkillFrontmatterSchema.safeParse(record);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid SKILL.md frontmatter: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+    );
+  }
+  return parsed.data;
+}
+
+function deriveFallbackDescription(body: string, fallbackName: string): string {
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#{1,6}\s+/, '').trim())
+    .filter((line) => line.length > 0);
+  const candidate = lines.find((line) => line !== fallbackName) ?? lines[0] ?? fallbackName;
+  return candidate.length <= 280 ? candidate : `${candidate.slice(0, 279).trimEnd()}…`;
+}
+
+function deriveFallbackName(body: string, fallbackId: string): string {
+  const heading = /^\s*#\s+(.+)$/m.exec(body)?.[1]?.trim();
+  if (heading !== undefined && heading.length > 0 && heading.length <= 120) {
+    return heading;
+  }
+  return fallbackId;
+}
+
+/**
+ * Parses and validates a `SKILL.md` / `.txt` skill document, supporting both
+ * standardized YAML frontmatter (`name`, `description`, optional safe metadata)
+ * and legacy plain-text skill files.
+ */
+export function parseSkillDocument(text: string, fallbackId = 'skill'): ParsedSkillDocument {
+  if (
+    Buffer.byteLength(text, 'utf8') > SKILL_TEXT_MAX_BYTES ||
     text.trim().length === 0 ||
     /\p{Cc}/u.test(text.replace(/[\n\r\t]/g, '')) ||
-    /^\s*(?:#!|---\s*(?:\r?\n|$))/.test(text) ||
     redactText(text).redacted !== text
   ) {
     throw new Error(
-      'Skill must be bounded UTF-8 guidance without executable headers, frontmatter or secrets',
+      'Skill must be bounded UTF-8 guidance without executable headers, invalid frontmatter or secrets',
     );
   }
+
+  if (/^\s*#!/.test(text)) {
+    throw new Error('Skill must not contain executable headers');
+  }
+
+  const frontmatterMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/.exec(text);
+  if (/^\s*---(?:\r?\n|$)/.test(text)) {
+    if (frontmatterMatch === null || frontmatterMatch[1] === undefined) {
+      throw new Error('Invalid SKILL.md frontmatter: missing closing delimiter');
+    }
+    const frontmatter = parseSkillFrontmatter(frontmatterMatch[1]);
+    const body = (frontmatterMatch[2] ?? '').trim();
+    if (body.length === 0) {
+      throw new Error('Invalid SKILL.md frontmatter: skill body must not be empty');
+    }
+    if (/^\s*#!/.test(body)) {
+      throw new Error('Skill body must not contain executable headers');
+    }
+    return {
+      frontmatter,
+      name: frontmatter.name,
+      description: frontmatter.description,
+      body,
+      rawText: text,
+    };
+  }
+
+  const name = deriveFallbackName(text, fallbackId);
+  const description = deriveFallbackDescription(text, name);
+  return {
+    frontmatter: null,
+    name,
+    description,
+    body: text,
+    rawText: text,
+  };
+}
+
+export function validateSkillText(text: string): void {
+  parseSkillDocument(text);
 }
 
 function verifyBundle(input: unknown, trust: Trust): ResolvedSkillPack {
@@ -368,6 +591,17 @@ export class SkillPackCache {
   }
 }
 
+export interface ResolvedSkillCandidate {
+  readonly pack: SkillPackPin;
+  readonly origin: string;
+  readonly sha256: string;
+  readonly text: string;
+  readonly name: string;
+  readonly description: string;
+  readonly frontmatter: SkillFrontmatter | null;
+  readonly body: string;
+}
+
 export function resolveSkills(packs: readonly ResolvedSkillPack[], agent?: SkillAgent) {
   const ordered = packs
     .filter(({ manifest }) => agent === undefined || manifest.compatible_agents.includes(agent))
@@ -376,14 +610,22 @@ export function resolveSkills(packs: readonly ResolvedSkillPack[], agent?: Skill
         SKILL_SCOPE_ORDER.indexOf(a.pin.scope) - SKILL_SCOPE_ORDER.indexOf(b.pin.scope) ||
         compare(a.pin.pack_id, b.pin.pack_id),
     );
-  const skills = new Map<
-    string,
-    Array<{ pack: SkillPackPin; origin: string; sha256: string; text: string }>
-  >();
+  const skills = new Map<string, ResolvedSkillCandidate[]>();
   for (const pack of ordered) {
     for (const { id, path: file, sha256 } of pack.manifest.skills) {
+      const rawText = pack.files[file]!;
+      const doc = parseSkillDocument(rawText, id);
       const candidates = skills.get(id) ?? [];
-      candidates.push({ pack: pack.pin, origin: pack.origin, sha256, text: pack.files[file]! });
+      candidates.push({
+        pack: pack.pin,
+        origin: pack.origin,
+        sha256,
+        text: rawText,
+        name: doc.name,
+        description: doc.description,
+        frontmatter: doc.frontmatter,
+        body: doc.body,
+      });
       skills.set(id, candidates);
     }
   }

@@ -44,6 +44,36 @@ const SkillFileSchema = z
   })
   .strict();
 
+export const SKILL_FRONTMATTER_ALLOWED_KEYS = [
+  'name',
+  'description',
+  'tags',
+  'category',
+  'applies_to',
+] as const;
+
+export const SkillFrontmatterSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    description: z.string().trim().min(1).max(280),
+    tags: z.array(SkillIdentifierSchema).max(16).optional(),
+    category: SkillIdentifierSchema.optional(),
+    applies_to: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
+  })
+  .strict();
+
+export const SkillCatalogEntrySchema = z
+  .object({
+    id: SkillIdentifierSchema,
+    name: z.string().trim().min(1).max(120),
+    description: z.string().trim().min(1).max(280),
+    scope: SkillScopeSchema,
+    version: SkillVersionSchema,
+    pack_id: SkillIdentifierSchema,
+    tags: z.array(SkillIdentifierSchema).max(16).optional(),
+  })
+  .strict();
+
 function isUnique(values: readonly string[]): boolean {
   return new Set(values).size === values.length;
 }
@@ -119,4 +149,7 @@ export type SkillPackManifest = z.infer<typeof SkillPackManifestSchema>;
 export type SkillPackPin = z.infer<typeof SkillPackPinSchema>;
 export type SkillLock = z.infer<typeof SkillLockSchema>;
 export type SkillAgent = z.infer<typeof SkillAgentSchema>;
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+export type SkillFrontmatter = z.infer<typeof SkillFrontmatterSchema>;
+export type SkillCatalogEntry = z.infer<typeof SkillCatalogEntrySchema>;
 export type SkillResolveResponse = z.infer<typeof SkillResolveResponseSchema>;

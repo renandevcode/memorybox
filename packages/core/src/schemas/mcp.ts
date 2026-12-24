@@ -1,3 +1,9 @@
+import {
+  SKILL_TEXT_MAX_BYTES,
+  SkillAgentSchema,
+  SkillIdentifierSchema,
+  SkillScopeSchema,
+} from '@memorybox/contracts';
 import { z } from 'zod';
 import {
   AgentKindSchema,
@@ -218,6 +224,91 @@ export const MemoryHandoffOutputSchema = z.object({
   created_at: IsoUtcDatetimeSchema,
 });
 export type MemoryHandoffOutput = z.infer<typeof MemoryHandoffOutputSchema>;
+
+// 6. context_compile (interactive MCP task-oriented context compilation)
+export const McpContextCompileInputSchema = z
+  .object({
+    repo_path: z.string().trim().min(1),
+    task_summary: z.string().trim().min(1).max(2000).optional(),
+    query: z.string().trim().min(1).max(2000).optional(),
+    paths: z.array(z.string().trim().min(1).max(500)).max(200).optional(),
+    work_item_id: UlidSchema.optional(),
+    token_budget: z.number().int().min(100).max(8000).optional(),
+    scope: SearchScopeSchema.optional(),
+    project_id: z.string().trim().min(1).max(200).optional(),
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type McpContextCompileInput = z.infer<typeof McpContextCompileInputSchema>;
+
+export const McpContextCompileOutputSchema = z.object({
+  schema_version: z.literal(1),
+  as_of: IsoUtcDatetimeSchema,
+  snapshot_id: z.string().min(1),
+  briefing: z.string(),
+  briefing_hash: z.string().min(1),
+  knowledge_revision: z.string().min(1),
+  policy_revision: z.string().min(1),
+  code_index_revision: z.string().min(1).optional(),
+  fact_ids: z.array(z.string().min(1)),
+  symbols: z.array(z.string().min(1)),
+  degradation_reasons: z.array(z.string().min(1)),
+  warnings: z.array(z.string()),
+  abstained: z.boolean(),
+  abstention_reason: z.string().min(1).optional(),
+});
+export type McpContextCompileOutput = z.infer<typeof McpContextCompileOutputSchema>;
+
+// 7. skills_resolve (interactive MCP progressive skill discovery & full load)
+export const MCP_SKILLS_RESOLVE_MODES = ['catalog', 'full'] as const;
+export const McpSkillsResolveModeSchema = z.enum(MCP_SKILLS_RESOLVE_MODES);
+export type McpSkillsResolveMode = z.infer<typeof McpSkillsResolveModeSchema>;
+
+export const McpSkillsResolveInputSchema = z
+  .object({
+    mode: McpSkillsResolveModeSchema.optional(),
+    skill_id: SkillIdentifierSchema.optional(),
+    skill_name: z.string().trim().min(1).max(120).optional(),
+    repo_path: z.string().trim().min(1).optional(),
+    scope: SkillScopeSchema.optional(),
+    tenant_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type McpSkillsResolveInput = z.infer<typeof McpSkillsResolveInputSchema>;
+
+export const McpSkillCatalogItemSchema = z
+  .object({
+    id: SkillIdentifierSchema,
+    name: z.string().min(1),
+    description: z.string().min(1),
+    scope: SkillScopeSchema,
+    version: z.string().min(1),
+  })
+  .strict();
+export type McpSkillCatalogItem = z.infer<typeof McpSkillCatalogItemSchema>;
+
+export const McpSkillFullItemSchema = z
+  .object({
+    id: SkillIdentifierSchema,
+    name: z.string().min(1),
+    description: z.string().min(1),
+    scope: SkillScopeSchema,
+    version: z.string().min(1),
+    pack_id: SkillIdentifierSchema,
+    digest: ContentHashSchema,
+    content: z.string().max(SKILL_TEXT_MAX_BYTES),
+  })
+  .strict();
+export type McpSkillFullItem = z.infer<typeof McpSkillFullItemSchema>;
+
+export const McpSkillsResolveOutputSchema = z.object({
+  as_of: IsoUtcDatetimeSchema,
+  mode: McpSkillsResolveModeSchema,
+  agent: SkillAgentSchema,
+  catalog: z.array(McpSkillCatalogItemSchema).optional(),
+  skill: McpSkillFullItemSchema.optional(),
+});
+export type McpSkillsResolveOutput = z.infer<typeof McpSkillsResolveOutputSchema>;
 
 // Daemon health (internal UDS method, not exposed as MCP tool)
 export const SqliteIntegritySchema = z.object({
@@ -813,10 +904,12 @@ export const DAEMON_METHODS = [
   'telemetry_reset',
   'metrics_summary',
   'context_bootstrap',
+  'context_compile',
   'memory_search',
   'memory_get',
   'memory_propose',
   'memory_handoff',
+  'skills_resolve',
   'events.append',
   'work.link',
   'work.checkpoint',

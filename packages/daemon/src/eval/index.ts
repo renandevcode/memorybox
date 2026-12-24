@@ -45,3 +45,22 @@ export {
   type RunGoldenEvalOptions,
 } from './runner.js';
 export { formatEvalReportText, type FormatEvalReportOptions } from './formatter.js';
+export {
+  CONTEXT_COMPILE_EVAL_STRATA,
+  ContextCompileEvalCaseResultSchema,
+  ContextCompileEvalCaseSchema,
+  ContextCompileEvalDatasetSchema,
+  ContextCompileEvalItemSchema,
+  ContextCompileEvalReportSchema,
+  ContextCompileEvalStratumSchema,
+  ContextCompileEvalStratumSummarySchema,
+  formatContextCompileEvalReportText,
+  loadContextCompileEvalDataset,
+  runContextCompileEval,
+  type ContextCompileEvalCaseResult,
+  type ContextCompileEvalDataset,
+  type ContextCompileEvalReport,
+  type ContextCompileEvalStratum,
+  type ContextCompileEvalStratumSummary,
+  type RunContextCompileEvalOptions,
+} from './context-compile-eval.js';

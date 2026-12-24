@@ -1,5 +1,4 @@
 import {
-  AuthoritySchema,
   DecisionScopeSchema,
   ProvenanceIntegritySchema,
   ProvenanceOriginSchema,
@@ -191,7 +190,11 @@ export const WorkCheckpointOutputSchema = z.object({
 });
 export type WorkCheckpointOutput = z.infer<typeof WorkCheckpointOutputSchema>;
 
-// UDS RPC: notes.capture
+// UDS RPC: notes.capture (SEC-003: personal notes can never declare binding policy/decision authority)
+export const NOTES_CAPTURE_ALLOWED_AUTHORITIES = ['observation', 'convention'] as const;
+export const NotesCaptureAuthoritySchema = z.enum(NOTES_CAPTURE_ALLOWED_AUTHORITIES);
+export type NotesCaptureAuthority = z.infer<typeof NotesCaptureAuthoritySchema>;
+
 export const NotesCaptureInputSchema = z
   .object({
     text: z.string().trim().min(1).max(16_000),
@@ -201,7 +204,7 @@ export const NotesCaptureInputSchema = z
     source_ref: z.string().trim().min(1).max(240).optional(),
     related_paths: z.array(z.string().trim().min(1)).optional(),
     anchor: z.string().trim().min(1).max(240).optional(),
-    authority: AuthoritySchema.optional(),
+    authority: NotesCaptureAuthoritySchema.optional(),
     audience: z.array(z.string().trim().min(1).max(64)).optional(),
     channel: z.string().trim().min(1).max(64).optional(),
     human_message_id: z.string().trim().min(1).max(200).optional(),

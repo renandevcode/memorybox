@@ -268,22 +268,89 @@ export class ModuleMapResolver {
   }
 }
 
+export interface CodeGraphAffinityHints {
+  readonly relatedPaths?: readonly string[];
+  readonly symbolKeys?: readonly string[];
+  readonly symbolNames?: readonly string[];
+}
+
+const EXPLICIT_GLOBAL_ANCHORS: ReadonlySet<string> = new Set([
+  'repo:*',
+  'global',
+  'repo:all',
+  'repo',
+  '*',
+  'all',
+]);
+
+const EXPLICIT_GLOBAL_PATHS: ReadonlySet<string> = new Set(['*', '**', '.', './']);
+
+function isGlobalPathMarker(rawPath: string): boolean {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  return EXPLICIT_GLOBAL_PATHS.has(trimmed);
+}
+
 /**
- * Scores how strongly a MemoryItem is anchored to the target paths / resolved modules.
- * Higher score = stronger direct relevance:
+ * Returns true ONLY when a MemoryItem is an explicit repository/org-wide policy
+ * (`authority === 'policy'` or legacy `epistemic_type === 'constraint'`) explicitly marked
+ * as applicable across the whole repository (via global anchor/path marker or org-wide scope).
+ *
+ * Unanchored decisions, conventions, gotchas, observations, and non-global policies
+ * return false and are blocked from automatic injection by the unanchored barrier (B0-B).
+ */
+export function isExplicitGlobalPolicy(item: MemoryItem): boolean {
+  const isPolicyAuthority =
+    item.authority === 'policy' ||
+    (item.authority === undefined && item.epistemic_type === 'constraint');
+  if (!isPolicyAuthority) {
+    return false;
+  }
+
+  const trimmedAnchor =
+    item.anchor !== undefined && item.anchor !== null ? item.anchor.trim().toLowerCase() : '';
+  if (trimmedAnchor.length > 0 && EXPLICIT_GLOBAL_ANCHORS.has(trimmedAnchor)) {
+    return true;
+  }
+
+  if (item.related_paths.some((p) => isGlobalPathMarker(p))) {
+    return true;
+  }
+
+  // Org-wide policy with no narrow project/path/anchor restriction applies across all repos in the org.
+  if (
+    item.scope === 'org' &&
+    item.project_id === null &&
+    item.related_paths.length === 0 &&
+    trimmedAnchor.length === 0
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Scores how strongly a MemoryItem is anchored to the target paths, resolved modules,
+ * and optional `code.db` graph neighborhood.
+ * Higher score = stronger direct applicability:
  * - 100: direct file/prefix overlap with `touches_paths`
+ * - 90: connected via `code.db` depth-1 symbols/edges (imported/caller/test file or symbol anchor)
  * - 75: explicit `item.anchor` matches one of the resolved module anchors
  * - 50: `item.related_paths` overlaps a resolved module `pathPrefix`
- * - 20: repository/org-wide policy or constraint with no narrow path restriction
- * - 0: unrelated path-scoped item
+ * - 20: explicit repo/org-wide global policy (`isExplicitGlobalPolicy`)
+ * - 0: unanchored or unrelated item (blocked by the unanchored barrier)
  */
 export function scoreMemoryItemAffinity(
   item: MemoryItem,
   resolution: ModuleResolution,
   touchesPaths: readonly string[],
+  codeGraphHints?: CodeGraphAffinityHints,
 ): number {
   const normTouches = touchesPaths.map(normalizePosix).filter((p) => p.length > 0);
-  const normRelated = item.related_paths.map(normalizePosix).filter((p) => p.length > 0);
+  const normRelated = item.related_paths
+    .filter((p) => !isGlobalPathMarker(p))
+    .map(normalizePosix)
+    .filter((p) => p.length > 0);
 
   for (const rel of normRelated) {
     for (const touch of normTouches) {
@@ -295,6 +362,45 @@ export function scoreMemoryItemAffinity(
         matchesRulePattern(rel, touch)
       ) {
         return 100;
+      }
+    }
+  }
+
+  // Code-graph (code.db) symbol & depth-1 edge applicability
+  if (codeGraphHints !== undefined) {
+    const graphPaths = (codeGraphHints.relatedPaths ?? [])
+      .map(normalizePosix)
+      .filter((p) => p.length > 0);
+    for (const rel of normRelated) {
+      for (const graphPath of graphPaths) {
+        if (
+          rel === graphPath ||
+          graphPath.startsWith(`${rel}/`) ||
+          rel.startsWith(`${graphPath}/`) ||
+          matchesRulePattern(graphPath, rel) ||
+          matchesRulePattern(rel, graphPath)
+        ) {
+          return 90;
+        }
+      }
+    }
+
+    if (item.anchor !== undefined && item.anchor !== null && item.anchor.trim().length > 0) {
+      const anchorLower = item.anchor.trim().toLowerCase();
+      const strippedSymbolAnchor = anchorLower.startsWith('symbol:')
+        ? anchorLower.slice('symbol:'.length)
+        : anchorLower;
+      for (const symKey of codeGraphHints.symbolKeys ?? []) {
+        const keyLower = symKey.toLowerCase();
+        if (keyLower === anchorLower || keyLower === strippedSymbolAnchor) {
+          return 90;
+        }
+      }
+      for (const symName of codeGraphHints.symbolNames ?? []) {
+        const nameLower = symName.toLowerCase();
+        if (nameLower === anchorLower || nameLower === strippedSymbolAnchor) {
+          return 90;
+        }
       }
     }
   }
@@ -322,16 +428,7 @@ export function scoreMemoryItemAffinity(
     }
   }
 
-  // Unanchored / repo-wide constraints, policies, or decisions still apply
-  const isUnanchored =
-    normRelated.length === 0 && (item.anchor === undefined || item.anchor === null);
-  if (
-    isUnanchored &&
-    (item.authority === 'policy' ||
-      item.authority === 'decision' ||
-      item.epistemic_type === 'constraint' ||
-      item.epistemic_type === 'decision')
-  ) {
+  if (isExplicitGlobalPolicy(item)) {
     return 20;
   }
 

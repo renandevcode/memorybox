@@ -3,7 +3,9 @@ import { performance } from 'node:perf_hooks';
 import {
   PrepareContextRequestSchema,
   PrepareContextResponseSchema,
+  isBlockingAutonomousDegradation,
   type Authority,
+  type ContextAbstentionReason,
   type ContextDegradation,
   type PrepareContextRequest,
   type PrepareContextResponse,
@@ -12,6 +14,7 @@ import {
   err,
   generateUlid,
   ok,
+  type EpistemicType,
   type MemoryItem,
   type Result,
   type Scope,
@@ -22,6 +25,7 @@ import {
   ModuleMapResolver,
   scoreMemoryItemAffinity,
   type CodeBfsQueryResult,
+  type CodeGraphAffinityHints,
   type CodeIndexDatabase,
   type LeaseGuard,
   type LocalStorage,
@@ -29,6 +33,7 @@ import {
 } from '@memorybox/storage-local';
 import { assertHasCapability, assertProjectAllowed } from '../auth/session.js';
 import type { SessionRecord } from '../auth/token-store.js';
+import { formatCompactBriefingCard } from '../context-compiler.js';
 import { DaemonError } from '../errors.js';
 import { estimateMarkdownTokens, truncateText } from '../token-budget.js';
 
@@ -40,6 +45,14 @@ const AUTHORITY_PRIORITY: Readonly<Record<Authority, number>> = {
   decision: 2,
   convention: 3,
   observation: 4,
+};
+
+const EPISTEMIC_PRIORITY: Readonly<Record<EpistemicType, number>> = {
+  constraint: 1,
+  decision: 2,
+  gotcha: 3,
+  proposal: 4,
+  observation: 5,
 };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -137,19 +150,8 @@ function computeRevisionHash(prefix: string, items: readonly MemoryItem[]): stri
   return `${prefix}:${digest}`;
 }
 
-function formatMemoryItemLine(item: MemoryItem, includeBodySnippet: boolean): string {
-  const auth = effectiveAuthority(item);
-  const anchorTag =
-    item.anchor !== undefined && item.anchor !== null ? ` anchor=${item.anchor}` : '';
-  const base = `- [${auth}/${item.epistemic_type}${anchorTag}] (${item.id}) **${item.title}**: ${item.summary}`;
-  if (!includeBodySnippet) {
-    return base;
-  }
-  const compactBody = truncateText(item.body_md, 240);
-  if (compactBody.length === 0 || compactBody === item.summary) {
-    return base;
-  }
-  return `${base}\n  Detail: ${compactBody}`;
+function formatMemoryItemLine(item: MemoryItem): string {
+  return formatCompactBriefingCard(item);
 }
 
 function formatCheckpointSection(cp: WorkCheckpointRecord): string {
@@ -385,49 +387,6 @@ export class ContextCompileEngine {
       );
     }
 
-    // Filter by role/audience (SEC-009) and score module/path affinity
-    interface ScoredItem {
-      readonly item: MemoryItem;
-      readonly affinity: number;
-      readonly authorityRank: number;
-    }
-
-    const authorizedItems = activeItemsRes.value.filter((item) => isItemAllowedForRole(item, role));
-    const scoredItems: ScoredItem[] = [];
-    for (const item of authorizedItems) {
-      const affinity = scoreMemoryItemAffinity(
-        item,
-        moduleResolution,
-        request.repository.touches_paths,
-      );
-      if (affinity > 0) {
-        scoredItems.push({
-          item,
-          affinity,
-          authorityRank: AUTHORITY_PRIORITY[effectiveAuthority(item)],
-        });
-      }
-    }
-
-    scoredItems.sort((a, b) => {
-      if (a.authorityRank !== b.authorityRank) {
-        return a.authorityRank - b.authorityRank;
-      }
-      if (a.affinity !== b.affinity) {
-        return b.affinity - a.affinity;
-      }
-      return b.item.updated_at.localeCompare(a.item.updated_at);
-    });
-
-    const mandatoryItems = scoredItems.filter((entry) => isMandatoryItem(entry.item));
-    const optionalItems = scoredItems.filter((entry) => !isMandatoryItem(entry.item));
-
-    const knowledgeRevision = computeRevisionHash('know', authorizedItems);
-    const policyRevision = computeRevisionHash(
-      'pol',
-      mandatoryItems.map((m) => m.item),
-    );
-
     // Load active WorkCheckpoint ONLY for non-checker roles (SEC-006: no Maker prose for Checker)
     let activeCheckpoint: WorkCheckpointRecord | null = null;
     if (!isChecker) {
@@ -451,10 +410,13 @@ export class ContextCompileEngine {
 
     // -------------------------------------------------------------------------
     // Phase 2 (OPTIONAL ENRICHMENT — bounded by deadline_ms, never affects auth)
+    // Runs before affinity scoring so fresh code.db symbols/edges can inform applicability.
     // -------------------------------------------------------------------------
     let bfsResult: CodeBfsQueryResult | null = null;
     let recentGateFailures: readonly RecentGateFailureRecord[] = [];
     let deadlineExceeded = false;
+
+    const blockedBeforeEnrichment = [...degradations].some(isBlockingAutonomousDegradation);
 
     if (elapsedMs() >= deadlineMs) {
       deadlineExceeded = true;
@@ -462,7 +424,7 @@ export class ContextCompileEngine {
       warnings.push(
         `Context compilation exceeded deadline (${String(Math.round(elapsedMs()))}ms >= ${String(deadlineMs)}ms); degraded to core checkpoint + mandatory policies`,
       );
-    } else if (!isChecker && !this.continuityOnly) {
+    } else if (!isChecker && !this.continuityOnly && !blockedBeforeEnrichment) {
       // Code index BFS depth-1 (best-effort, < 15ms)
       const remainingMs = deadlineMs - elapsedMs();
       if (remainingMs < 5) {
@@ -504,6 +466,83 @@ export class ContextCompileEngine {
         }
       }
     }
+
+    // Build optional code.db graph hints for applicability scoring
+    let codeGraphHints: CodeGraphAffinityHints | undefined;
+    if (bfsResult !== null && !bfsResult.stale) {
+      const graphPathSet = new Set<string>();
+      const symbolNameSet = new Set<string>();
+      for (const snippet of bfsResult.snippets) {
+        graphPathSet.add(snippet.path);
+        symbolNameSet.add(snippet.name);
+      }
+      for (const ptr of bfsResult.pointers) {
+        graphPathSet.add(ptr.path);
+      }
+      if (graphPathSet.size > 0 || bfsResult.symbols.length > 0) {
+        codeGraphHints = {
+          relatedPaths: [...graphPathSet],
+          symbolKeys: bfsResult.symbols,
+          symbolNames: [...symbolNameSet],
+        };
+      }
+    }
+
+    // Deterministic selection order (B0-B):
+    // (1) authorization & validity -> (2) applicability/affinity -> (3) authority/epistemic -> (4) token budget
+    interface ScoredItem {
+      readonly item: MemoryItem;
+      readonly affinity: number;
+      readonly authorityRank: number;
+      readonly epistemicRank: number;
+    }
+
+    const authorizedItems = activeItemsRes.value.filter((item) => isItemAllowedForRole(item, role));
+    const scoredItems: ScoredItem[] = [];
+    for (const item of authorizedItems) {
+      const affinity = scoreMemoryItemAffinity(
+        item,
+        moduleResolution,
+        request.repository.touches_paths,
+        codeGraphHints,
+      );
+      if (affinity > 0) {
+        scoredItems.push({
+          item,
+          affinity,
+          authorityRank: AUTHORITY_PRIORITY[effectiveAuthority(item)],
+          epistemicRank: EPISTEMIC_PRIORITY[item.epistemic_type],
+        });
+      }
+    }
+
+    scoredItems.sort((a, b) => {
+      if (a.affinity !== b.affinity) {
+        return b.affinity - a.affinity;
+      }
+      if (a.authorityRank !== b.authorityRank) {
+        return a.authorityRank - b.authorityRank;
+      }
+      if (a.epistemicRank !== b.epistemicRank) {
+        return a.epistemicRank - b.epistemicRank;
+      }
+      if (a.item.updated_at !== b.item.updated_at) {
+        return b.item.updated_at.localeCompare(a.item.updated_at);
+      }
+      return b.item.id.localeCompare(a.item.id);
+    });
+
+    const mandatoryItems = scoredItems.filter((entry) => isMandatoryItem(entry.item));
+    const applicablePolicyItems = mandatoryItems.filter(
+      (entry) => effectiveAuthority(entry.item) === 'policy',
+    );
+    const optionalItems = scoredItems.filter((entry) => !isMandatoryItem(entry.item));
+
+    const knowledgeRevision = computeRevisionHash('know', authorizedItems);
+    const policyRevision = computeRevisionHash(
+      'pol',
+      mandatoryItems.map((m) => m.item),
+    );
 
     // -------------------------------------------------------------------------
     // Phase 3: Priority-Ordered Briefing Assembly within `token_budget`
@@ -555,30 +594,35 @@ export class ContextCompileEngine {
       }
     }
 
-    // Priority 2: Mandatory Policies & Anchored Decisions
+    // Priority 2: Mandatory Policies & Anchored Decisions (lean <= 45 token cards)
     if (mandatoryItems.length > 0) {
       const lines: string[] = ['## Binding Decisions & Policies'];
       for (const entry of mandatoryItems) {
-        const line = formatMemoryItemLine(entry.item, !isChecker);
+        const line = formatMemoryItemLine(entry.item);
         const candidateSection = [...lines, line].join('\n');
         if (currentTokens(candidateSection) <= tokenBudget) {
           lines.push(line);
           includedFactIds.push(entry.item.id);
         } else {
-          const compactLine = formatMemoryItemLine(entry.item, false);
-          const compactCandidate = [...lines, compactLine].join('\n');
-          if (currentTokens(compactCandidate) <= tokenBudget) {
-            lines.push(compactLine);
-            includedFactIds.push(entry.item.id);
-          } else {
-            budgetTrimmed = true;
-            break;
-          }
+          budgetTrimmed = true;
+          break;
         }
       }
       if (lines.length > 1) {
         sections.push(lines.join('\n'));
       }
+    }
+
+    const missingMandatoryPolicies = applicablePolicyItems.filter(
+      (entry) => !includedFactIds.includes(entry.item.id),
+    );
+    if (missingMandatoryPolicies.length > 0) {
+      budgetTrimmed = true;
+      degradations.add('TOKEN_BUDGET_EXCEEDED');
+      degradations.add('MANDATORY_POLICY_MISSING');
+      warnings.push(
+        `Mandatory policy item(s) could not fit within token_budget=${String(tokenBudget)} (${missingMandatoryPolicies.map((m) => m.item.id).join(', ')}). Split the task or increase token_budget before retrying.`,
+      );
     }
 
     if (isChecker) {
@@ -646,11 +690,11 @@ export class ContextCompileEngine {
         }
       }
 
-      // Priority 4: Optional Anchored Facts (conventions, gotchas, observations)
+      // Priority 4: Optional Anchored Facts (conventions, gotchas, observations — lean <= 45 token cards)
       if (optionalItems.length > 0) {
         const optLines: string[] = ['## Anchored Conventions & Gotchas'];
         for (const entry of optionalItems) {
-          const line = formatMemoryItemLine(entry.item, false);
+          const line = formatMemoryItemLine(entry.item);
           if (currentTokens([...optLines, line].join('\n')) <= tokenBudget) {
             optLines.push(line);
             includedFactIds.push(entry.item.id);
@@ -705,16 +749,55 @@ export class ContextCompileEngine {
     let rawBriefing = sections.join('\n\n');
     if (estimateMarkdownTokens(rawBriefing) > tokenBudget) {
       degradations.add('TOKEN_BUDGET_EXCEEDED');
+      if (applicablePolicyItems.length > 0 && !degradations.has('MANDATORY_POLICY_MISSING')) {
+        degradations.add('MANDATORY_POLICY_MISSING');
+        warnings.push(
+          `Mandatory policy item(s) exceeded token_budget=${String(tokenBudget)} during final budget clamp. Split the task or increase token_budget before retrying.`,
+        );
+      }
       const maxChars = Math.max(32, Math.floor(tokenBudget * 3.2));
       rawBriefing = `${rawBriefing.slice(0, maxChars).trimEnd()}\n…[truncated to token_budget]`;
     }
 
-    // SEC-008: Mandatory deterministic redaction BEFORE hashing or persisting snapshot
-    const redactedBriefing = redactText(rawBriefing).redacted;
+    const degradationList = [...degradations];
+    const isFailClosedBlocked = degradationList.some(isBlockingAutonomousDegradation);
+
+    // Explicit abstention (B0-B): when not fail-closed blocked, if no applicable items,
+    // no mandatory policies, no active checkpoint/gate failures, and no real code context match,
+    // abstain cleanly with empty briefing and explicit metadata instead of filling tokens with noise.
+    const hasRealCodeContext =
+      !isChecker &&
+      !deadlineExceeded &&
+      !this.continuityOnly &&
+      bfsResult !== null &&
+      !bfsResult.stale &&
+      (bfsResult.snippets.length > 0 || bfsResult.pointers.length > 0);
+    const shouldAbstain =
+      !isFailClosedBlocked &&
+      scoredItems.length === 0 &&
+      applicablePolicyItems.length === 0 &&
+      activeCheckpoint === null &&
+      recentGateFailures.length === 0 &&
+      !hasRealCodeContext;
+    const abstentionReason: ContextAbstentionReason | undefined = shouldAbstain
+      ? 'NO_APPLICABLE_CONTEXT'
+      : undefined;
+    if (shouldAbstain) {
+      warnings.push(
+        'Abstained (NO_APPLICABLE_CONTEXT): no applicable memories, mandatory policies, or code context matched the target task.',
+      );
+    }
+
+    const zeroPayload = isFailClosedBlocked || shouldAbstain;
+
+    // SEC-008 + Fail-closed daemon barrier + explicit abstention:
+    // Any blocked or abstained response zeroes briefing, fact_ids, and symbols inside the daemon.
+    const redactedBriefing = zeroPayload ? '' : redactText(rawBriefing).redacted;
+    const finalFactIds = zeroPayload ? [] : includedFactIds;
+    const finalSymbols = zeroPayload ? [] : includedSymbols;
     const redactedWarnings = warnings.map((w) => redactText(w).redacted);
     const briefingHash = sha256Prefixed(redactedBriefing);
     const snapshotId = `snap_${generateUlid()}`;
-    const degradationList = [...degradations];
 
     // Persist redacted snapshot for bounded replay auditing (CONTRACTS_SPEC §6)
     this.storage.saveCompiledSnapshot({
@@ -724,8 +807,8 @@ export class ContextCompileEngine {
       execution_role: role,
       briefing_hash: briefingHash,
       briefing_redacted: redactedBriefing,
-      fact_ids: includedFactIds,
-      symbols: includedSymbols,
+      fact_ids: finalFactIds,
+      symbols: finalSymbols,
       degradation_reasons: degradationList,
       created_at: nowIso,
     });
@@ -737,14 +820,17 @@ export class ContextCompileEngine {
       briefing_hash: briefingHash,
       knowledge_revision: knowledgeRevision,
       policy_revision: policyRevision,
-      ...(bfsResult?.indexRevision !== undefined
+      ...(!zeroPayload && bfsResult?.indexRevision !== undefined
         ? { code_index_revision: bfsResult.indexRevision }
         : {}),
       observed_sequence: observedSequence,
-      fact_ids: includedFactIds,
-      symbols: includedSymbols,
+      fact_ids: finalFactIds,
+      symbols: finalSymbols,
       degradation_reasons: degradationList,
       warnings: redactedWarnings,
+      ...(shouldAbstain
+        ? { abstained: true, abstention_reason: abstentionReason }
+        : { abstained: false }),
     };
 
     const validated = PrepareContextResponseSchema.safeParse(responseCandidate);

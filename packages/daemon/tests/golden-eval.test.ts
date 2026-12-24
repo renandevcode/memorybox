@@ -2,16 +2,28 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  CONTEXT_COMPILE_EVAL_STRATA,
   DEFAULT_MIN_ACCURACY,
   EVAL_CATEGORIES,
+  formatContextCompileEvalReportText,
   formatEvalReportText,
+  loadContextCompileEvalDataset,
   loadGoldenEvalDataset,
+  runContextCompileEval,
   runGoldenEval,
   type GoldenEvalDataset,
 } from '../src/eval/index.js';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GOLDEN_DATASET_PATH = path.resolve(CURRENT_DIR, '..', '..', '..', 'evals', 'golden-30.json');
+const COMPILE_DATASET_PATH = path.resolve(
+  CURRENT_DIR,
+  '..',
+  '..',
+  '..',
+  'evals',
+  'context-compile-b0.json',
+);
 
 describe('Golden 30 Eval Suite & Kill Gate', () => {
   it('validates evals/golden-30.json structure (30 unique cases across all mandatory categories and negative guardrails)', async () => {
@@ -144,5 +156,47 @@ describe('Golden 30 Eval Suite & Kill Gate', () => {
     expect(lowAccReport.value.accuracy).toBeLessThan(0.8);
     expect(lowAccReport.value.gate_passed).toBe(false);
     expect(lowAccReport.value.gate_failure_reasons.some((r) => r.includes('Kill Gate'))).toBe(true);
+  });
+
+  it('executes complementary context.compile B0 eval suite across all 3 strata and fails Kill Gate on any regression', async () => {
+    const loaded = await loadContextCompileEvalDataset(COMPILE_DATASET_PATH);
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) throw loaded.error;
+
+    for (const stratum of CONTEXT_COMPILE_EVAL_STRATA) {
+      expect(loaded.value.cases.some((c) => c.stratum === stratum)).toBe(true);
+    }
+
+    const res = await runContextCompileEval({
+      dataset: loaded.value,
+      datasetPath: COMPILE_DATASET_PATH,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw res.error;
+
+    expect(res.value.total).toBeGreaterThanOrEqual(3);
+    expect(res.value.failed).toBe(0);
+    expect(res.value.gate_passed).toBe(true);
+    expect(res.value.avg_card_tokens).toBeLessThanOrEqual(45);
+
+    const formatted = formatContextCompileEvalReportText(res.value, { verbose: true });
+    expect(formatted).toContain('clean_abstention');
+    expect(formatted).toContain('anchored_decision');
+    expect(formatted).toContain('noise_isolation');
+    expect(formatted).toContain('PASS');
+
+    // Negative check: failing any single compile case fails the Kill Gate
+    const mutated = {
+      ...loaded.value,
+      cases: loaded.value.cases.map((c, idx) =>
+        idx === 0 ? { ...c, expect: { ...c.expect, abstained: false } } : c,
+      ),
+    };
+    const failedRes = await runContextCompileEval({ dataset: mutated });
+    expect(failedRes.ok).toBe(true);
+    if (failedRes.ok) {
+      expect(failedRes.value.failed).toBeGreaterThanOrEqual(1);
+      expect(failedRes.value.gate_passed).toBe(false);
+    }
   });
 });

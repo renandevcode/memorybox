@@ -24,6 +24,10 @@ export function isBlockingAutonomousDegradation(reason: ContextDegradation): boo
   return reason === 'AUTHORIZATION_UNAVAILABLE' || reason === 'MANDATORY_POLICY_MISSING';
 }
 
+export const CONTEXT_ABSTENTION_REASONS = ['NO_APPLICABLE_CONTEXT'] as const;
+export const ContextAbstentionReasonSchema = z.enum(CONTEXT_ABSTENTION_REASONS);
+export type ContextAbstentionReason = z.infer<typeof ContextAbstentionReasonSchema>;
+
 export const ObservedSequenceMapSchema = z.record(
   z.string().min(1),
   z.number().int().nonnegative(),
@@ -65,5 +69,7 @@ export const PrepareContextResponseSchema = z.object({
   symbols: z.array(z.string().min(1)),
   degradation_reasons: z.array(ContextDegradationSchema),
   warnings: z.array(z.string()),
+  abstained: z.boolean().optional(),
+  abstention_reason: ContextAbstentionReasonSchema.optional(),
 });
 export type PrepareContextResponse = z.infer<typeof PrepareContextResponseSchema>;

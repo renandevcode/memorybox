@@ -245,9 +245,29 @@ describe('@memorybox/contracts — PrepareContext, PlanSpec, CheckerResult, Appr
     );
 
     expect(ContextDegradationSchema.parse('DEADLINE_EXCEEDED')).toBe('DEADLINE_EXCEEDED');
+    expect(ContextDegradationSchema.parse('MANDATORY_POLICY_MISSING')).toBe(
+      'MANDATORY_POLICY_MISSING',
+    );
     expect(isBlockingAutonomousDegradation('AUTHORIZATION_UNAVAILABLE')).toBe(true);
     expect(isBlockingAutonomousDegradation('MANDATORY_POLICY_MISSING')).toBe(true);
     expect(isBlockingAutonomousDegradation('MEMORY_UNAVAILABLE')).toBe(false);
+
+    // Schema v1 retrocompatibility: fail-closed zeroed response with MANDATORY_POLICY_MISSING
+    const zeroedBlockedResp = PrepareContextResponseSchema.parse({
+      ...VALID_PREPARE_CONTEXT_RESPONSE,
+      briefing: '',
+      fact_ids: [],
+      symbols: [],
+      degradation_reasons: ['TOKEN_BUDGET_EXCEEDED', 'MANDATORY_POLICY_MISSING'],
+      warnings: [
+        'Mandatory policy item(s) could not fit within token_budget. Split the task or increase token_budget.',
+      ],
+    });
+    expect(zeroedBlockedResp.schema_version).toBe(1);
+    expect(zeroedBlockedResp.briefing).toBe('');
+    expect(zeroedBlockedResp.fact_ids).toEqual([]);
+    expect(zeroedBlockedResp.symbols).toEqual([]);
+    expect(zeroedBlockedResp.degradation_reasons).toContain('MANDATORY_POLICY_MISSING');
   });
 
   it('validates PlanSpec and rejects arbitrary shell commands in acceptance.cmd or broken task DAGs', () => {

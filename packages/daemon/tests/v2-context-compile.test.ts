@@ -14,6 +14,12 @@ import {
 import { CodeIndexDatabase, LeaseGuard, LocalStorage } from '@memorybox/storage-local';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionRecord } from '../src/auth/token-store.js';
+import {
+  COMPACT_CARD_MAX_TOKENS,
+  formatCompactBriefingCard,
+  renderCompactBootstrapBriefing,
+} from '../src/context-compiler.js';
+import { estimateMarkdownTokens } from '../src/token-budget.js';
 import { ToolRouter } from '../src/tool-router.js';
 import { ContextCompileEngine } from '../src/v2/context-compile.js';
 
@@ -347,7 +353,7 @@ describe('context.compile() engine & security invariants (P3A)', () => {
         now: () => new Date('2026-12-21T15:00:00.000Z'),
       });
 
-      // 1. Disallowed provider in processing_policy
+      // 1. Disallowed provider in processing_policy -> fail-closed zeroed payload inside daemon
       const wrongProvider = engine.compile(
         makeSession(),
         makeRequest({
@@ -361,9 +367,19 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       expect(wrongProvider.ok).toBe(true);
       if (wrongProvider.ok) {
         expect(wrongProvider.value.degradation_reasons).toContain('AUTHORIZATION_UNAVAILABLE');
+        expect(wrongProvider.value.briefing).toBe('');
+        expect(wrongProvider.value.fact_ids).toEqual([]);
+        expect(wrongProvider.value.symbols).toEqual([]);
+        const savedSnap = env.storage.getCompiledSnapshotById(wrongProvider.value.snapshot_id);
+        expect(savedSnap.ok).toBe(true);
+        if (savedSnap.ok) {
+          expect(savedSnap.value?.briefing_redacted).toBe('');
+          expect(savedSnap.value?.fact_ids).toEqual([]);
+          expect(savedSnap.value?.symbols).toEqual([]);
+        }
       }
 
-      // 2. local_only=true with cloud provider
+      // 2. local_only=true with cloud provider -> fail-closed zeroed payload inside daemon
       const localOnly = engine.compile(
         makeSession(),
         makeRequest({
@@ -377,9 +393,12 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       expect(localOnly.ok).toBe(true);
       if (localOnly.ok) {
         expect(localOnly.value.degradation_reasons).toContain('AUTHORIZATION_UNAVAILABLE');
+        expect(localOnly.value.briefing).toBe('');
+        expect(localOnly.value.fact_ids).toEqual([]);
+        expect(localOnly.value.symbols).toEqual([]);
       }
 
-      // 3. Expired corporate lease on tenant-scoped request -> AUTHORIZATION_UNAVAILABLE + MANDATORY_POLICY_MISSING
+      // 3. Expired corporate lease on tenant-scoped request -> AUTHORIZATION_UNAVAILABLE + MANDATORY_POLICY_MISSING + zeroed payload
       const expiredPayload = createLeasePayload({
         tenant_id: 'ten_acme',
         user_id: 'renan',
@@ -416,9 +435,12 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       if (blockedLease.ok) {
         expect(blockedLease.value.degradation_reasons).toContain('AUTHORIZATION_UNAVAILABLE');
         expect(blockedLease.value.degradation_reasons).toContain('MANDATORY_POLICY_MISSING');
+        expect(blockedLease.value.briefing).toBe('');
+        expect(blockedLease.value.fact_ids).toEqual([]);
+        expect(blockedLease.value.symbols).toEqual([]);
       }
 
-      // 4. Contested mandatory policy in local project scope -> MANDATORY_POLICY_MISSING
+      // 4. Contested mandatory policy in local project scope -> MANDATORY_POLICY_MISSING + zeroed payload
       const contestedPolicy = createItem({
         scope: 'project',
         lifecycle: 'contested',
@@ -433,6 +455,9 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       expect(contestedRes.ok).toBe(true);
       if (contestedRes.ok) {
         expect(contestedRes.value.degradation_reasons).toContain('MANDATORY_POLICY_MISSING');
+        expect(contestedRes.value.briefing).toBe('');
+        expect(contestedRes.value.fact_ids).toEqual([]);
+        expect(contestedRes.value.symbols).toEqual([]);
       }
     } finally {
       env.codeIndex.close();
@@ -488,7 +513,32 @@ describe('context.compile() engine & security invariants (P3A)', () => {
         expect(savedSnap.value?.briefing_hash).toBe(lagged.value.briefing_hash);
       }
 
-      // DEADLINE_EXCEEDED degrades optional code.db enrichment while STILL enforcing auth fail-closed
+      // DEADLINE_EXCEEDED with allowed provider degrades optional code.db while preserving mandatory policy
+      let allowedClockTick = 0;
+      const slowAllowedClockEngine = new ContextCompileEngine({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        now: () => new Date('2026-12-21T15:00:00.000Z'),
+        clockMs: () => {
+          allowedClockTick += 1;
+          return allowedClockTick === 1 ? 0 : 350;
+        },
+      });
+      const timedOutAllowed = slowAllowedClockEngine.compile(
+        makeSession(),
+        makeRequest({ deadline_ms: 300 }),
+      );
+      expect(timedOutAllowed.ok).toBe(true);
+      if (timedOutAllowed.ok) {
+        expect(timedOutAllowed.value.degradation_reasons).toContain('DEADLINE_EXCEEDED');
+        expect(timedOutAllowed.value.degradation_reasons).not.toContain(
+          'AUTHORIZATION_UNAVAILABLE',
+        );
+        expect(timedOutAllowed.value.symbols).toEqual([]);
+        expect(timedOutAllowed.value.fact_ids).toContain(secretPolicy.id);
+      }
+
+      // DEADLINE_EXCEEDED + disallowed provider STILL enforces auth fail-closed with zeroed payload
       let clockTick = 0;
       const slowClockEngine = new ContextCompileEngine({
         storage: env.storage,
@@ -514,18 +564,48 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       expect(timedOut.ok).toBe(true);
       if (timedOut.ok) {
         expect(timedOut.value.degradation_reasons).toContain('DEADLINE_EXCEEDED');
-        // Auth check was NOT bypassed despite deadline expiration!
+        // Auth check was NOT bypassed despite deadline expiration, and daemon zeroed payload!
         expect(timedOut.value.degradation_reasons).toContain('AUTHORIZATION_UNAVAILABLE');
-        // Optional code snippets skipped, mandatory policy kept
+        expect(timedOut.value.briefing).toBe('');
+        expect(timedOut.value.fact_ids).toEqual([]);
         expect(timedOut.value.symbols).toEqual([]);
-        expect(timedOut.value.fact_ids).toContain(secretPolicy.id);
       }
 
-      // TOKEN_BUDGET_EXCEEDED trims gracefully
+      // Mandatory policy above token_budget triggers MANDATORY_POLICY_MISSING + TOKEN_BUDGET_EXCEEDED + zeroed payload + warning
       const tinyBudget = engine.compile(makeSession(), makeRequest({ token_budget: 80 }));
       expect(tinyBudget.ok).toBe(true);
       if (tinyBudget.ok) {
         expect(tinyBudget.value.degradation_reasons).toContain('TOKEN_BUDGET_EXCEEDED');
+        expect(tinyBudget.value.degradation_reasons).toContain('MANDATORY_POLICY_MISSING');
+        expect(tinyBudget.value.briefing).toBe('');
+        expect(tinyBudget.value.fact_ids).toEqual([]);
+        expect(tinyBudget.value.symbols).toEqual([]);
+        expect(
+          tinyBudget.value.warnings.some(
+            (w) => /split the task/i.test(w) && /token_budget/i.test(w),
+          ),
+        ).toBe(true);
+      }
+
+      // Optional overflow (when all mandatory policies fit) trims gracefully without MANDATORY_POLICY_MISSING
+      for (let i = 0; i < 6; i += 1) {
+        const optConvention = createItem({
+          authority: 'convention',
+          epistemic_type: 'gotcha',
+          title: `Optional Billing Convention ${String(i)}`,
+          summary: `Optional guidance note number ${String(i)} `.repeat(6).trim(),
+          body_md: `Optional detail ${String(i)}`,
+          anchor: 'domain:billing',
+        });
+        expect(env.storage.upsertIndexedItem(optConvention).ok).toBe(true);
+      }
+      const optionalTrimRes = engine.compile(makeSession(), makeRequest({ token_budget: 260 }));
+      expect(optionalTrimRes.ok).toBe(true);
+      if (optionalTrimRes.ok) {
+        expect(optionalTrimRes.value.degradation_reasons).toContain('TOKEN_BUDGET_EXCEEDED');
+        expect(optionalTrimRes.value.degradation_reasons).not.toContain('MANDATORY_POLICY_MISSING');
+        expect(optionalTrimRes.value.fact_ids).toContain(secretPolicy.id);
+        expect(optionalTrimRes.value.briefing.length).toBeGreaterThan(0);
       }
     } finally {
       env.codeIndex.close();
@@ -573,6 +653,318 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       latencies.sort((a, b) => a - b);
       const p95 = latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))]!;
       expect(p95).toBeLessThan(200);
+    } finally {
+      env.codeIndex.close();
+      env.storage.close();
+    }
+  });
+
+  it('B0-B stress: 30 and 100 unanchored decisions never inflate briefing or evict active file/module context', () => {
+    for (const unanchoredCount of [30, 100]) {
+      const env = setupFixtureEnv();
+      try {
+        const anchoredDecision = createItem({
+          scope: 'project',
+          authority: 'decision',
+          epistemic_type: 'decision',
+          title: 'Invoice BRL Rounding Rule',
+          summary: 'Round invoice totals half-even to 2 decimals',
+          body_md: 'File-specific rounding rule for invoice.ts.',
+          related_paths: ['packages/billing/src/invoice.ts'],
+          anchor: null,
+        });
+        expect(env.storage.upsertIndexedItem(anchoredDecision).ok).toBe(true);
+
+        for (let i = 0; i < unanchoredCount; i += 1) {
+          const unanchored = createItem({
+            scope: 'project',
+            authority: 'decision',
+            epistemic_type: 'decision',
+            title: `Unanchored Decision #${String(i)}`,
+            summary: `Generic unanchored historical decision number ${String(i)}`,
+            body_md: `UNANCHORED_NOISE_${String(i)} should never auto-inject.`,
+            related_paths: [],
+            anchor: null,
+            updated_at: `2026-12-21T14:${String(i % 60).padStart(2, '0')}:00.000Z`,
+          });
+          expect(env.storage.upsertIndexedItem(unanchored).ok).toBe(true);
+        }
+
+        const engine = new ContextCompileEngine({
+          storage: env.storage,
+          codeIndex: env.codeIndex,
+          now: () => new Date('2026-12-21T15:00:00.000Z'),
+        });
+
+        const res = engine.compile(makeSession(), makeRequest({ token_budget: 1200 }));
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+
+        expect(res.value.abstained).toBe(false);
+        expect(res.value.fact_ids).toEqual([anchoredDecision.id]);
+        expect(res.value.briefing).toContain('Invoice BRL Rounding Rule');
+        expect(res.value.briefing).not.toContain('UNANCHORED_NOISE_');
+        expect(res.value.briefing).not.toContain('Unanchored Decision #');
+        expect(res.value.symbols.length).toBeGreaterThan(0);
+      } finally {
+        env.codeIndex.close();
+        env.storage.close();
+      }
+    }
+  });
+
+  it('B0-B stress: 40 generic policies never evict or outrank a specific decision anchored to the edited file', () => {
+    const env = setupFixtureEnv();
+    try {
+      const fileDecision = createItem({
+        scope: 'project',
+        authority: 'decision',
+        epistemic_type: 'decision',
+        title: 'Invoice Precision Decision',
+        summary: 'Use integer cents inside computeTax before final rounding',
+        body_md: 'Specific anchored decision for invoice.ts.',
+        related_paths: ['packages/billing/src/invoice.ts'],
+        anchor: null,
+      });
+      expect(env.storage.upsertIndexedItem(fileDecision).ok).toBe(true);
+
+      // Part A: 40 unanchored/non-global generic policies are blocked by unanchored barrier even under tight budget
+      for (let i = 0; i < 40; i += 1) {
+        const unanchoredPolicy = createItem({
+          scope: 'project',
+          authority: 'policy',
+          epistemic_type: 'constraint',
+          title: `Unanchored Generic Policy #${String(i)}`,
+          summary: `Generic project policy ${String(i)} without path or global anchor`,
+          body_md: `GENERIC_UNANCHORED_POLICY_${String(i)}`,
+          related_paths: [],
+          anchor: null,
+        });
+        expect(env.storage.upsertIndexedItem(unanchoredPolicy).ok).toBe(true);
+      }
+
+      const engine = new ContextCompileEngine({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        now: () => new Date('2026-12-21T15:00:00.000Z'),
+      });
+
+      const tightRes = engine.compile(makeSession(), makeRequest({ token_budget: 600 }));
+      expect(tightRes.ok).toBe(true);
+      if (!tightRes.ok) return;
+      expect(tightRes.value.degradation_reasons).not.toContain('MANDATORY_POLICY_MISSING');
+      expect(tightRes.value.fact_ids).toEqual([fileDecision.id]);
+      expect(tightRes.value.briefing).toContain('Invoice Precision Decision');
+
+      // Part B: 40 explicitly global repo-wide policies (anchor='repo:*') rank strictly AFTER the file-anchored decision
+      for (let i = 0; i < 40; i += 1) {
+        const globalPolicy = createItem({
+          scope: 'project',
+          authority: 'policy',
+          epistemic_type: 'constraint',
+          title: `Global Repo Policy ${String(i)}`,
+          summary: `Keep check ${String(i)} deterministic`,
+          body_md: `Global repo policy ${String(i)}.`,
+          related_paths: [],
+          anchor: 'repo:*',
+        });
+        expect(env.storage.upsertIndexedItem(globalPolicy).ok).toBe(true);
+      }
+
+      const fullRes = engine.compile(makeSession(), makeRequest({ token_budget: 3500 }));
+      expect(fullRes.ok).toBe(true);
+      if (!fullRes.ok) return;
+      expect(fullRes.value.degradation_reasons).not.toContain('MANDATORY_POLICY_MISSING');
+      expect(fullRes.value.fact_ids[0]).toBe(fileDecision.id);
+      expect(fullRes.value.fact_ids).toHaveLength(41);
+      expect(fullRes.value.briefing).toContain('Invoice Precision Decision');
+    } finally {
+      env.codeIndex.close();
+      env.storage.close();
+    }
+  });
+
+  it('B0-B: incorporates code.db symbol/edge affinity and abstains cleanly when nothing is applicable', () => {
+    const env = setupFixtureEnv();
+    try {
+      // Seed an item anchored strictly to the depth-1 test file / symbol discovered via code.db
+      const graphAnchoredItem = createItem({
+        scope: 'project',
+        authority: 'convention',
+        epistemic_type: 'gotcha',
+        title: 'ComputeTax Test Edge Gotcha',
+        summary: 'Keep invoice.test.ts deterministic without floating drift',
+        body_md: 'Graph-linked gotcha discovered through code.db symbol anchor.',
+        related_paths: [],
+        anchor: 'symbol:computeTax',
+      });
+      // Seed an unrelated decision anchored to another module
+      const unrelatedItem = createItem({
+        scope: 'project',
+        authority: 'decision',
+        epistemic_type: 'decision',
+        title: 'Auth Session Cookie Rule',
+        summary: 'Use HttpOnly cookies in auth module',
+        body_md: 'Only applies to packages/auth.',
+        related_paths: ['packages/auth/src/session.ts'],
+        anchor: 'domain:auth',
+      });
+      expect(env.storage.upsertIndexedItem(graphAnchoredItem).ok).toBe(true);
+      expect(env.storage.upsertIndexedItem(unrelatedItem).ok).toBe(true);
+
+      const engine = new ContextCompileEngine({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        now: () => new Date('2026-12-21T15:00:00.000Z'),
+      });
+
+      // 1. Editing invoice.ts picks up symbol:computeTax via code.db graph affinity (90)
+      const graphRes = engine.compile(makeSession(), makeRequest());
+      expect(graphRes.ok).toBe(true);
+      if (!graphRes.ok) return;
+      expect(graphRes.value.abstained).toBe(false);
+      expect(graphRes.value.fact_ids).toContain(graphAnchoredItem.id);
+      expect(graphRes.value.fact_ids).not.toContain(unrelatedItem.id);
+
+      // 2. Task touching an unrelated file with no applicable memories/policies/code abstains cleanly
+      const abstainRes = engine.compile(
+        makeSession(),
+        makeRequest({
+          repository: {
+            base_sha: env.baseSha,
+            touches_paths: ['packages/unrelated-empty/src/noop.ts'],
+          },
+          work_item: {
+            work_item_id: generateUlid(),
+            workspace_id: 'local',
+            repo_id: 'repo_p3a',
+            epoch: 0,
+            title: 'Unrelated isolated edit',
+            touches_paths: ['packages/unrelated-empty/src/noop.ts'],
+          },
+        }),
+      );
+      expect(abstainRes.ok).toBe(true);
+      if (!abstainRes.ok) return;
+      expect(abstainRes.value.abstained).toBe(true);
+      expect(abstainRes.value.abstention_reason).toBe('NO_APPLICABLE_CONTEXT');
+      expect(abstainRes.value.briefing).toBe('');
+      expect(abstainRes.value.fact_ids).toEqual([]);
+      expect(abstainRes.value.symbols).toEqual([]);
+      expect(abstainRes.value.degradation_reasons).toEqual([]);
+      expect(abstainRes.value.warnings.some((w) => w.includes('NO_APPLICABLE_CONTEXT'))).toBe(true);
+    } finally {
+      env.codeIndex.close();
+      env.storage.close();
+    }
+  });
+
+  it('B0-B compact cards: averages and caps <= 45 tokens/card with no verbose provenance in briefing while keeping provenance in receipts/storage', async () => {
+    const env = setupFixtureEnv();
+    try {
+      const seededIds: string[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        const verboseItem = createItem({
+          scope: 'project',
+          authority: i % 2 === 0 ? 'decision' : 'convention',
+          epistemic_type: i % 2 === 0 ? 'decision' : 'gotcha',
+          title: `Decisão arquitetural muito longa número ${String(i)} sobre faturamento determinístico BRL`,
+          summary:
+            `Sempre aplicar arredondamento determinístico em centavos inteiros com auditoria completa para item ${String(i)} `.repeat(
+              2,
+            ),
+          body_md: `Corpo verboso que não deve ser despejado no cartão do LLM para item ${String(i)}.`,
+          related_paths: ['packages/billing/src/invoice.ts'],
+          anchor: 'domain:billing-very-long-anchor-name',
+          provenance: {
+            author_id: `usr_provenance_canary_${String(i)}`,
+            source_ref: `pr:secret_source_ref_${String(i)}`,
+            session_id: `sess_provenance_${String(i)}`,
+          },
+        });
+        expect(env.storage.upsertIndexedItem(verboseItem).ok).toBe(true);
+        seededIds.push(verboseItem.id);
+      }
+
+      const engine = new ContextCompileEngine({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        now: () => new Date('2026-12-21T15:00:00.000Z'),
+      });
+
+      const res = engine.compile(makeSession(), makeRequest({ token_budget: 4000 }));
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+
+      expect(res.value.fact_ids).toHaveLength(12);
+      const cardLines = res.value.briefing
+        .split('\n')
+        .filter((line) => /^- \[[0-9A-HJKMNP-TV-Z]{26}\] /.test(line));
+      expect(cardLines).toHaveLength(12);
+
+      let totalCardTokens = 0;
+      for (const line of cardLines) {
+        const tokens = estimateMarkdownTokens(line);
+        expect(tokens).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
+        totalCardTokens += tokens;
+        // Format: - [id] title — summary (short-anchor)
+        expect(line).toContain(' — ');
+      }
+      expect(totalCardTokens / cardLines.length).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
+
+      // No verbose provenance fields leaked into LLM briefing text
+      expect(res.value.briefing).not.toContain('usr_provenance_canary_');
+      expect(res.value.briefing).not.toContain('pr:secret_source_ref_');
+      expect(res.value.briefing).not.toContain('sess_provenance_');
+      expect(res.value.briefing).not.toContain('Detail:');
+
+      // Full provenance remains intact in SQLite storage and receipt audit trail
+      const storedFirst = env.storage.getById(seededIds[0]!, {
+        scopes: ['project'],
+        tenantId: null,
+      });
+      expect(storedFirst.ok).toBe(true);
+      if (storedFirst.ok) {
+        expect(storedFirst.value?.provenance.author_id).toBe('usr_provenance_canary_0');
+        expect(storedFirst.value?.provenance.source_ref).toBe('pr:secret_source_ref_0');
+        expect(storedFirst.value?.provenance.session_id).toBe('sess_provenance_0');
+      }
+
+      // Direct helper formatCompactBriefingCard & renderCompactBootstrapBriefing also stay <= 45 tokens/card
+      const directCard = formatCompactBriefingCard({
+        id: seededIds[0]!,
+        title: 'A'.repeat(180),
+        summary: 'B'.repeat(260),
+        anchor: 'domain:billing-extremely-long-anchor',
+      });
+      expect(estimateMarkdownTokens(directCard)).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
+
+      const router = new ToolRouter({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        socketPath: path.join(env.baseDir, 'daemon.sock'),
+        startedAtMs: Date.now(),
+      });
+      const bootRes = await router.dispatch(
+        makeSession({ client_kind: 'claude-code' }),
+        'context_bootstrap',
+        { repo_path: env.repoDir, agent: 'claude-code' },
+      );
+      expect(bootRes.ok).toBe(true);
+      if (bootRes.ok) {
+        const boot = bootRes.value as { receipt_id: string; delta_items: Array<{ id: string }> };
+        const rendered = renderCompactBootstrapBriefing(
+          bootRes.value as Parameters<typeof renderCompactBootstrapBriefing>[0],
+        );
+        for (const line of rendered.split('\n').filter((l) => l.length > 0)) {
+          expect(estimateMarkdownTokens(line)).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
+        }
+        const savedReceipt = env.storage.getMemoryReceiptById(boot.receipt_id);
+        expect(savedReceipt.ok).toBe(true);
+        if (savedReceipt.ok) {
+          expect(savedReceipt.value?.id).toBe(boot.receipt_id);
+        }
+      }
     } finally {
       env.codeIndex.close();
       env.storage.close();

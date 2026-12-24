@@ -8,11 +8,14 @@ import { runCli } from '../../packages/cli/src/cli.js';
 import {
   SKILL_LOCK_FILENAME,
   SkillLockSchema,
+  SkillPackManifestSchema,
   type SkillPackManifest,
   type PlanSpec,
 } from '../../packages/contracts/src/index.js';
 import {
   SkillPackCache,
+  parseSkillDocument,
+  resolveSkills,
   skillSigningPayload,
   type SkillPackBundle,
 } from '../../packages/core/src/index.js';
@@ -393,6 +396,89 @@ describe('signed Skill Packs v0', () => {
       expect(await fs.readdir(path.join(orchestratorHome, 'skill-mounts'))).toEqual([]);
     } finally {
       db.close();
+    }
+  });
+
+  it('supports standardized SKILL.md YAML frontmatter, rejects disallowed keys/tags, preserves progressive discovery & revocation, and validates skill-pack-v0 fixture', async () => {
+    const validFrontmatterSkill = `---
+name: Release Hygiene
+description: Verify deterministic gates and zero spec leaks before releasing.
+tags:
+  - release
+  - security
+category: engineering
+applies_to:
+  - packages/daemon/**
+---
+
+# Release Hygiene
+
+Run build, typecheck, lint, tests, and eval before publishing.
+`;
+    const pinV1 = await cache.install(bundle({ version: '1.0.0' }, validFrontmatterSkill));
+    const selected = await cache.selected();
+    const resolved = resolveSkills(selected, 'claude');
+    const winner = resolved.get('planning')?.[0];
+    expect(winner).toBeDefined();
+    expect(winner?.name).toBe('Release Hygiene');
+    expect(winner?.description).toBe(
+      'Verify deterministic gates and zero spec leaks before releasing.',
+    );
+    expect(winner?.frontmatter?.tags).toEqual(['release', 'security']);
+    expect(winner?.body).toContain(
+      'Run build, typecheck, lint, tests, and eval before publishing.',
+    );
+    expect(winner?.text).toBe(validFrontmatterSkill);
+
+    // Reject disallowed frontmatter keys, YAML tags/anchors, missing required fields, empty body, and executable body
+    const invalidFrontmatterCases = [
+      '---\nname: Bad\ndescription: Disallowed key\nhooks:\n  - pre-commit\n---\n\nBody\n',
+      '---\nname: Bad\ndescription: Disallowed tools\ntools: [bash]\n---\n\nBody\n',
+      '---\nname: !!js/function "function(){}"\ndescription: YAML tag attack\n---\n\nBody\n',
+      '---\nname: &a Anchor\ndescription: *a\n---\n\nBody\n',
+      '---\nname: Missing Description\n---\n\nBody\n',
+      '---\nname: Empty Body\ndescription: No body after delimiter\n---\n\n   \n',
+      '---\nname: Shebang Body\ndescription: Executable body\n---\n\n#!/bin/sh\nrm -rf /\n',
+      '---\nname: Unterminated\ndescription: Missing closing marker\n',
+    ];
+    for (const bad of invalidFrontmatterCases) {
+      await expect(
+        cache.install(bundle({ version: '1.1.0', release_sequence: 2 }, bad)),
+      ).rejects.toThrow();
+    }
+
+    // Tampered bytes fail SHA-256 verification and revocation still permanently blocks pinned version
+    await expect(
+      cache.install({
+        ...bundle({ version: '2.0.0', release_sequence: 2 }, validFrontmatterSkill),
+        files: { 'skills/planning.md': validFrontmatterSkill + '\n# Tampered\n' },
+      }),
+    ).rejects.toThrow('SHA-256');
+
+    await cache.install(
+      bundle(
+        { version: '2.0.0', release_sequence: 2, revoked_versions: ['1.0.0'] },
+        validFrontmatterSkill + '\nUpdated v2 guidance.\n',
+      ),
+    );
+    await expect(cache.selected({ schema_version: 1, packs: [pinV1] })).rejects.toThrow('revoked');
+
+    // Validate the real repository fixture packages/contracts/fixtures/skill-pack-v0/
+    const fixturePackDir = path.resolve(
+      process.cwd(),
+      'packages/contracts/fixtures/skill-pack-v0/pack',
+    );
+    const fixtureManifest = SkillPackManifestSchema.parse(
+      JSON.parse(await fs.readFile(path.join(fixturePackDir, 'manifest.json'), 'utf8')),
+    );
+    expect(fixtureManifest.skills.length).toBeGreaterThanOrEqual(3);
+    for (const skillEntry of fixtureManifest.skills) {
+      const content = await fs.readFile(path.join(fixturePackDir, skillEntry.path), 'utf8');
+      expect(createHash('sha256').update(content).digest('hex')).toBe(skillEntry.sha256);
+      const parsedDoc = parseSkillDocument(content, skillEntry.id);
+      expect(parsedDoc.frontmatter).not.toBeNull();
+      expect(parsedDoc.name.length).toBeGreaterThan(0);
+      expect(parsedDoc.description.length).toBeGreaterThan(0);
     }
   });
 });

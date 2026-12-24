@@ -46,7 +46,17 @@ import {
   type TelemetryRevokedCode,
 } from '@memorybox/core';
 import { StorageError } from './errors.js';
-import { buildFts5Query, buildRelaxedFts5Query, countMatchedSearchTerms } from './fts-query.js';
+import {
+  buildFts5Query,
+  buildFts5TermClause,
+  buildRelaxedFts5Query,
+  countDocumentSearchTokens,
+  countMatchedSearchTerms,
+  extractSearchTerms,
+  scoreDocumentIsolatedBm25,
+  type IsolatedBm25CorpusStats,
+  type SearchQueryTerm,
+} from './fts-query.js';
 import { LOCAL_SCHEMA_DDL } from './schema.js';
 import { validateTenantId, type LeaseStateRecord } from './security/index.js';
 import { V2ContextStore } from './v2-store.js';
@@ -86,6 +96,11 @@ export interface MemorySearchQuery {
   readonly epistemicTypes?: readonly EpistemicType[];
   readonly limit?: number;
   readonly asOf?: string;
+}
+
+export interface ScoredMemoryCard {
+  readonly card: MemoryCard;
+  readonly score: number;
 }
 
 export interface ContestedFilter {
@@ -409,11 +424,10 @@ interface BootstrapActiveCardRow extends MemoryCardRow {
   updated_at: string;
 }
 
-interface RelaxedSearchCandidateRow extends MemoryCardRow {
+interface SearchCandidateRow extends MemoryCardRow {
   body_md: string;
   related_paths_json: string;
   updated_at: string;
-  rank: number;
 }
 
 interface InvalidatedMemoryRow {
@@ -1030,6 +1044,64 @@ export class LocalDatabase {
     if (!memoryColumns.includes('audience_json')) {
       this.db.exec('ALTER TABLE memory_items ADD COLUMN audience_json TEXT');
     }
+    const addedFtsDocTokens = !memoryColumns.includes('fts_doc_tokens');
+    if (addedFtsDocTokens) {
+      this.db.exec('ALTER TABLE memory_items ADD COLUMN fts_doc_tokens INTEGER');
+    }
+
+    // Ensure memory_items_au only fires when FTS-indexed text columns change so metadata-only
+    // updates (e.g. fts_doc_tokens backfill, lifecycle transitions) never churn or corrupt FTS5.
+    const updateTriggerSql = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memory_items_au'")
+      .get() as { sql: string | null } | undefined;
+    if (
+      updateTriggerSql?.sql !== null &&
+      updateTriggerSql?.sql !== undefined &&
+      !updateTriggerSql.sql.includes('AFTER UPDATE OF')
+    ) {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS memory_items_au;
+        CREATE TRIGGER memory_items_au AFTER UPDATE OF id, title, summary, body_md, related_paths_json ON memory_items BEGIN
+          INSERT INTO memory_items_fts(memory_items_fts, rowid, id, title, summary, body_md, related_paths_json)
+          VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.body_md, old.related_paths_json);
+          INSERT INTO memory_items_fts(rowid, id, title, summary, body_md, related_paths_json)
+          VALUES (new.rowid, new.id, new.title, new.summary, new.body_md, new.related_paths_json);
+        END;
+      `);
+    }
+
+    // Backfill fts_doc_tokens for legacy rows so isolated BM25 never requires global FTS5 stats.
+    const missingTokenRows = this.db
+      .prepare(
+        'SELECT id, title, summary, body_md, related_paths_json FROM memory_items WHERE fts_doc_tokens IS NULL',
+      )
+      .all() as Array<{
+      id: string;
+      title: string;
+      summary: string;
+      body_md: string;
+      related_paths_json: string;
+    }>;
+    if (missingTokenRows.length > 0) {
+      const updateTokensStmt = this.db.prepare(
+        'UPDATE memory_items SET fts_doc_tokens = ? WHERE id = ?',
+      );
+      const backfillTokensTx = this.db.transaction(() => {
+        for (const row of missingTokenRows) {
+          const tokenCount = countDocumentSearchTokens({
+            title: row.title,
+            summary: row.summary,
+            bodyMd: row.body_md,
+            relatedPathsJson: row.related_paths_json,
+          });
+          updateTokensStmt.run(tokenCount, row.id);
+        }
+        if (addedFtsDocTokens) {
+          this.db.exec("INSERT INTO memory_items_fts(memory_items_fts) VALUES('rebuild')");
+        }
+      });
+      backfillTokensTx();
+    }
 
     // P2 retrocompatible migration: allow 'orchestrator' in telemetry_events.client_kind CHECK
     const telemetryTableSql = this.db
@@ -1168,6 +1240,13 @@ export class LocalDatabase {
     }
 
     const v = validated.data;
+    const relatedPathsJson = JSON.stringify(v.related_paths);
+    const ftsDocTokens = countDocumentSearchTokens({
+      title: v.title,
+      summary: v.summary,
+      bodyMd: v.body_md,
+      relatedPathsJson,
+    });
     try {
       this.db
         .prepare(
@@ -1176,13 +1255,13 @@ export class LocalDatabase {
             title, summary, body_md, valid_from, valid_to, replaces_id,
             authority, anchor, audience_json,
             related_paths_json, commit_sha, provenance_json, file_path,
-            version, content_hash, updated_at
+            version, content_hash, updated_at, fts_doc_tokens
           ) VALUES (
             @id, @tenant_id, @project_id, @scope, @epistemic_type, @lifecycle, @origin,
             @title, @summary, @body_md, @valid_from, @valid_to, @replaces_id,
             @authority, @anchor, @audience_json,
             @related_paths_json, @commit_sha, @provenance_json, @file_path,
-            @version, @content_hash, @updated_at
+            @version, @content_hash, @updated_at, @fts_doc_tokens
           )
           ON CONFLICT(id) DO UPDATE SET
             tenant_id = excluded.tenant_id,
@@ -1206,7 +1285,8 @@ export class LocalDatabase {
             file_path = excluded.file_path,
             version = excluded.version,
             content_hash = excluded.content_hash,
-            updated_at = excluded.updated_at`,
+            updated_at = excluded.updated_at,
+            fts_doc_tokens = excluded.fts_doc_tokens`,
         )
         .run({
           id: v.id,
@@ -1225,13 +1305,14 @@ export class LocalDatabase {
           authority: v.authority ?? null,
           anchor: v.anchor ?? null,
           audience_json: v.audience !== undefined ? JSON.stringify(v.audience) : null,
-          related_paths_json: JSON.stringify(v.related_paths),
+          related_paths_json: relatedPathsJson,
           commit_sha: v.commit_sha,
           provenance_json: JSON.stringify(v.provenance),
           file_path: filePath,
           version: v.version,
           content_hash: v.content_hash,
           updated_at: v.updated_at,
+          fts_doc_tokens: ftsDocTokens,
         });
       return ok(undefined);
     } catch (cause) {
@@ -1305,7 +1386,64 @@ export class LocalDatabase {
     }
   }
 
+  private computeIsolatedCorpusStats(
+    authWhereSql: string,
+    ftsWhereSql: string,
+    authParams: readonly unknown[],
+    terms: readonly SearchQueryTerm[],
+    allowStemPrefix: boolean,
+  ): IsolatedBm25CorpusStats {
+    const corpusAgg = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS doc_count,
+           COALESCE(AVG(COALESCE(m.fts_doc_tokens, 1)), 1.0) AS avg_doc_tokens
+         FROM memory_items AS m
+         WHERE ${authWhereSql}`,
+      )
+      .get(...authParams) as { doc_count: number; avg_doc_tokens: number } | undefined;
+
+    const totalDocs = Math.max(1, Number(corpusAgg?.doc_count ?? 0));
+    const avgDocTokens = Math.max(1, Number(corpusAgg?.avg_doc_tokens ?? 1));
+
+    const dfStmt = this.db.prepare(
+      `SELECT COUNT(*) AS df
+       FROM memory_items_fts
+       INNER JOIN memory_items AS m ON m.rowid = memory_items_fts.rowid
+       WHERE ${ftsWhereSql}`,
+    );
+
+    const termDocFrequencies = new Map<string, number>();
+    for (const term of terms) {
+      const clause = buildFts5TermClause(term, allowStemPrefix);
+      const dfRow = dfStmt.get(clause, ...authParams) as { df: number } | undefined;
+      termDocFrequencies.set(term.normalized, Math.max(0, Number(dfRow?.df ?? 0)));
+    }
+
+    return {
+      totalDocs,
+      avgDocTokens,
+      termDocFrequencies,
+    };
+  }
+
   public searchMemoryCards(input: MemorySearchQuery): Result<MemoryCard[], StorageError> {
+    const scored = this.searchMemoryCardsWithScores(input);
+    if (!scored.ok) {
+      return scored;
+    }
+    return ok(scored.value.map((entry) => entry.card));
+  }
+
+  /**
+   * Executes ACL-isolated 2-stage FTS5 search with strictly isolated BM25 scoring.
+   * `memory_items_fts MATCH ?` is used strictly as a boolean inverted-index matcher;
+   * global SQLite `bm25(memory_items_fts)` is NEVER invoked so records in forbidden tenants,
+   * unauthorized scopes, or revoked/expired lifecycles cannot perturb IDF, avgdl, order, or scores.
+   */
+  public searchMemoryCardsWithScores(
+    input: MemorySearchQuery,
+  ): Result<ScoredMemoryCard[], StorageError> {
     const limit = input.limit ?? DEFAULT_SEARCH_LIMIT;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) {
       return err(
@@ -1325,52 +1463,51 @@ export class LocalDatabase {
       return ok([]);
     }
 
+    const terms = extractSearchTerms(input.query);
     const ftsQuery = buildFts5Query(input.query);
-    if (ftsQuery === null) {
+    if (terms.length === 0 || ftsQuery === null) {
       return ok([]);
     }
 
     const asOf = input.asOf ?? new Date().toISOString();
-    const baseParams: unknown[] = [];
-    const baseWhereClauses: string[] = [
-      'memory_items_fts MATCH ?',
+    const authParams: unknown[] = [asOf];
+    const authWhereClauses: string[] = [
       "m.lifecycle = 'active'",
       '(m.valid_to IS NULL OR m.valid_to > ?)',
     ];
 
-    const aclParams: unknown[] = [asOf];
-    const scopeTenantClause = buildScopeTenantWhereClause(input.scopes, input.tenantId, aclParams);
+    const scopeTenantClause = buildScopeTenantWhereClause(input.scopes, input.tenantId, authParams);
     if (scopeTenantClause === null) {
       return ok([]);
     }
-    baseWhereClauses.push(scopeTenantClause);
-    baseParams.push(...aclParams);
+    authWhereClauses.push(scopeTenantClause);
 
     if (input.projectId !== undefined) {
       if (input.projectId === null) {
-        baseWhereClauses.push('m.project_id IS NULL');
+        authWhereClauses.push('m.project_id IS NULL');
       } else if (input.includeGlobalPersonal === true) {
-        baseParams.push(input.projectId);
+        authParams.push(input.projectId);
         // scopeTenantClause above already enforces allowed scopes & tenant_id in SQL WHERE.
-        baseWhereClauses.push(
+        authWhereClauses.push(
           "(m.project_id = ? OR (m.scope = 'personal' AND m.project_id IS NULL) OR (m.scope = 'org' AND m.project_id IS NULL))",
         );
       } else {
-        baseParams.push(input.projectId);
-        baseWhereClauses.push('m.project_id = ?');
+        authParams.push(input.projectId);
+        authWhereClauses.push('m.project_id = ?');
       }
     }
 
     if (input.epistemicTypes !== undefined && input.epistemicTypes.length > 0) {
       const uniqueTypes = [...new Set(input.epistemicTypes)];
       const placeholders = uniqueTypes.map(() => '?').join(', ');
-      baseParams.push(...uniqueTypes);
-      baseWhereClauses.push(`m.epistemic_type IN (${placeholders})`);
+      authParams.push(...uniqueTypes);
+      authWhereClauses.push(`m.epistemic_type IN (${placeholders})`);
     }
 
-    const whereSql = baseWhereClauses.join(' AND ');
+    const authWhereSql = authWhereClauses.join(' AND ');
+    const ftsWhereSql = ['memory_items_fts MATCH ?', ...authWhereClauses].join(' AND ');
 
-    const stage1Sql = `
+    const candidateSql = `
       SELECT
         m.id,
         m.scope,
@@ -1381,29 +1518,63 @@ export class LocalDatabase {
         m.summary,
         m.valid_from,
         m.provenance_json,
-        bm25(memory_items_fts, 0.0, 4.0, 2.0, 1.0, 1.5) AS rank
+        m.body_md,
+        m.related_paths_json,
+        m.updated_at
       FROM memory_items_fts
       INNER JOIN memory_items AS m ON m.rowid = memory_items_fts.rowid
-      WHERE ${whereSql}
-      ORDER BY rank ASC, m.updated_at DESC
-      LIMIT ?
+      WHERE ${ftsWhereSql}
     `;
 
     try {
       const stage1Rows = this.db
-        .prepare(stage1Sql)
-        .all(ftsQuery, ...baseParams, limit) as MemoryCardRow[];
+        .prepare(candidateSql)
+        .all(ftsQuery, ...authParams) as SearchCandidateRow[];
 
       if (stage1Rows.length > 0) {
-        const cards: MemoryCard[] = [];
-        for (const row of stage1Rows) {
-          const mapped = mapRowToMemoryCard(row);
+        const stats = this.computeIsolatedCorpusStats(
+          authWhereSql,
+          ftsWhereSql,
+          authParams,
+          terms,
+          false,
+        );
+
+        const scored = stage1Rows.map((row) => ({
+          row,
+          score: scoreDocumentIsolatedBm25(
+            {
+              title: row.title,
+              summary: row.summary,
+              bodyMd: row.body_md,
+              relatedPathsJson: row.related_paths_json,
+            },
+            terms,
+            stats,
+            { allowStemPrefix: false },
+          ),
+        }));
+
+        scored.sort((a, b) => {
+          if (a.score !== b.score) {
+            return b.score - a.score;
+          }
+          if (a.row.updated_at > b.row.updated_at) return -1;
+          if (a.row.updated_at < b.row.updated_at) return 1;
+          if (a.row.id > b.row.id) return -1;
+          if (a.row.id < b.row.id) return 1;
+          return 0;
+        });
+
+        const results: ScoredMemoryCard[] = [];
+        for (const entry of scored.slice(0, limit)) {
+          const mapped = mapRowToMemoryCard(entry.row);
           if (!mapped.ok) {
             return mapped;
           }
-          cards.push(mapped.value);
+          results.push({ card: mapped.value, score: entry.score });
         }
-        return ok(cards);
+        return ok(results);
       }
 
       const relaxed = buildRelaxedFts5Query(input.query);
@@ -1411,63 +1582,70 @@ export class LocalDatabase {
         return ok([]);
       }
 
-      const candidateLimit = Math.min(Math.max(limit * 4, 24), 60);
-      const stage2Sql = `
-        SELECT
-          m.id,
-          m.scope,
-          m.epistemic_type,
-          m.lifecycle,
-          m.origin,
-          m.title,
-          m.summary,
-          m.valid_from,
-          m.provenance_json,
-          m.body_md,
-          m.related_paths_json,
-          m.updated_at,
-          bm25(memory_items_fts, 0.0, 4.0, 2.0, 1.0, 1.5) AS rank
-        FROM memory_items_fts
-        INNER JOIN memory_items AS m ON m.rowid = memory_items_fts.rowid
-        WHERE ${whereSql}
-        ORDER BY rank ASC, m.updated_at DESC
-        LIMIT ?
-      `;
-
       const candidateRows = this.db
-        .prepare(stage2Sql)
-        .all(relaxed.ftsQuery, ...baseParams, candidateLimit) as RelaxedSearchCandidateRow[];
+        .prepare(candidateSql)
+        .all(relaxed.ftsQuery, ...authParams) as SearchCandidateRow[];
 
-      const scored: Array<{ row: RelaxedSearchCandidateRow; matched: number }> = [];
+      const matchedCandidates: Array<{ row: SearchCandidateRow; matched: number }> = [];
       for (const row of candidateRows) {
         const searchableText = `${row.title}\n${row.summary}\n${row.body_md}\n${row.related_paths_json}`;
         const matched = countMatchedSearchTerms(searchableText, relaxed.terms);
         if (matched >= relaxed.minMatchedTerms) {
-          scored.push({ row, matched });
+          matchedCandidates.push({ row, matched });
         }
       }
+
+      if (matchedCandidates.length === 0) {
+        return ok([]);
+      }
+
+      const relaxedStats = this.computeIsolatedCorpusStats(
+        authWhereSql,
+        ftsWhereSql,
+        authParams,
+        relaxed.terms,
+        true,
+      );
+
+      const scored = matchedCandidates.map(({ row, matched }) => ({
+        row,
+        matched,
+        score: scoreDocumentIsolatedBm25(
+          {
+            title: row.title,
+            summary: row.summary,
+            bodyMd: row.body_md,
+            relatedPathsJson: row.related_paths_json,
+          },
+          relaxed.terms,
+          relaxedStats,
+          { allowStemPrefix: true },
+        ),
+      }));
 
       scored.sort((a, b) => {
         if (a.matched !== b.matched) {
           return b.matched - a.matched;
         }
-        if (a.row.rank !== b.row.rank) {
-          return a.row.rank - b.row.rank;
+        if (a.score !== b.score) {
+          return b.score - a.score;
         }
         if (a.row.updated_at > b.row.updated_at) return -1;
         if (a.row.updated_at < b.row.updated_at) return 1;
+        if (a.row.id > b.row.id) return -1;
+        if (a.row.id < b.row.id) return 1;
         return 0;
       });
 
-      const cards: MemoryCard[] = [];
+      const results: ScoredMemoryCard[] = [];
       for (const entry of scored.slice(0, limit)) {
         const mapped = mapRowToMemoryCard(entry.row);
         if (!mapped.ok) {
           return mapped;
         }
-        cards.push(mapped.value);
+        results.push({ card: mapped.value, score: entry.score });
       }
-      return ok(cards);
+      return ok(results);
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', 'FTS5 search query failed', {
@@ -1772,13 +1950,13 @@ export class LocalDatabase {
           title, summary, body_md, valid_from, valid_to, replaces_id,
           authority, anchor, audience_json,
           related_paths_json, commit_sha, provenance_json, file_path,
-          version, content_hash, updated_at
+          version, content_hash, updated_at, fts_doc_tokens
         ) VALUES (
           @id, @tenant_id, @project_id, @scope, @epistemic_type, @lifecycle, @origin,
           @title, @summary, @body_md, @valid_from, @valid_to, @replaces_id,
           @authority, @anchor, @audience_json,
           @related_paths_json, @commit_sha, @provenance_json, @file_path,
-          @version, @content_hash, @updated_at
+          @version, @content_hash, @updated_at, @fts_doc_tokens
         )`,
       );
       const rebuildFtsStmt = this.db.prepare(
@@ -1789,6 +1967,13 @@ export class LocalDatabase {
         deletePersonalStmt.run();
         for (const entry of items) {
           const v = entry.item;
+          const relatedPathsJson = JSON.stringify(v.related_paths);
+          const ftsDocTokens = countDocumentSearchTokens({
+            title: v.title,
+            summary: v.summary,
+            bodyMd: v.body_md,
+            relatedPathsJson,
+          });
           insertStmt.run({
             id: v.id,
             tenant_id: v.tenant_id,
@@ -1806,13 +1991,14 @@ export class LocalDatabase {
             authority: v.authority ?? null,
             anchor: v.anchor ?? null,
             audience_json: v.audience !== undefined ? JSON.stringify(v.audience) : null,
-            related_paths_json: JSON.stringify(v.related_paths),
+            related_paths_json: relatedPathsJson,
             commit_sha: v.commit_sha,
             provenance_json: JSON.stringify(v.provenance),
             file_path: entry.relativePath,
             version: v.version,
             content_hash: v.content_hash,
             updated_at: v.updated_at,
+            fts_doc_tokens: ftsDocTokens,
           });
         }
         rebuildFtsStmt.run();

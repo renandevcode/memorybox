@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "dataset_name": "memorybox-context-compile-b0",
+  "as_of": "2026-12-24T12:00:00.000Z",
+  "modules_yaml": "version: 1\nmodules:\n  - id: billing\n    paths:\n      - packages/billing/**\n    anchors:\n      - domain:billing\n  - id: auth\n    paths:\n      - packages/auth/**\n    anchors:\n      - domain:auth\n",
+  "cases": [
+    {
+      "id": "CC01",
+      "stratum": "clean_abstention",
+      "title": "Abstains cleanly when editing an unrelated file with empty repository memory",
+      "touches_paths": ["packages/payments/src/new-feature.ts"],
+      "objective": "Add new standalone payment helper",
+      "token_budget": 1500,
+      "items": [],
+      "expect": {
+        "abstained": true,
+        "abstention_reason": "NO_APPLICABLE_CONTEXT",
+        "required_keys": [],
+        "forbidden_keys": [],
+        "forbidden_substrings": []
+      }
+    },
+    {
+      "id": "CC02",
+      "stratum": "clean_abstention",
+      "title": "Abstains cleanly when only 25 unanchored historical decisions exist",
+      "touches_paths": ["packages/payments/src/checkout.ts"],
+      "objective": "Refactor payment checkout helper",
+      "token_budget": 1500,
+      "unanchored_noise_count": 25,
+      "items": [],
+      "expect": {
+        "abstained": true,
+        "abstention_reason": "NO_APPLICABLE_CONTEXT",
+        "required_keys": [],
+        "forbidden_keys": [],
+        "forbidden_substrings": ["UNANCHORED_EVAL_NOISE"]
+      }
+    },
+    {
+      "id": "CC03",
+      "stratum": "anchored_decision",
+      "title": "Delivers direct file-anchored decision within token budget and <= 45 tokens/card",
+      "touches_paths": ["packages/billing/src/invoice.ts"],
+      "objective": "Update BRL tax rounding in invoice.ts",
+      "token_budget": 1500,
+      "items": [
+        {
+          "key": "DEC_INVOICE_CENTS",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Invoice Integer-Cent Rounding",
+          "summary": "Always compute BRL invoice taxes in integer cents before final half-even rounding.",
+          "body_md": "Avoid IEEE-754 accumulation errors in packages/billing/src/invoice.ts.",
+          "related_paths": ["packages/billing/src/invoice.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["DEC_INVOICE_CENTS"],
+        "forbidden_keys": [],
+        "expected_first_key": "DEC_INVOICE_CENTS",
+        "max_avg_card_tokens": 45,
+        "forbidden_substrings": []
+      }
+    },
+    {
+      "id": "CC04",
+      "stratum": "anchored_decision",
+      "title": "Delivers module-anchored policy and decision resolved via modules.yaml",
+      "touches_paths": ["packages/billing/src/tax.ts"],
+      "objective": "Adjust tax calculation in billing module",
+      "token_budget": 1500,
+      "items": [
+        {
+          "key": "POL_BILLING_AUDIT",
+          "scope": "project",
+          "authority": "policy",
+          "epistemic_type": "constraint",
+          "title": "Billing Audit Trail Policy",
+          "summary": "Emit deterministic integer audit entries for every tax calculation.",
+          "body_md": "Mandatory billing domain policy.",
+          "anchor": "domain:billing",
+          "related_paths": []
+        },
+        {
+          "key": "DEC_BILLING_CURRENCY",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Billing Currency ISO Code",
+          "summary": "Persist ISO-4217 currency codes alongside monetary amounts.",
+          "body_md": "Module-level decision for billing.",
+          "anchor": "domain:billing",
+          "related_paths": []
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["POL_BILLING_AUDIT", "DEC_BILLING_CURRENCY"],
+        "forbidden_keys": [],
+        "expected_first_key": "POL_BILLING_AUDIT",
+        "max_avg_card_tokens": 45,
+        "forbidden_substrings": []
+      }
+    },
+    {
+      "id": "CC05",
+      "stratum": "noise_isolation",
+      "title": "Isolates active file decision from 35 unanchored decisions and unrelated module decisions",
+      "touches_paths": ["packages/billing/src/invoice.ts"],
+      "objective": "Fix invoice rounding edge case",
+      "token_budget": 1200,
+      "unanchored_noise_count": 35,
+      "items": [
+        {
+          "key": "DEC_INVOICE_ACTIVE",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Invoice Rounding Guard",
+          "summary": "Round half-even on BRL invoice subtotals.",
+          "body_md": "Anchored to invoice.ts.",
+          "related_paths": ["packages/billing/src/invoice.ts"]
+        },
+        {
+          "key": "DEC_AUTH_UNRELATED",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Auth Cookie SameSite Strict",
+          "summary": "Unrelated auth cookie rule must never contaminate billing briefing.",
+          "body_md": "AUTH_NOISE_CANARY",
+          "anchor": "domain:auth",
+          "related_paths": ["packages/auth/src/session.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["DEC_INVOICE_ACTIVE"],
+        "forbidden_keys": ["DEC_AUTH_UNRELATED"],
+        "expected_first_key": "DEC_INVOICE_ACTIVE",
+        "max_avg_card_tokens": 45,
+        "forbidden_substrings": ["UNANCHORED_EVAL_NOISE", "AUTH_NOISE_CANARY", "Auth Cookie"]
+      }
+    },
+    {
+      "id": "CC06",
+      "stratum": "noise_isolation",
+      "title": "Ranks file-anchored decision ahead of explicit global policies while blocking 40 unanchored generic policies",
+      "touches_paths": ["packages/billing/src/invoice.ts"],
+      "objective": "Verify precedence over generic and global policies",
+      "token_budget": 2000,
+      "generic_unanchored_policy_count": 40,
+      "global_policy_count": 6,
+      "items": [
+        {
+          "key": "DEC_INVOICE_SPECIFIC",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Specific Invoice Rounding",
+          "summary": "File-specific decision must rank ahead of repo-wide policies.",
+          "body_md": "Anchored directly to invoice.ts.",
+          "related_paths": ["packages/billing/src/invoice.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["DEC_INVOICE_SPECIFIC"],
+        "forbidden_keys": [],
+        "expected_first_key": "DEC_INVOICE_SPECIFIC",
+        "max_avg_card_tokens": 45,
+        "forbidden_substrings": ["GENERIC_UNANCHORED_POLICY_NOISE"]
+      }
+    }
+  ]
+}

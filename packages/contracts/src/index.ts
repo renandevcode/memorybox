@@ -172,13 +172,16 @@ export {
 
 export {
   BLOCKING_AUTONOMOUS_DEGRADATIONS,
+  CONTEXT_ABSTENTION_REASONS,
   CONTEXT_DEGRADATION_REASONS,
+  ContextAbstentionReasonSchema,
   ContextDegradationSchema,
   ObservedSequenceMapSchema,
   PrepareContextRepositorySchema,
   PrepareContextRequestSchema,
   PrepareContextResponseSchema,
   isBlockingAutonomousDegradation,
+  type ContextAbstentionReason,
   type ContextDegradation,
   type ObservedSequenceMap,
   type PrepareContextRepository,
@@ -197,10 +200,13 @@ export {
 } from './outcomes.js';
 
 export {
+  SKILL_FRONTMATTER_ALLOWED_KEYS,
   SKILL_LOCK_FILENAME,
   SKILL_SCOPE_ORDER,
   SKILL_TEXT_MAX_BYTES,
   SkillAgentSchema,
+  SkillCatalogEntrySchema,
+  SkillFrontmatterSchema,
   SkillIdentifierSchema,
   SkillLockSchema,
   SkillPackManifestSchema,
@@ -209,8 +215,11 @@ export {
   SkillResolveResponseSchema,
   SkillScopeSchema,
   type SkillAgent,
+  type SkillCatalogEntry,
+  type SkillFrontmatter,
   type SkillLock,
   type SkillPackManifest,
   type SkillPackPin,
   type SkillResolveResponse,
+  type SkillScope,
 } from './skill-pack.js';

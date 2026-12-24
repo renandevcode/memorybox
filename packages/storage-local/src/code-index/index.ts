@@ -3,7 +3,9 @@ export { TypeScriptCodeParser, isTestFilePath } from './ts-parser.js';
 export { CodeIndexDatabase, type CodeIndexDatabaseOptions } from './code-db.js';
 export {
   ModuleMapResolver,
+  isExplicitGlobalPolicy,
   scoreMemoryItemAffinity,
+  type CodeGraphAffinityHints,
   type ModuleResolution,
   type ModuleRule,
   type ModulesConfig,

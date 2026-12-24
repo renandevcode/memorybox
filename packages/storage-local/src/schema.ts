@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS memory_items (
   file_path TEXT,
   version INTEGER NOT NULL DEFAULT 1,
   content_hash TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  fts_doc_tokens INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_lookup
@@ -49,7 +50,7 @@ CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
   VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.body_md, old.related_paths_json);
 END;
 
-CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE ON memory_items BEGIN
+CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE OF id, title, summary, body_md, related_paths_json ON memory_items BEGIN
   INSERT INTO memory_items_fts(memory_items_fts, rowid, id, title, summary, body_md, related_paths_json)
   VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.body_md, old.related_paths_json);
   INSERT INTO memory_items_fts(rowid, id, title, summary, body_md, related_paths_json)
