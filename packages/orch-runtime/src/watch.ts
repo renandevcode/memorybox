@@ -554,8 +554,8 @@ export function buildWatchSnapshot(
         c.run_state === 'BLOCKED_ON_DECISION' ||
         c.run_state === 'FAILED_TERMINAL'),
   );
-  const hasRunningOrTodo = cardEntries.some(
-    (c) => c.status === 'running' || c.status === 'verifying' || c.status === 'todo',
+  const hasActivelyRunning = cardEntries.some(
+    (c) => c.status === 'running' || c.status === 'verifying',
   );
   const allFinished =
     totalCount > 0 && cardEntries.every((c) => c.status === 'done' || c.run_state === 'CANCELLED');
@@ -564,7 +564,7 @@ export function buildWatchSnapshot(
   if (blockedNeedingHuman !== undefined) {
     const reason = blockedNeedingHuman.blocked_reason_human ?? 'precisa da sua atenção';
     actionLine = `Preciso de você: card #${blockedNeedingHuman.card_number} — ${reason}.`;
-  } else if (hasWaiting && !hasRunningOrTodo) {
+  } else if (hasWaiting && !hasActivelyRunning) {
     actionLine =
       quotaResumeAt !== null
         ? `Esperando cota até ${formatTimeHHMM(quotaResumeAt, options?.timeZone)}.`
