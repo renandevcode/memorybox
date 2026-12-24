@@ -552,4 +552,153 @@ describe('@memorybox/orch-cli', () => {
     const v2OptIn = await loadDaemonPolicy(dir, v2OptInPath);
     expect(v2OptIn.concurrency).toEqual({ global: 2, perQuotaPool: 2, quotaPools: {} });
   });
+
+  it('renders orch watch (--once, --json, polling) and orch status --short deterministically, and generates OnFailure= watchdog unit + Telegram alert', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-cli-watch-'));
+    tempDirs.push(dir);
+    const { repoPath, baseSha } = await initTempRepo(dir);
+    const dbPath = path.join(dir, 'orch', 'state.sqlite');
+    const planPath = path.join(dir, 'plan.json');
+
+    const plan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-cli-watch',
+      version: 1,
+      repo_path: repoPath,
+      base_ref: 'main',
+      base_sha: baseSha,
+      constraints: [],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 'c1',
+          title: 'Criar módulo A',
+          objective: 'Criar A',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['src/a.ts'],
+          forbidden_paths: [],
+          acceptance: [{ cmd: 'file_exists', args: { path: 'src/a.ts' }, required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 2,
+          max_wall_minutes: 10,
+          max_idle_minutes: 5,
+          max_model_calls: 6,
+        },
+        {
+          id: 'c2',
+          title: 'Criar módulo B',
+          objective: 'Criar B',
+          non_goals: [],
+          depends_on: ['c1'],
+          touches_paths: ['src/b.ts'],
+          forbidden_paths: [],
+          acceptance: [{ cmd: 'file_exists', args: { path: 'src/b.ts' }, required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 2,
+          max_wall_minutes: 10,
+          max_idle_minutes: 5,
+          max_model_calls: 6,
+        },
+      ],
+    };
+    await fs.writeFile(planPath, JSON.stringify(plan), 'utf8');
+
+    const ioImport = createBufferIo();
+    expect(
+      await runOrchCli(['import', planPath, '--db', dbPath, '--json'], { io: ioImport.io }),
+    ).toBe(0);
+
+    // 1. orch watch --once (PT-BR panel)
+    const ioWatch = createBufferIo();
+    expect(
+      await runOrchCli(['watch', '--plan', 'plan-cli-watch', '--once', '--db', dbPath], {
+        io: ioWatch.io,
+      }),
+    ).toBe(0);
+    expect(ioWatch.getOut()).toContain('[░░] 0/2 cards (0%)');
+    expect(ioWatch.getOut()).toContain('Cards: · #1  · #2');
+    expect(ioWatch.getOut()).toContain('Você não precisa fazer nada.');
+
+    // 2. orch watch --interval 250 (2 polling frames without inotify)
+    const ioPoll = createBufferIo();
+    expect(
+      await runOrchCli(['watch', '--plan', 'plan-cli-watch', '--interval', '250', '--db', dbPath], {
+        io: ioPoll.io,
+        watchMaxFrames: 2,
+      }),
+    ).toBe(0);
+    expect(ioPoll.getOut().match(/0\/2 cards/g)?.length).toBe(2);
+
+    // 3. orch status --short (1-line summary) and --short --json
+    const ioShort = createBufferIo();
+    expect(
+      await runOrchCli(['status', '--plan', 'plan-cli-watch', '--short', '--db', dbPath], {
+        io: ioShort.io,
+      }),
+    ).toBe(0);
+    const shortLines = ioShort.getOut().trim().split('\n');
+    expect(shortLines).toHaveLength(1);
+    expect(shortLines[0]).toContain('[░░] 0/2 cards (0%)');
+
+    const ioShortJson = createBufferIo();
+    expect(
+      await runOrchCli(
+        ['status', '--plan', 'plan-cli-watch', '--short', '--json', '--db', dbPath],
+        { io: ioShortJson.io },
+      ),
+    ).toBe(0);
+    const parsedShort = JSON.parse(ioShortJson.getOut()) as {
+      readonly plan_id: string;
+      readonly short_line: string;
+    };
+    expect(parsedShort.plan_id).toBe('plan-cli-watch');
+    expect(parsedShort.short_line).toContain('0/2 cards');
+
+    // 4. systemd-unit includes OnFailure= and watchdog-unit invokes notify-failure
+    const ioUnit = createBufferIo();
+    expect(await runOrchCli(['daemon', 'systemd-unit'], { io: ioUnit.io })).toBe(0);
+    expect(ioUnit.getOut()).toContain('OnFailure=orch-daemon-failure@%n.service');
+
+    const ioWatchdog = createBufferIo();
+    expect(await runOrchCli(['daemon', 'watchdog-unit'], { io: ioWatchdog.io })).toBe(0);
+    expect(ioWatchdog.getOut()).toContain('Type=oneshot');
+    expect(ioWatchdog.getOut()).toContain('EnvironmentFile=%h/.orchestrator/.env');
+    expect(ioWatchdog.getOut()).toContain('daemon notify-failure --unit %i');
+
+    // 5. notify-failure sends 1 clean Telegram alert without needing the daemon running
+    const sentMessages: SendMessageParams[] = [];
+    const fakeApi: TelegramBotApiClient = {
+      getUpdates: async () => [],
+      sendMessage: async (params) => {
+        sentMessages.push(params);
+        return { message_id: 77, date: 1700000000, chat: { id: params.chat_id, type: 'private' } };
+      },
+      editMessageText: async () => undefined,
+      editMessageReplyMarkup: async () => undefined,
+      answerCallbackQuery: async () => undefined,
+    };
+    const ioAlert = createBufferIo();
+    expect(
+      await runOrchCli(
+        [
+          'daemon',
+          'notify-failure',
+          '--unit',
+          'orch-daemon.service',
+          '--home',
+          path.join(dir, 'orch'),
+          '--json',
+        ],
+        {
+          io: ioAlert.io,
+          telegramApiOverride: fakeApi,
+          telegramChatIdOverride: 1001,
+        },
+      ),
+    ).toBe(0);
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0]!.text).toContain('O serviço do Orquestrador parou inesperadamente');
+    expect(sentMessages[0]!.text).toContain('orch-daemon.service');
+  });
 });

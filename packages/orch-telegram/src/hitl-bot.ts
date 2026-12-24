@@ -18,7 +18,8 @@ import {
   renderPlanApprovalResolvedMessage,
   renderResolvedDecisionMessage,
   renderRuleProposedConfirmation,
-  renderRunStatusNotification,
+  renderRunActionResolvedMessage,
+  renderRunStatusCard,
   type MorningDigestTelegramInput,
 } from './templates.js';
 
@@ -436,6 +437,82 @@ export class TelegramHitlBot {
     const humanMessageId = String(cq.message?.message_id ?? cq.id);
     const answeredBy = `telegram:${cq.from.id}`;
 
+    if (parsed.kind === 'run_retry' || parsed.kind === 'run_skip' || parsed.kind === 'run_abort') {
+      const action =
+        parsed.kind === 'run_retry' ? 'retry' : parsed.kind === 'run_skip' ? 'skip' : 'abort';
+      const cas =
+        action === 'retry'
+          ? this.repo.retryBlockedRunCas({
+              runId: parsed.runId,
+              requestedBy: answeredBy,
+              humanMessageId,
+              nowIso,
+            })
+          : action === 'skip'
+            ? this.repo.skipBlockedCardCas({
+                runId: parsed.runId,
+                requestedBy: answeredBy,
+                humanMessageId,
+                nowIso,
+              })
+            : this.repo.abortPlanFromRunCas({
+                runId: parsed.runId,
+                requestedBy: answeredBy,
+                humanMessageId,
+                nowIso,
+              });
+
+      if (!cas.applied) {
+        if (cq.message !== undefined) {
+          await edit({
+            chat_id: cq.message.chat.id,
+            message_id: cq.message.message_id,
+            text: redactText(
+              cq.message.text ?? 'Esta ação já foi processada ou a tarefa não está mais pausada.',
+            ).redacted,
+            reply_markup: { inline_keyboard: [] },
+          });
+        }
+        await answer({
+          callback_query_id: cq.id,
+          text:
+            cas.reason === 'not_found'
+              ? 'Tarefa não encontrada.'
+              : 'Esta ação já foi processada anteriormente.',
+        });
+        return;
+      }
+
+      const plan = this.repo.getPlan(cas.run.plan_id);
+      const task = this.repo.getTask(cas.run.plan_id, cas.run.task_id);
+      const card = this.repo.getPlanCardByTask(cas.run.plan_id, cas.run.task_id);
+      if (cq.message !== undefined) {
+        const resolved = renderRunActionResolvedMessage({
+          action,
+          projectTitle: plan ? path.basename(plan.repo_path) : undefined,
+          taskTitle: task?.title ?? cas.run.task_id,
+          cardNumber: card?.card_number,
+          affectedCount: cas.affectedRunIds.length,
+        });
+        await edit({
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          text: resolved.text,
+          reply_markup: resolved.replyMarkup,
+        });
+      }
+      await answer({
+        callback_query_id: cq.id,
+        text:
+          action === 'retry'
+            ? 'Nova tentativa enfileirada.'
+            : action === 'skip'
+              ? 'Card pulado; cards independentes continuam.'
+              : 'Plano abortado com segurança.',
+      });
+      return;
+    }
+
     if (parsed.kind === 'plan_approve' || parsed.kind === 'plan_deny') {
       const challenge = this.repo.getPlanApprovalChallenge(parsed.challengeId);
       if (
@@ -843,20 +920,51 @@ export class TelegramHitlBot {
       }
       const plan = this.repo.getPlan(run.plan_id);
       const task = this.repo.getTask(run.plan_id, run.task_id);
-      const text = renderRunStatusNotification({
+      const cards = this.repo.listPlanCards(run.plan_id);
+      const currentCard = cards.find((c) => c.task_id === run.task_id) ?? null;
+      const doneCards = cards.filter((c) => c.status === 'done');
+      const publications = this.repo.listPlanPublications(run.plan_id);
+      const branchName = publications[0]?.branch_name ?? currentCard?.branch_name ?? null;
+      const prUrl = publications.find((p) => p.pr_url !== null)?.pr_url ?? null;
+      const planRuns = this.repo.listTaskRuns(run.plan_id);
+      const planCompleted =
+        state === 'APPROVED' &&
+        planRuns.length > 0 &&
+        planRuns.every((r) => r.state === 'APPROVED' || r.state === 'CANCELLED') &&
+        doneCards.length > 0 &&
+        (plan?.status === 'COMPLETED' || prUrl !== null || cards.length > 1);
+      const memoryCandidates = planCompleted
+        ? this.repo.listPlanMemoryProposalTitles(run.plan_id, 3)
+        : [];
+
+      const rendered = renderRunStatusCard({
         state,
+        runId: run.run_id,
         planId: run.plan_id,
         taskId: run.task_id,
+        cardNumber: currentCard?.card_number,
         projectTitle: plan ? path.basename(plan.repo_path) : undefined,
         planTitle: plan?.plan_id,
         taskTitle: task?.title,
         blockedReason: run.blocked_reason,
         lastDenyCause: run.last_deny_cause,
+        branchName,
+        prUrl,
+        preservedCardsCount: doneCards.length,
+        completedCards: doneCards.map((c) => ({
+          cardNumber: c.card_number,
+          title: c.title,
+        })),
+        memoryCandidates,
+        planCompleted,
       });
 
       const sent = await this.api.sendMessage({
         chat_id: this.allowedPrivateChatId,
-        text,
+        text: rendered.text,
+        ...(rendered.replyMarkup.inline_keyboard.length > 0
+          ? { reply_markup: rendered.replyMarkup }
+          : {}),
       });
 
       this.repo.recordTelegramRunNotification({
@@ -874,7 +982,7 @@ export class TelegramHitlBot {
         state,
         dedupeKey,
         messageId: sent.message_id,
-        text,
+        text: rendered.text,
       };
     } finally {
       this.inFlightRunNotifications.delete(dedupeKey);

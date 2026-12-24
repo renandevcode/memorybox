@@ -28,22 +28,28 @@ interface DaemonOptions {
   readonly orchestratorHome: string;
   readonly dbPath: string;
   readonly policyPath?: string;
+  readonly watchdog?: boolean;
+  readonly unitName?: string;
   readonly asJson: boolean;
   readonly io: OrchCliIO;
   readonly overrides: RunOrchCliOptions;
 }
 
-function systemdUnit(entrypoint: string): string {
-  const executable = fs
-    .realpathSync(entrypoint)
+function escapeSystemdArg(value: string): string {
+  return value
     .replaceAll('\\', '\\\\')
     .replaceAll('"', '\\"')
     .replaceAll('%', '%%')
     .replaceAll('$', '$$');
+}
+
+export function buildSystemdDaemonUnit(entrypoint: string): string {
+  const executable = escapeSystemdArg(fs.realpathSync(entrypoint));
   return `[Unit]
 Description=Memory Box Orchestrator
 After=network-online.target
 Wants=network-online.target
+OnFailure=orch-daemon-failure@%n.service
 
 [Service]
 Type=simple
@@ -57,6 +63,31 @@ UMask=0077
 [Install]
 WantedBy=default.target
 `;
+}
+
+export function buildSystemdWatchdogUnit(entrypoint: string): string {
+  const executable = escapeSystemdArg(fs.realpathSync(entrypoint));
+  return `[Unit]
+Description=Memory Box Orchestrator Watchdog Alert (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment="PATH=%h/.nvm/versions/node/v22.23.5/bin:%h/.nvm/versions/node/v20.20.2/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=%h/.orchestrator/.env
+ExecStart="%h/.nvm/versions/node/v22.23.5/bin/node" "${executable}" daemon notify-failure --unit %i
+UMask=0077
+`;
+}
+
+export function formatDaemonFailureAlertText(unitName: string): string {
+  const safeUnit = redactString(unitName.trim() || 'orch-daemon.service').slice(0, 80);
+  return [
+    '🚨 O serviço do Orquestrador parou inesperadamente',
+    '',
+    `Serviço: ${safeUnit}`,
+    'O processo não está mais ativo. Rode "orch doctor" ou verifique o serviço para retomar suas tarefas com segurança.',
+  ].join('\n');
 }
 
 function loadEnvironment(home: string): void {
@@ -311,7 +342,59 @@ export async function runDaemonCommand(
   const entrypoint = process.argv[1];
   if (command === 'systemd-unit') {
     if (!entrypoint) throw new Error('Missing orch CLI entrypoint');
-    options.io.stdout(systemdUnit(entrypoint));
+    const daemonUnit = buildSystemdDaemonUnit(entrypoint);
+    const watchdogUnit = buildSystemdWatchdogUnit(entrypoint);
+    if (options.asJson) {
+      options.io.stdout(
+        `${JSON.stringify(
+          {
+            daemon_unit_name: 'orch-daemon.service',
+            watchdog_unit_name: 'orch-daemon-failure@.service',
+            daemon_unit: daemonUnit,
+            watchdog_unit: watchdogUnit,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else if (options.watchdog) {
+      options.io.stdout(watchdogUnit);
+    } else {
+      options.io.stdout(daemonUnit);
+    }
+    return 0;
+  }
+  if (command === 'watchdog-unit') {
+    if (!entrypoint) throw new Error('Missing orch CLI entrypoint');
+    options.io.stdout(buildSystemdWatchdogUnit(entrypoint));
+    return 0;
+  }
+  if (command === 'notify-failure') {
+    loadEnvironment(options.orchestratorHome);
+    const token = process.env['TELEGRAM_BOT_TOKEN'];
+    const chatId =
+      options.overrides.telegramChatIdOverride ?? Number(process.env['TELEGRAM_ALLOWED_CHAT_ID']);
+    if (
+      (!token && !options.overrides.telegramApiOverride) ||
+      !Number.isSafeInteger(chatId) ||
+      chatId <= 0
+    ) {
+      options.io.stderr(
+        '[orch daemon notify-failure] Configure TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID\n',
+      );
+      return 1;
+    }
+    const api =
+      options.overrides.telegramApiOverride ??
+      new HttpTelegramBotApiClient({ botToken: token!, requestTimeoutMs: 6_000 });
+    const unitName = options.unitName ?? 'orch-daemon.service';
+    const text = formatDaemonFailureAlertText(unitName);
+    const sent = await api.sendMessage({ chat_id: chatId, text });
+    options.io.stdout(
+      options.asJson
+        ? `${JSON.stringify({ sent: true, unit: unitName, message_id: sent.message_id })}\n`
+        : `[orch watchdog] Sent failure alert for ${unitName} (message_id=${sent.message_id})\n`,
+    );
     return 0;
   }
   if (command === 'run-foreground') {
@@ -386,7 +469,7 @@ export async function runDaemonCommand(
     }
   }
   options.io.stderr(
-    'Usage: orch daemon start|stop|status|run-foreground|systemd-unit [--home <dir>] [--db <path>] [--policy <path>]\n',
+    'Usage: orch daemon start|stop|status|run-foreground|systemd-unit|watchdog-unit|notify-failure [--home <dir>] [--db <path>] [--policy <path>]\n',
   );
   return 2;
 }

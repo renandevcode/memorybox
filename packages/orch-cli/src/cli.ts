@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   CANCELLABLE_TASK_RUN_STATES,
   isActiveTaskRunState,
@@ -16,6 +17,7 @@ import {
   acquireDaemonLock,
   daemonStatus,
   PlanSubmissionService,
+  buildWatchSnapshot,
   evaluateRepositoryLevel2Gate,
   formatDoctorReportCli,
   formatMorningDigestCli,
@@ -60,6 +62,9 @@ export interface RunOrchCliOptions {
   readonly telegramApiOverride?: TelegramBotApiClient;
   readonly telegramUserIdOverride?: number;
   readonly telegramChatIdOverride?: number;
+  readonly watchSignal?: AbortSignal;
+  readonly watchMaxFrames?: number;
+  readonly nowMs?: () => number;
 }
 
 interface ParsedFlags {
@@ -82,6 +87,8 @@ const VALUE_FLAGS = new Set([
   '--output-dir',
   '--repo',
   '--socket',
+  '--interval',
+  '--unit',
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
@@ -221,10 +228,11 @@ function printHelp(io: OrchCliIO): void {
       '  orch mcp [--db <path>] [--home <dir>]',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
-      '  orch daemon start|stop|status|run-foreground|systemd-unit [--home <dir>] [--db <path>] [--policy <path>]',
+      '  orch daemon start|stop|status|run-foreground|systemd-unit|watchdog-unit|notify-failure [--home <dir>] [--db <path>] [--policy <path>]',
       '  orch doctor [--repo <dir>] [--home <dir>] [--socket <path>] [--json]',
       '  orch run [--plan <plan_id>] [--policy <path>] [--adapter claude|fake] [--checker codex|agy|fake|none] [--db <path>] [--home <dir>] [--json]',
-      '  orch status [--plan <plan_id>] [--db <path>] [--home <dir>] [--json]',
+      '  orch watch [--plan <plan_id>] [--interval <ms>] [--once] [--db <path>] [--home <dir>] [--json]',
+      '  orch status [--plan <plan_id>] [--short] [--db <path>] [--home <dir>] [--json]',
       '  orch digest [--plan <plan_id>] [--since <iso>] [--db <path>] [--home <dir>] [--json] [--send-telegram]',
       '  orch plan validate <plan.json|plan.yaml> [--json]',
       '  orch plan request-approval <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
@@ -392,6 +400,8 @@ export async function runOrchCli(
       return await runDaemonCommand(parsed.positionals[0], {
         ...resolvePaths(parsed.flags),
         policyPath: getStringFlag(parsed.flags, '--policy'),
+        watchdog: getBoolFlag(parsed.flags, '--watchdog'),
+        unitName: getStringFlag(parsed.flags, '--unit'),
         asJson,
         io,
         overrides: options,
@@ -479,12 +489,79 @@ export async function runOrchCli(
       }
     }
 
-    if (command === 'status') {
+    if (command === 'watch') {
       const { dbPath } = resolvePaths(parsed.flags);
       const planId = getStringFlag(parsed.flags, '--plan');
+      const once = getBoolFlag(parsed.flags, '--once');
+      const rawInterval = getStringFlag(parsed.flags, '--interval');
+      const intervalMs = rawInterval !== undefined ? Number.parseInt(rawInterval, 10) : 1_500;
+      if (!Number.isInteger(intervalMs) || intervalMs < 250) {
+        io.stderr('[orch] --interval must be an integer >= 250 (milliseconds)\n');
+        return 2;
+      }
+
+      const controller = new AbortController();
+      const onSig = () => controller.abort();
+      const signal =
+        options.watchSignal !== undefined
+          ? AbortSignal.any([controller.signal, options.watchSignal])
+          : controller.signal;
+      process.once('SIGINT', onSig);
+      process.once('SIGTERM', onSig);
+
       const handle = openOrchestratorDb({ dbPath });
       try {
         const repo = new OrchestratorRepository(handle.db);
+        const maxFrames = once ? 1 : (options.watchMaxFrames ?? Number.POSITIVE_INFINITY);
+        let frames = 0;
+        while (!signal.aborted && frames < maxFrames) {
+          const snapshot = buildWatchSnapshot(repo, {
+            planId,
+            nowMs: options.nowMs?.(),
+          });
+          if (asJson) {
+            io.stdout(`${JSON.stringify(snapshot, null, 2)}\n`);
+          } else {
+            if (frames > 0 && process.stdout.isTTY && options.io === undefined) {
+              io.stdout('\x1bc');
+            }
+            io.stdout(`${snapshot.text}\n`);
+          }
+          frames += 1;
+          if (frames >= maxFrames || signal.aborted) break;
+          await delay(intervalMs, undefined, { signal }).catch((err: unknown) => {
+            if (!signal.aborted) throw err;
+          });
+        }
+        return 0;
+      } finally {
+        process.removeListener('SIGINT', onSig);
+        process.removeListener('SIGTERM', onSig);
+        handle.close();
+      }
+    }
+
+    if (command === 'status') {
+      const { dbPath } = resolvePaths(parsed.flags);
+      const planId = getStringFlag(parsed.flags, '--plan');
+      const shortMode = getBoolFlag(parsed.flags, '--short');
+      const handle = openOrchestratorDb({ dbPath });
+      try {
+        const repo = new OrchestratorRepository(handle.db);
+        const watch = buildWatchSnapshot(repo, {
+          planId,
+          nowMs: options.nowMs?.(),
+        });
+
+        if (shortMode) {
+          if (asJson) {
+            io.stdout(`${JSON.stringify(watch, null, 2)}\n`);
+          } else {
+            io.stdout(`${watch.short_line}\n`);
+          }
+          return 0;
+        }
+
         const plans =
           planId !== undefined ? [repo.getPlan(planId)].filter(Boolean) : repo.listPlans();
         const runs = repo.listTaskRuns(planId);
@@ -496,6 +573,7 @@ export async function runOrchCli(
           db_path: handle.dbPath,
           plans,
           runs,
+          watch,
           open_integration_intents: openIntents,
           provider_health: providerHealth,
           level2_resolver_gate: evaluateRepositoryLevel2Gate(repo),

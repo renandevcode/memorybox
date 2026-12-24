@@ -145,6 +145,7 @@ export { validatePlan, type ValidatePlanResponse } from './plan-validation.js';
 
 export {
   COUNCIL_STATES,
+  CouncilCardDiffItemSchema,
   CouncilReviewSchema,
   DecisionBriefSchema,
   anonymizeAndShuffleReviews,
@@ -152,8 +153,11 @@ export {
   freezeDecisionBrief,
   needsCouncilCrossReview,
   synthesizeCouncil,
+  type CouncilCardDiffItem,
   type CouncilReview,
   type CouncilState,
+  type CouncilStrongestObjection,
+  type CouncilSynthesis,
   type DecisionBrief,
 } from './council.js';
 

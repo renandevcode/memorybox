@@ -2,7 +2,11 @@ import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import type { CouncilService, PlanSubmissionService } from '@memorybox/orch-runtime';
+import {
+  buildWatchSnapshot,
+  type CouncilService,
+  type PlanSubmissionService,
+} from '@memorybox/orch-runtime';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
 import { CANCELLABLE_TASK_RUN_STATES, councilSuggestion } from '@memorybox/orch-core';
 import {
@@ -19,6 +23,7 @@ import {
   PlanValidateInputSchema,
   ProviderPolicyInputSchema,
   RunTargetInputSchema,
+  RunWatchStatusInputSchema,
   CouncilConveneInputSchema,
   CouncilStatusInputSchema,
   CouncilTriggerInputSchema,
@@ -203,6 +208,23 @@ export function createOrchMcpServer({
     },
   );
   server.registerTool(
+    'run_watch_status',
+    {
+      description:
+        'Show live progress of the current or specified Orchestrator plan (cards, active Maker/Checker, last signal, and whether human action is needed). Read-only.',
+      inputSchema: RunWatchStatusInputSchema,
+    },
+    (input) => {
+      if (!repo)
+        return result({ message: 'Status do Orquestrador indisponível nesta sessão.' }, true);
+      const snapshot = buildWatchSnapshot(repo, { planId: input.plan_id });
+      return result({
+        ...snapshot,
+        summary: input.short ? snapshot.short_line : snapshot.text,
+      });
+    },
+  );
+  server.registerTool(
     'provider_policy_get',
     { description: 'Show provider overrides for the configured worker pools.', inputSchema: {} },
     () =>
@@ -282,7 +304,21 @@ export function createOrchMcpServer({
         excludedProviders: policy.excluded_providers,
         preferredOrder: policy.preferred_order,
       });
-      return result(outcome, outcome.state === 'WAITING_CAPACITY');
+      return result(
+        {
+          ...outcome,
+          ...(outcome.synthesis
+            ? {
+                recommendation: outcome.synthesis.recommendation,
+                strongest_objection: outcome.synthesis.strongest_objection,
+                proposed_card_diff: outcome.synthesis.proposed_card_diff,
+              }
+            : {}),
+          requires_explicit_confirmation: true,
+          applies_to_approved_plan_automatically: false,
+        },
+        outcome.state === 'WAITING_CAPACITY',
+      );
     },
   );
   server.registerTool(
@@ -291,10 +327,21 @@ export function createOrchMcpServer({
       description: 'Show the independent assessment and remaining human decision.',
       inputSchema: CouncilStatusInputSchema,
     },
-    (input) =>
-      council
-        ? result(council.status(input.session_id))
-        : result({ message: 'O Conselho não está disponível nesta sessão.' }, true),
+    (input) => {
+      if (!council)
+        return result({ message: 'O Conselho não está disponível nesta sessão.' }, true);
+      const st = council.status(input.session_id);
+      return result({
+        ...st,
+        ...(st.synthesis
+          ? {
+              recommendation: st.synthesis.recommendation,
+              strongest_objection: st.synthesis.strongest_objection,
+              proposed_card_diff: st.synthesis.proposed_card_diff,
+            }
+          : {}),
+      });
+    },
   );
   server.registerTool(
     'council_resolve',
@@ -319,7 +366,11 @@ export function createOrchMcpServer({
               }
             : undefined,
         });
-        return result(resolution);
+        return result({
+          ...resolution,
+          approved_plan_mutated: false,
+          requires_explicit_plan_confirmation: true,
+        });
       } catch (error) {
         return result(
           {

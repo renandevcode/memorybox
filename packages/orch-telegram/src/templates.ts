@@ -12,6 +12,9 @@ export type ParsedTelegramCallback =
   | { readonly kind: 'propose_rule'; readonly decisionId: string }
   | { readonly kind: 'plan_approve'; readonly challengeId: string }
   | { readonly kind: 'plan_deny'; readonly challengeId: string }
+  | { readonly kind: 'run_retry'; readonly runId: string }
+  | { readonly kind: 'run_skip'; readonly runId: string }
+  | { readonly kind: 'run_abort'; readonly runId: string }
   | { readonly kind: 'invalid'; readonly raw: string };
 
 /**
@@ -144,8 +147,38 @@ export function encodePlanApprovalCallbackData(
   return data;
 }
 
+export function encodeRunActionCallbackData(
+  runId: string,
+  action: 'retry' | 'skip' | 'abort',
+): string {
+  const code = action === 'retry' ? 'r' : action === 'skip' ? 's' : 'x';
+  const data = `a:${runId}:${code}`;
+  if (Buffer.byteLength(data, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    throw new Error(
+      `Run action callback_data for "${runId}" exceeds ${MAX_TELEGRAM_CALLBACK_BYTES} bytes`,
+    );
+  }
+  return data;
+}
+
 export function parseTelegramCallbackData(raw: string): ParsedTelegramCallback {
   if (Buffer.byteLength(raw, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    return { kind: 'invalid', raw };
+  }
+
+  if (raw.startsWith('a:')) {
+    const parts = raw.split(':');
+    if (parts.length !== 3) {
+      return { kind: 'invalid', raw };
+    }
+    const runId = parts[1]!;
+    const action = parts[2]!;
+    if (runId.length === 0) {
+      return { kind: 'invalid', raw };
+    }
+    if (action === 'r') return { kind: 'run_retry', runId };
+    if (action === 's') return { kind: 'run_skip', runId };
+    if (action === 'x') return { kind: 'run_abort', runId };
     return { kind: 'invalid', raw };
   }
 
@@ -610,13 +643,24 @@ function extractSuggestedFixForTelegram(raw: string | null | undefined): string 
 
 export interface RenderRunStatusNotificationInput {
   readonly state: 'APPROVED' | 'BLOCKED_ON_HUMAN' | 'FAILED_TERMINAL';
+  readonly runId?: string;
   readonly planId: string;
   readonly taskId: string;
+  readonly cardNumber?: number;
   readonly projectTitle?: string;
   readonly planTitle?: string;
   readonly taskTitle?: string;
   readonly blockedReason?: string | null;
   readonly lastDenyCause?: string | null;
+  readonly branchName?: string | null;
+  readonly prUrl?: string | null;
+  readonly preservedCardsCount?: number;
+  readonly completedCards?: readonly {
+    readonly cardNumber: number;
+    readonly title: string;
+  }[];
+  readonly memoryCandidates?: readonly string[];
+  readonly planCompleted?: boolean;
 }
 
 /**
@@ -628,13 +672,38 @@ export function renderRunStatusNotification(input: RenderRunStatusNotificationIn
   const safeProject = input.projectTitle
     ? truncateLine(humanizeName(sanitizeForTelegramTemplate(input.projectTitle)), 70)
     : truncateLine(humanizeIdentifier(input.planTitle ?? input.planId), 70);
+  const cardPrefix = input.cardNumber !== undefined ? `#${input.cardNumber} ` : '';
   const safeTask = truncateLine(
-    sanitizeForTelegramTemplate(input.taskTitle ?? humanizeIdentifier(input.taskId)),
+    `${cardPrefix}${sanitizeForTelegramTemplate(input.taskTitle ?? humanizeIdentifier(input.taskId))}`,
     100,
   );
   const subject = safeProject ? `${safeProject} · ${safeTask}` : safeTask;
 
   if (input.state === 'APPROVED') {
+    if (input.planCompleted) {
+      const lines: string[] = ['✅ Plano concluído', '', safeProject || subject];
+      if (input.prUrl) {
+        lines.push(`PR: ${redactText(input.prUrl).redacted}`);
+      } else if (input.branchName) {
+        lines.push(`Branch local: ${redactText(input.branchName).redacted}`);
+      }
+      if (input.completedCards && input.completedCards.length > 0) {
+        lines.push('', 'Cards concluídos:');
+        for (const card of input.completedCards.slice(0, 10)) {
+          lines.push(
+            `- #${card.cardNumber} ${truncateLine(sanitizeForTelegramTemplate(card.title), 80)}`,
+          );
+        }
+      }
+      if (input.memoryCandidates && input.memoryCandidates.length > 0) {
+        lines.push('', 'Memórias sugeridas (em quarentena):');
+        for (const candidate of input.memoryCandidates.slice(0, 3)) {
+          lines.push(`- ${truncateLine(sanitizeForTelegramTemplate(candidate), 90)}`);
+        }
+      }
+      return redactText(lines.join('\n')).redacted;
+    }
+
     return redactText(
       [
         '✅ Tarefa concluída',
@@ -661,13 +730,102 @@ export function renderRunStatusNotification(input: RenderRunStatusNotificationIn
     ).redacted;
   }
 
+  let preservedLine: string | null = null;
+  if (input.preservedCardsCount !== undefined && input.preservedCardsCount > 0) {
+    const word = input.preservedCardsCount === 1 ? 'card pronto' : 'cards prontos';
+    preservedLine = input.branchName
+      ? `Preservado: ${input.preservedCardsCount} ${word} na branch local ${redactText(input.branchName).redacted}.`
+      : `Preservado: ${input.preservedCardsCount} ${word} na branch local.`;
+  } else if (input.branchName) {
+    preservedLine = `Preservado: branch local ${redactText(input.branchName).redacted} intacta.`;
+  }
+
   return redactText(
     [
       '⏸ Tarefa pausada',
       '',
       subject,
       `Motivo: ${reason}`,
+      ...(preservedLine ? [preservedLine] : []),
       ...(suggestedFix ? [`Sugestão: ${suggestedFix}`] : []),
     ].join('\n'),
   ).redacted;
+}
+
+/**
+ * Renders the immediate run status card with actionable buttons (`Tentar de novo`, `Pular card`,
+ * `Abortar`) when `state === 'BLOCKED_ON_HUMAN'` and `runId` is present (`SEC-008`).
+ */
+export function renderRunStatusCard(input: RenderRunStatusNotificationInput): RenderedTelegramCard {
+  const text = renderRunStatusNotification(input);
+  if (input.state === 'BLOCKED_ON_HUMAN' && input.runId) {
+    return {
+      text,
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            {
+              text: '🔄 Tentar de novo',
+              callback_data: encodeRunActionCallbackData(input.runId, 'retry'),
+            },
+            {
+              text: '⏭ Pular card',
+              callback_data: encodeRunActionCallbackData(input.runId, 'skip'),
+            },
+          ],
+          [
+            {
+              text: '🛑 Abortar',
+              callback_data: encodeRunActionCallbackData(input.runId, 'abort'),
+            },
+          ],
+        ],
+      },
+    };
+  }
+  return {
+    text,
+    replyMarkup: { inline_keyboard: [] },
+  };
+}
+
+export function renderRunActionResolvedMessage(input: {
+  readonly action: 'retry' | 'skip' | 'abort';
+  readonly projectTitle?: string;
+  readonly taskTitle?: string;
+  readonly cardNumber?: number;
+  readonly affectedCount?: number;
+}): RenderedTelegramCard {
+  const safeProject = input.projectTitle
+    ? truncateLine(humanizeName(sanitizeForTelegramTemplate(input.projectTitle)), 70)
+    : undefined;
+  const cardPrefix = input.cardNumber !== undefined ? `#${input.cardNumber} ` : '';
+  const safeTask = input.taskTitle
+    ? truncateLine(`${cardPrefix}${sanitizeForTelegramTemplate(input.taskTitle)}`, 100)
+    : undefined;
+  const subject = [safeProject, safeTask].filter(Boolean).join(' · ');
+
+  const lines =
+    input.action === 'retry'
+      ? [
+          '🔄 Nova tentativa enfileirada',
+          ...(subject ? ['', subject] : []),
+          'O daemon vai retomar este card automaticamente.',
+        ]
+      : input.action === 'skip'
+        ? [
+            '⏭ Card pulado',
+            ...(subject ? ['', subject] : []),
+            'Cards independentes continuam executando normalmente.',
+          ]
+        : [
+            '🛑 Plano abortado',
+            ...(subject ? ['', subject] : []),
+            'Nenhuma nova tarefa será iniciada. Commits já concluídos permanecem preservados na branch local.',
+          ];
+
+  return {
+    text: redactText(lines.join('\n')).redacted,
+    replyMarkup: { inline_keyboard: [] },
+  };
 }

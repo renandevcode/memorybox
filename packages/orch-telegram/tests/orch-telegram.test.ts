@@ -13,9 +13,11 @@ import {
   encodeDecisionCallbackData,
   encodeDeferCallbackData,
   encodeRuleProposalCallbackData,
+  encodeRunActionCallbackData,
   renderDecisionCard,
   renderMorningDigestMessage,
   renderPlanApprovalCard,
+  renderRunStatusCard,
   renderRunStatusNotification,
   type AnswerCallbackQueryParams,
   type EditMessageReplyMarkupParams,
@@ -1141,6 +1143,165 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
       const decisionCovered = await bot.notifyRunStatus(run2!.run_id);
       expect(decisionCovered).toMatchObject({ sent: false, reason: 'covered_by_decision_card' });
       expect(api.sentMessages).toHaveLength(2);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('renders actionable pause buttons (Tentar de novo, Pular card, Abortar), handles callbacks idempotently, and formats final completed plan card with PR + up to 3 memory candidates', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-actions-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const api = new FakeTelegramBotApiClient();
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 1001,
+        allowedPrivateChatId: 1001,
+      });
+
+      const lint = lintPlanSpec(
+        makeSimplePlan('/tmp/app-cards', 'c'.repeat(40), 'plan-tg-actions'),
+      );
+      const [run1, run2] = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs;
+
+      // 1. Pause card includes 3 actionable buttons + preserved local branch info
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.blocked_on_human',
+        updates: { blocked_reason: 'Repeated identical CLI_ERROR: timeout' },
+      });
+
+      const sentPause = await bot.notifyRunStatus(run1!.run_id);
+      expect(sentPause.sent).toBe(true);
+      const pauseMsg = api.sentMessages[0]!;
+      expect(pauseMsg.text).toContain('⏸ Tarefa pausada');
+      expect(pauseMsg.text).toContain('Preservado:');
+      expect(pauseMsg.text).not.toContain('BLOCKED_ON_HUMAN');
+      expect(pauseMsg.text).not.toContain('CLI_ERROR');
+      const buttons = pauseMsg.reply_markup!.inline_keyboard.flat();
+      expect(buttons.map((b) => b.text)).toEqual([
+        '🔄 Tentar de novo',
+        '⏭ Pular card',
+        '🛑 Abortar',
+      ]);
+      for (const btn of buttons) {
+        expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(
+          MAX_TELEGRAM_CALLBACK_BYTES,
+        );
+      }
+
+      // 2. Clicking "Tentar de novo" transitions BLOCKED_ON_HUMAN -> RETRY_QUEUED and clears buttons
+      api.enqueueUpdates({
+        update_id: 501,
+        callback_query: {
+          id: 'cq-retry-1',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: pauseMsg.message_id,
+            date: 1700000000,
+            chat: { id: 1001, type: 'private' },
+            text: pauseMsg.text,
+          },
+          data: encodeRunActionCallbackData(run1!.run_id, 'retry'),
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getTaskRun(run1!.run_id)?.state).toBe('RETRY_QUEUED');
+      expect(api.editedMessages.at(-1)?.reply_markup?.inline_keyboard).toEqual([]);
+
+      // Duplicate click on old button is idempotent (no-op)
+      api.enqueueUpdates({
+        update_id: 502,
+        callback_query: {
+          id: 'cq-retry-dup',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: pauseMsg.message_id,
+            date: 1700000001,
+            chat: { id: 1001, type: 'private' },
+            text: pauseMsg.text,
+          },
+          data: encodeRunActionCallbackData(run1!.run_id, 'retry'),
+        },
+      });
+      await bot.pollOnce();
+      expect(api.answeredCallbacks.at(-1)?.text).toContain('já foi processada');
+
+      // 3. Clicking "Pular card" cancels ONLY run1 while independent run2 stays QUEUED
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.blocked_again',
+        updates: { blocked_reason: 'AUTH_ERROR: expired' },
+      });
+      api.enqueueUpdates({
+        update_id: 503,
+        callback_query: {
+          id: 'cq-skip-1',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: 200,
+            date: 1700000002,
+            chat: { id: 1001, type: 'private' },
+          },
+          data: encodeRunActionCallbackData(run1!.run_id, 'skip'),
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getTaskRun(run1!.run_id)?.state).toBe('CANCELLED');
+      expect(repo.getTaskRun(run2!.run_id)?.state).toBe('QUEUED');
+
+      // 4. Clicking "Abortar" cancels remaining runs and marks plan CANCELLED
+      repo.transitionTaskRun({
+        runId: run2!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.blocked_run2',
+        updates: { blocked_reason: 'CLI_ERROR: failed' },
+      });
+      api.enqueueUpdates({
+        update_id: 504,
+        callback_query: {
+          id: 'cq-abort-1',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          message: {
+            message_id: 201,
+            date: 1700000003,
+            chat: { id: 1001, type: 'private' },
+          },
+          data: encodeRunActionCallbackData(run2!.run_id, 'abort'),
+        },
+      });
+      await bot.pollOnce();
+      expect(repo.getTaskRun(run2!.run_id)?.state).toBe('CANCELLED');
+      expect(repo.getPlan('plan-tg-actions')?.status).toBe('CANCELLED');
+
+      // 5. Final completed plan card includes PR link, completed cards, and up to 3 memory candidates
+      const finalCard = renderRunStatusCard({
+        state: 'APPROVED',
+        planId: 'plan-done',
+        taskId: 'c2',
+        projectTitle: 'meu-app',
+        planCompleted: true,
+        prUrl: 'https://github.com/example/meu-app/pull/42',
+        completedCards: [
+          { cardNumber: 1, title: 'Base de dados' },
+          { cardNumber: 2, title: 'API HTTP' },
+        ],
+        memoryCandidates: ['Regra 1', 'Regra 2', 'Regra 3', 'Regra 4 ignorada'],
+      });
+      expect(finalCard.text).toContain('✅ Plano concluído');
+      expect(finalCard.text).toContain('PR: https://github.com/example/meu-app/pull/42');
+      expect(finalCard.text).toContain('- #1 Base de dados');
+      expect(finalCard.text).toContain('- #2 API HTTP');
+      expect(finalCard.text).toContain('Memórias sugeridas (em quarentena):');
+      expect(finalCard.text).toContain('- Regra 3');
+      expect(finalCard.text).not.toContain('Regra 4 ignorada');
+      expect(finalCard.replyMarkup.inline_keyboard).toEqual([]);
     } finally {
       handle.close();
     }

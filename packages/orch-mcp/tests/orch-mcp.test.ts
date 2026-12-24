@@ -65,6 +65,7 @@ const tools = [
   'provider_policy_set',
   'run_cancel',
   'run_resume',
+  'run_watch_status',
   'council_convene',
   'council_evaluate_trigger',
   'council_status',
@@ -860,8 +861,157 @@ it('drafts, validates, approves, and projects sequential cards (#1..#N) with up 
     expect(status.anticipated_questions[1]?.chosen_answer).toBe('Sim, estrito');
     expect(status.board_markdown).toContain('- [ ] #1 Adicionar soma');
     expect(status.board_markdown).toContain('- [ ] #2 Cobrir soma com testes');
+
+    // 5. MCP run_watch_status returns the exact same deterministic PT-BR watch panel as orch watch
+    const watchFull = await call<{
+      has_plan: boolean;
+      plan_id: string;
+      progress: { bar: string };
+      action_line: string;
+      summary: string;
+      text: string;
+      short_line: string;
+    }>('run_watch_status', { plan_id: 'plan-mcp-cards' });
+    expect(watchFull.has_plan).toBe(true);
+    expect(watchFull.plan_id).toBe('plan-mcp-cards');
+    expect(watchFull.progress.bar).toBe('[░░] 0/2 cards (0%)');
+    expect(watchFull.action_line).toBe('Você não precisa fazer nada.');
+    expect(watchFull.summary).toBe(watchFull.text);
+
+    const watchShort = await call<{ summary: string; short_line: string }>('run_watch_status', {
+      plan_id: 'plan-mcp-cards',
+      short: true,
+    });
+    expect(watchShort.summary).toBe(watchShort.short_line);
   } finally {
     await client.close();
     handle.close();
   }
 }, 20_000);
+
+it('returns structured Council output (recommendation, strongest objection, proposed card diff) without mutating approved plans', async () => {
+  const handle = openOrchestratorDb({ dbPath: join(temp(), 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo });
+
+  const planSpec: PlanSpec = {
+    schema_version: 1,
+    plan_id: 'plan-approved-immutable',
+    version: 1,
+    repo_path: '/tmp/immutable-repo',
+    base_ref: 'main',
+    base_sha: 'a'.repeat(40),
+    constraints: [],
+    authorized_effects: [],
+    tasks: [
+      {
+        id: 'c1',
+        title: 'Card original',
+        objective: 'Manter plano intacto',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/app.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'typecheck', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 10,
+        max_idle_minutes: 5,
+        max_model_calls: 6,
+      },
+    ],
+  };
+  const lint = service.validate(planSpec);
+  repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+  const beforeSpecHash = repo.getPlan('plan-approved-immutable')?.spec_hash;
+
+  const council = new CouncilService(
+    repo,
+    [
+      {
+        provider: 'openai',
+        modelId: 'gpt-5.3-codex',
+        quotaPoolId: 'openai:codex',
+        available: async () => true,
+        review: async () => ({
+          recommendation: 'Dividir card #1 em migração e código',
+          alternatives: ['Manter em 1 card'],
+          risks: [
+            {
+              severity: 'high',
+              statement: 'Misturar schema e runtime dificulta rollback',
+              evidence: 'packages/orch-persistence/src/migrations.ts',
+            },
+          ],
+          cheapest_experiment: 'Rodar teste de upgrade v6->v14',
+          what_would_change_my_mind: 'Se não houver mudança de tabela',
+          proposed_card_diff: [
+            {
+              action: 'add',
+              card_ref: '#2',
+              summary: 'Separar migration de lógica de runtime',
+            },
+          ],
+        }),
+      },
+    ],
+    () => false,
+  );
+
+  const { client, call } = await connectPlanner(service, repo, council);
+
+  try {
+    const convened = await call<{
+      session_id: string;
+      state: string;
+      recommendation: string;
+      strongest_objection: { severity: string; statement: string };
+      proposed_card_diff: Array<{ action: string; card_ref: string; summary: string }>;
+      requires_explicit_confirmation: boolean;
+      applies_to_approved_plan_automatically: boolean;
+    }>('council_convene', {
+      explicit_user_request: true,
+      brief: {
+        problem: 'Separar migration do card #1?',
+        expected_results: ['Rollback limpo'],
+        constraints: [],
+        invariants: ['ADR-001'],
+        evidence: ['packages/orch-persistence/src/migrations.ts'],
+      },
+    });
+    expect(convened.state).toBe('SYNTHESIZED');
+    expect(convened.recommendation).toBe('Dividir card #1 em migração e código');
+    expect(convened.strongest_objection).toMatchObject({
+      severity: 'high',
+      statement: 'Misturar schema e runtime dificulta rollback',
+    });
+    expect(convened.proposed_card_diff).toEqual([
+      {
+        action: 'add',
+        card_ref: '#2',
+        summary: 'Separar migration de lógica de runtime',
+      },
+    ]);
+    expect(convened.requires_explicit_confirmation).toBe(true);
+    expect(convened.applies_to_approved_plan_automatically).toBe(false);
+
+    const resolved = await call<{
+      approved_plan_mutated: boolean;
+      requires_explicit_plan_confirmation: boolean;
+    }>('council_resolve', {
+      explicit_user_choice: true,
+      session_id: convened.session_id,
+      choice: 'Dividir em 2 cards',
+      justification: 'Facilita rollback',
+    });
+    expect(resolved.approved_plan_mutated).toBe(false);
+    expect(resolved.requires_explicit_plan_confirmation).toBe(true);
+
+    // Approved plan in SQLite MUST remain untouched!
+    expect(repo.getPlan('plan-approved-immutable')?.spec_hash).toBe(beforeSpecHash);
+    expect(repo.listPlanCards('plan-approved-immutable')).toHaveLength(1);
+  } finally {
+    await client.close();
+    handle.close();
+  }
+});

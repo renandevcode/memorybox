@@ -25,6 +25,15 @@ export const DecisionBriefSchema = z
   .strict();
 export type DecisionBrief = Readonly<z.infer<typeof DecisionBriefSchema>>;
 
+export const CouncilCardDiffItemSchema = z
+  .object({
+    action: z.enum(['add', 'modify', 'remove', 'keep']),
+    card_ref: z.string().trim().min(1).max(120),
+    summary: z.string().trim().min(1).max(500),
+  })
+  .strict();
+export type CouncilCardDiffItem = Readonly<z.infer<typeof CouncilCardDiffItemSchema>>;
+
 export const CouncilReviewSchema = z
   .object({
     recommendation: z.string().trim().min(1).max(1_000),
@@ -42,6 +51,7 @@ export const CouncilReviewSchema = z
       .max(8),
     cheapest_experiment: z.string().trim().min(1).max(500),
     what_would_change_my_mind: z.string().trim().min(1).max(500),
+    proposed_card_diff: z.array(CouncilCardDiffItemSchema).max(20).optional(),
   })
   .strict()
   .superRefine((review, context) => {
@@ -126,24 +136,111 @@ export function anonymizeAndShuffleReviews(
   return ordered.map((item, index) => ({ label: index === 0 ? 'A' : 'B', review: item.review }));
 }
 
-export function synthesizeCouncil(reviews: readonly CouncilReview[]) {
+const SEVERITY_RANK: Readonly<Record<'low' | 'medium' | 'high' | 'critical', number>> = {
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+export interface CouncilStrongestObjection {
+  readonly reviewer: 'A' | 'B';
+  readonly severity: 'low' | 'medium' | 'high' | 'critical';
+  readonly statement: string;
+  readonly evidence: string | null;
+}
+
+export interface CouncilSynthesis {
+  readonly recommendation: string;
+  readonly strongest_objection: CouncilStrongestObjection | null;
+  readonly proposed_card_diff: readonly CouncilCardDiffItem[];
+  readonly requires_explicit_confirmation: true;
+  readonly applies_to_approved_plan_automatically: false;
+  readonly consensus: readonly string[];
+  readonly divergence: readonly { readonly reviewer: 'A' | 'B'; readonly recommendation: string }[];
+  readonly objections: readonly CouncilStrongestObjection[];
+  readonly human_decision_required: true;
+}
+
+export function synthesizeCouncil(reviews: readonly CouncilReview[]): CouncilSynthesis {
   const consensus = new Set(reviews[0]?.recommendation ? [reviews[0].recommendation] : []);
   const allSame =
     reviews.length > 1 && reviews.every((r) => r.recommendation === reviews[0]?.recommendation);
-  const objections = reviews.flatMap((review, reviewIndex) =>
-    review.risks
-      .filter((risk) => risk.severity === 'high' || risk.severity === 'critical')
-      .map((risk) => ({ reviewer: reviewIndex === 0 ? 'A' : 'B', ...risk })),
+  const allRisks: CouncilStrongestObjection[] = reviews.flatMap((review, reviewIndex) =>
+    review.risks.map((risk) => ({
+      reviewer: (reviewIndex % 2 === 0 ? 'A' : 'B') as 'A' | 'B',
+      severity: risk.severity,
+      statement: risk.statement,
+      evidence: risk.evidence,
+    })),
   );
+  const objections = allRisks.filter(
+    (risk) => risk.severity === 'high' || risk.severity === 'critical',
+  );
+  const strongestBySeverity = [...allRisks].sort(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
+  )[0];
+  const divergence = allSame
+    ? []
+    : reviews.map((review, index) => ({
+        reviewer: (index % 2 === 0 ? 'A' : 'B') as 'A' | 'B',
+        recommendation: review.recommendation,
+      }));
+  const strongestObjection: CouncilStrongestObjection | null =
+    strongestBySeverity ??
+    (divergence.length > 1
+      ? {
+          reviewer: divergence[1]!.reviewer,
+          severity: 'medium',
+          statement: `Alternativa divergente: ${divergence[1]!.recommendation}`,
+          evidence: null,
+        }
+      : reviews[0]?.what_would_change_my_mind
+        ? {
+            reviewer: 'A',
+            severity: 'low',
+            statement: reviews[0].what_would_change_my_mind,
+            evidence: null,
+          }
+        : null);
+
+  const primaryRecommendation =
+    reviews.length === 0
+      ? 'Nenhuma recomendação disponível.'
+      : allSame
+        ? reviews[0]!.recommendation
+        : reviews.length === 1
+          ? reviews[0]!.recommendation
+          : `${reviews[0]!.recommendation} (há divergência com outro revisor; confirmação humana obrigatória)`;
+
+  const seenDiff = new Set<string>();
+  const proposedCardDiff: CouncilCardDiffItem[] = [];
+  for (const review of reviews) {
+    for (const item of review.proposed_card_diff ?? []) {
+      const key = `${item.action}:${item.card_ref}:${item.summary}`;
+      if (!seenDiff.has(key)) {
+        seenDiff.add(key);
+        proposedCardDiff.push(item);
+      }
+    }
+  }
+  if (proposedCardDiff.length === 0 && reviews.length > 0) {
+    proposedCardDiff.push({
+      action: 'modify',
+      card_ref: 'plano',
+      summary: `Revisar cards conforme recomendação ("${reviews[0]!.recommendation}") antes de aprovar ou reenviar o plano.`,
+    });
+  }
+
   return {
+    recommendation: primaryRecommendation,
+    strongest_objection: strongestObjection,
+    proposed_card_diff: proposedCardDiff,
+    requires_explicit_confirmation: true,
+    applies_to_approved_plan_automatically: false,
     consensus: allSame ? [...consensus] : [],
-    divergence: allSame
-      ? []
-      : reviews.map((review, index) => ({
-          reviewer: index === 0 ? 'A' : 'B',
-          recommendation: review.recommendation,
-        })),
+    divergence,
     objections,
-    human_decision_required: true as const,
+    human_decision_required: true,
   };
 }

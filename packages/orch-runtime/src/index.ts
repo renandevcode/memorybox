@@ -212,3 +212,16 @@ export * from './daemon-lock.js';
 export { EXECUTOR_SKILL_DIR, prepareSkillGuidance } from './skill-packs.js';
 
 export { validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
+
+export {
+  HUMAN_CARD_STATUSES,
+  buildWatchSnapshot,
+  cardStatusToHumanPtBr,
+  formatProgressBar,
+  humanizeWatchReason,
+  type BuildWatchSnapshotOptions,
+  type HumanCardStatus,
+  type WatchActiveCardSummary,
+  type WatchCardEntry,
+  type WatchSnapshot,
+} from './watch.js';

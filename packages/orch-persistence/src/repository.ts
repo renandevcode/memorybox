@@ -26,6 +26,7 @@ import {
   type WorkerQuestion,
 } from '@memorybox/contracts';
 import {
+  CANCELLABLE_TASK_RUN_STATES,
   assertValidTaskRunTransition,
   computeCanonicalSpecHash,
   evaluateLevel2ActivationGate,
@@ -342,6 +343,19 @@ export type HumanDecisionCasResult =
       readonly applied: false;
       readonly reason: 'not_found' | 'already_resolved' | 'expired';
       readonly decision: DecisionRecord | null;
+    };
+
+export type RunActionCasResult =
+  | {
+      readonly applied: true;
+      readonly action: 'retry' | 'skip' | 'abort';
+      readonly run: TaskRunRecord;
+      readonly affectedRunIds: readonly string[];
+    }
+  | {
+      readonly applied: false;
+      readonly reason: 'not_found' | 'not_actionable';
+      readonly run: TaskRunRecord | null;
     };
 
 export type RuleProposalCasResult =
@@ -5253,6 +5267,204 @@ export class OrchestratorRepository {
         .run(proposalIds.length, now, pub.publication_id);
 
       return proposalIds;
+    });
+    return tx();
+  }
+
+  /**
+   * Lists up to 3 curated memory proposal titles emitted for a plan (for the final Telegram card).
+   */
+  listPlanMemoryProposalTitles(planId: string, limit = 3): readonly string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT envelope_json FROM outbox
+         WHERE stream = ? AND event_type = 'rule.proposed'
+         ORDER BY outbox_id ASC
+         LIMIT ?`,
+      )
+      .all(`plan:${planId}`, Math.max(0, Math.min(limit, 3))) as Array<{
+      readonly envelope_json: string;
+    }>;
+    const titles: string[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.envelope_json) as {
+          readonly payload?: { readonly title?: unknown };
+        };
+        if (typeof parsed.payload?.title === 'string' && parsed.payload.title.trim().length > 0) {
+          titles.push(parsed.payload.title.trim());
+        }
+      } catch {
+        // Ignore malformed envelope
+      }
+    }
+    return titles;
+  }
+
+  /**
+   * Atomic CAS for Telegram "Tentar de novo" on a `BLOCKED_ON_HUMAN` run.
+   */
+  retryBlockedRunCas(input: {
+    readonly runId: string;
+    readonly requestedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): RunActionCasResult {
+    const tx = this.db.transaction((): RunActionCasResult => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        return { applied: false, reason: 'not_found', run: null };
+      }
+      if (current.state !== 'BLOCKED_ON_HUMAN') {
+        return { applied: false, reason: 'not_actionable', run: current };
+      }
+
+      const updated = this.transitionTaskRun({
+        runId: current.run_id,
+        toState: 'RETRY_QUEUED',
+        eventType: 'run.resume_requested',
+        eventPayload: {
+          requested_by: input.requestedBy,
+          human_message_id: input.humanMessageId,
+          channel: 'telegram',
+        },
+        updates: {
+          blocked_reason: null,
+          last_deny_cause: null,
+        },
+      });
+      return {
+        applied: true,
+        action: 'retry',
+        run: updated,
+        affectedRunIds: [updated.run_id],
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomic CAS for Telegram "Pular card" on a `BLOCKED_ON_HUMAN` run:
+   * cancels only this card so independent cards in the plan continue automatically.
+   */
+  skipBlockedCardCas(input: {
+    readonly runId: string;
+    readonly requestedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): RunActionCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): RunActionCasResult => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        return { applied: false, reason: 'not_found', run: null };
+      }
+      if (current.state !== 'BLOCKED_ON_HUMAN') {
+        return { applied: false, reason: 'not_actionable', run: current };
+      }
+
+      this.db
+        .prepare(
+          `UPDATE decisions
+           SET status = 'DENIED',
+               answered_by = ?,
+               human_message_id = ?,
+               last_deny_cause = 'human_skipped_card',
+               resolved_at = ?
+           WHERE run_id = ? AND status = 'OPEN'`,
+        )
+        .run(input.requestedBy, input.humanMessageId, now, current.run_id);
+
+      const updated = this.transitionTaskRun({
+        runId: current.run_id,
+        toState: 'CANCELLED',
+        eventType: 'card.skipped',
+        eventPayload: {
+          requested_by: input.requestedBy,
+          human_message_id: input.humanMessageId,
+          channel: 'telegram',
+        },
+        updates: {
+          blocked_reason: 'Card pulado pelo usuário via Telegram',
+          last_deny_cause: 'human_skipped_card',
+          completed_at: now,
+        },
+      });
+      return {
+        applied: true,
+        action: 'skip',
+        run: updated,
+        affectedRunIds: [updated.run_id],
+      };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomic CAS for Telegram "Abortar": cancels all remaining non-terminal runs of the plan
+   * and marks the plan CANCELLED while preserving already-committed cards on the local branch.
+   */
+  abortPlanFromRunCas(input: {
+    readonly runId: string;
+    readonly requestedBy: string;
+    readonly humanMessageId: string;
+    readonly nowIso?: string;
+  }): RunActionCasResult {
+    const now = input.nowIso ?? new Date().toISOString();
+    const tx = this.db.transaction((): RunActionCasResult => {
+      const current = this.getTaskRun(input.runId);
+      if (current === null) {
+        return { applied: false, reason: 'not_found', run: null };
+      }
+      const planRuns = this.listTaskRuns(current.plan_id);
+      const cancellable = planRuns.filter((r) => CANCELLABLE_TASK_RUN_STATES.has(r.state));
+      if (cancellable.length === 0) {
+        return { applied: false, reason: 'not_actionable', run: current };
+      }
+
+      const affectedRunIds: string[] = [];
+      for (const r of cancellable) {
+        this.releaseLease(r.run_id);
+        this.db
+          .prepare(
+            `UPDATE decisions
+             SET status = 'DENIED',
+                 answered_by = ?,
+                 human_message_id = ?,
+                 last_deny_cause = 'human_aborted_plan',
+                 resolved_at = ?
+             WHERE run_id = ? AND status = 'OPEN'`,
+          )
+          .run(input.requestedBy, input.humanMessageId, now, r.run_id);
+
+        this.transitionTaskRun({
+          runId: r.run_id,
+          toState: 'CANCELLED',
+          eventType: 'plan.aborted_by_human',
+          eventPayload: {
+            requested_by: input.requestedBy,
+            human_message_id: input.humanMessageId,
+            channel: 'telegram',
+          },
+          updates: {
+            blocked_reason: 'Plano abortado pelo usuário via Telegram',
+            last_deny_cause: 'human_aborted_plan',
+            completed_at: now,
+          },
+        });
+        affectedRunIds.push(r.run_id);
+      }
+
+      this.db
+        .prepare(`UPDATE plans SET status = 'CANCELLED', updated_at = ? WHERE plan_id = ?`)
+        .run(now, current.plan_id);
+
+      return {
+        applied: true,
+        action: 'abort',
+        run: this.getTaskRun(current.run_id)!,
+        affectedRunIds,
+      };
     });
     return tx();
   }

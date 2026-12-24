@@ -68,6 +68,7 @@ export {
   type ProviderHealthRecord,
   type ReviewRecord,
   type RuleProposalCasResult,
+  type RunActionCasResult,
   type ShadowResolutionRecord,
   type TaskRecord,
   type TaskRunRecord,

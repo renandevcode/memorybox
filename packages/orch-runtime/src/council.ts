@@ -270,13 +270,24 @@ export class CouncilService {
   status(sessionId: string): {
     readonly session: ReturnType<OrchestratorRepository['getCouncilSession']>;
     readonly reviews: ReturnType<OrchestratorRepository['listCouncilReviews']>;
+    readonly synthesis?: ReturnType<typeof synthesizeCouncil>;
     readonly resolution?: NonNullable<ReturnType<OrchestratorRepository['getCouncilResolution']>>;
+    readonly requires_explicit_confirmation: true;
+    readonly applies_to_approved_plan_automatically: false;
   } {
+    const session = this.repo.getCouncilSession(sessionId);
     const resolution = this.repo.getCouncilResolution(sessionId);
+    const parsedSynthesis =
+      session?.synthesis_json !== null && session?.synthesis_json !== undefined
+        ? (JSON.parse(session.synthesis_json) as ReturnType<typeof synthesizeCouncil>)
+        : undefined;
     return {
       ...(resolution ? { resolution } : {}),
-      session: this.repo.getCouncilSession(sessionId),
+      ...(parsedSynthesis ? { synthesis: parsedSynthesis } : {}),
+      session,
       reviews: this.repo.listCouncilReviews(sessionId),
+      requires_explicit_confirmation: true,
+      applies_to_approved_plan_automatically: false,
     };
   }
 

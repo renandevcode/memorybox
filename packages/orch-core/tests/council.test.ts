@@ -8,7 +8,10 @@ import {
   type CouncilReview,
 } from '../src/index.js';
 
-const review = (recommendation: string, severity: 'low' | 'high' = 'low'): CouncilReview => ({
+const review = (
+  recommendation: string,
+  severity: 'low' | 'medium' | 'high' | 'critical' = 'low',
+): CouncilReview => ({
   recommendation,
   alternatives: [],
   risks: [{ severity, statement: 'Risk supported by evidence', evidence: 'AC-01' }],
@@ -56,5 +59,41 @@ describe('Council deterministic controls', () => {
     expect(first.map((entry) => entry.label)).toEqual(['A', 'B']);
     expect(JSON.stringify(first)).not.toContain('openai');
     expect(synthesizeCouncil(input.map((entry) => entry.review)).objections).toHaveLength(1);
+  });
+
+  it('always produces structured recommendation, strongest objection, and proposed card diff without auto-mutating plans', () => {
+    const withDiff: CouncilReview = {
+      ...review('Usar SQLite isolado por produto', 'critical'),
+      proposed_card_diff: [
+        {
+          action: 'modify',
+          card_ref: '#2',
+          summary: 'Adicionar índice em plan_cards(plan_id, status)',
+        },
+      ],
+    };
+    const second: CouncilReview = {
+      ...review('Usar SQLite isolado por produto', 'low'),
+      risks: [{ severity: 'medium', statement: 'Risco de contenção leve', evidence: null }],
+    };
+
+    const synthesis = synthesizeCouncil([withDiff, second]);
+    expect(synthesis.recommendation).toBe('Usar SQLite isolado por produto');
+    expect(synthesis.strongest_objection).toMatchObject({
+      reviewer: 'A',
+      severity: 'critical',
+      statement: 'Risk supported by evidence',
+      evidence: 'AC-01',
+    });
+    expect(synthesis.proposed_card_diff).toEqual([
+      {
+        action: 'modify',
+        card_ref: '#2',
+        summary: 'Adicionar índice em plan_cards(plan_id, status)',
+      },
+    ]);
+    expect(synthesis.requires_explicit_confirmation).toBe(true);
+    expect(synthesis.applies_to_approved_plan_automatically).toBe(false);
+    expect(synthesis.human_decision_required).toBe(true);
   });
 });

@@ -116,6 +116,13 @@ export const RunTargetInputSchema = z
     (input) => input.run_id !== undefined || input.plan_id !== undefined,
     'Provide a run or plan to operate on',
   );
+
+export const RunWatchStatusInputSchema = z
+  .object({
+    plan_id: id.optional(),
+    short: z.boolean().optional(),
+  })
+  .strict();
 export const ProviderPolicyInputSchema = z
   .object({
     allowed_providers: z.array(id).default([]),
