@@ -5,6 +5,8 @@ import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/t
 import {
   buildWatchSnapshot,
   formatDoctorReportCli,
+  formatMorningDigestCli,
+  generateMorningDigest,
   inspectRepoPreflight,
   readConfiguredCheckerProviders,
   recoverOrchestratorState,
@@ -14,6 +16,7 @@ import {
   type CouncilService,
   type DoctorCheckResult,
   type DoctorReport,
+  type MorningDigestReport,
   type PlanSubmissionService,
   type RepoPreflightReport,
   type RunOrchDoctorOptions,
@@ -35,6 +38,7 @@ import {
 } from './blackboard.js';
 import { redactText } from '@memorybox/redaction';
 import {
+  OrchDigestInputSchema,
   OrchDoctorInputSchema,
   PlanDraftInputSchema,
   PlanStatusInputSchema,
@@ -111,8 +115,7 @@ function buildDoctorReportWithRepoPreflight(
                 id: 'repo_clean',
                 status: 'warn',
                 message: `Alterações não commitadas detectadas (${repoPreflight.uncommittedChanges.length} arquivo(s)): ${redactText(repoPreflight.uncommittedChanges.slice(0, 5).join(', ')).redacted}`,
-                remediation:
-                  'Faça commit ou revise as alterações locais antes de aprovar o plano.',
+                remediation: 'Faça commit ou revise as alterações locais antes de aprovar o plano.',
               }
             : {
                 id: 'repo_clean',
@@ -135,6 +138,29 @@ function buildDoctorReportWithRepoPreflight(
           ? `orch doctor OK (${checks.length}/${checks.length} sondas verdes)`
           : `orch doctor OK com ${warned.length} aviso(s) (${checks.length - warned.length} verdes)`
         : `orch doctor FALHOU (${failed.length} erro(s): ${failed.map((check) => check.id).join(', ')})`,
+  };
+}
+
+function redactMorningDigestReport(report: MorningDigestReport): MorningDigestReport {
+  return {
+    ...report,
+    plan_id: report.plan_id !== null ? redactText(report.plan_id).redacted : null,
+    approved_tasks: report.approved_tasks.map((item) => ({
+      ...item,
+      plan_id: redactText(item.plan_id).redacted,
+      task_id: redactText(item.task_id).redacted,
+      target_ref: redactText(item.target_ref).redacted,
+      concerns: item.concerns.map((concern) => redactText(concern).redacted),
+    })),
+    attention_tasks: report.attention_tasks.map((item) => ({
+      ...item,
+      plan_id: redactText(item.plan_id).redacted,
+      task_id: redactText(item.task_id).redacted,
+      blocked_reason:
+        item.blocked_reason !== null ? redactText(item.blocked_reason).redacted : null,
+      last_deny_cause:
+        item.last_deny_cause !== null ? redactText(item.last_deny_cause).redacted : null,
+    })),
   };
 }
 
@@ -386,6 +412,35 @@ export function createOrchMcpServer({
         ...fullReport,
         ...(input.include_text !== false
           ? { text: redactText(formatDoctorReportCli(fullReport)).redacted }
+          : {}),
+      });
+    },
+  );
+  server.registerTool(
+    'orch_digest',
+    {
+      description:
+        'Generate a read-only Morning Digest summary of Orchestrator runs, decisions, outcomes, and outbox status (optionally filtered by plan_id and since). Never sends Telegram messages or mutates state.',
+      inputSchema: OrchDigestInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+    },
+    (input) => {
+      if (!repo) {
+        return result({ message: 'Digest do Orquestrador indisponível nesta sessão.' }, true);
+      }
+      const rawReport = generateMorningDigest(repo, {
+        planId: input.plan_id,
+        sinceIso: input.since,
+      });
+      const redactedReport = redactMorningDigestReport(rawReport);
+      return result({
+        ...redactedReport,
+        ...(input.include_text !== false
+          ? { text: redactText(formatMorningDigestCli(redactedReport)).redacted }
           : {}),
       });
     },

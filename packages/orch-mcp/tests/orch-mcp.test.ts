@@ -71,6 +71,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const tools = [
+  'orch_digest',
   'orch_doctor',
   'plan_draft',
   'plan_status',
@@ -1450,7 +1451,10 @@ it('exposes read-only orch_doctor tool with repo_path preflight, CLI text format
     expect(unbornReport.ok).toBe(false);
     expect(unbornReport.checks.find((c) => c.id === 'repo_head')?.status).toBe('fail');
     expect(unbornReport.text).toContain('[FALHA] repo_head:');
-    expect((await runGit(unbornRepo, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true })).exitCode).not.toBe(0);
+    expect(
+      (await runGit(unbornRepo, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true }))
+        .exitCode,
+    ).not.toBe(0);
 
     // 7. repo_path: non-git directory -> repo_git fail
     const nonGitDir = join(root, 'not-a-repo');
@@ -1487,6 +1491,172 @@ it('exposes read-only orch_doctor tool with repo_path preflight, CLI text format
     expect(repo.listPlanApprovalChallenges()).toHaveLength(0);
   } finally {
     await client.close();
+    handle.close();
+  }
+});
+
+it('exposes read-only orch_digest with optional plan_id and since filters, strict ISO validation, redaction, and repo-unavailable handling', async () => {
+  const root = temp();
+  const handle = openOrchestratorDb({ dbPath: join(root, 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo });
+
+  const makePlan = (planId: string, taskId: string): PlanSpec => ({
+    schema_version: 1,
+    plan_id: planId,
+    version: 1,
+    repo_path: '/tmp/digest-demo-repo',
+    base_ref: 'main',
+    base_sha: 'a'.repeat(40),
+    constraints: [],
+    authorized_effects: [],
+    tasks: [
+      {
+        id: taskId,
+        title: `Task ${taskId}`,
+        objective: `Execute ${taskId}`,
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/index.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'typecheck', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 10,
+        max_idle_minutes: 5,
+        max_model_calls: 6,
+      },
+    ],
+  });
+
+  const secretGithub = 'ghp_1234567890abcdef1234567890abcdef1234';
+  const secretOpenAi = 'sk-proj-abcdefghijklmnopqrstuvwxyz1234567890';
+
+  const lintA = service.validate(makePlan('plan-digest-a', 'task-a'));
+  const runA = repo.importPlan(lintA.plan!, lintA.spec_hash!, lintA.task_risks).runs[0]!;
+  repo.transitionTaskRun({
+    runId: runA.run_id,
+    toState: 'BLOCKED_ON_HUMAN',
+    eventType: 'test.blocked_secret',
+    eventPayload: {},
+    updates: { blocked_reason: `Auth failure with token=${secretGithub} and ${secretOpenAi}` },
+  });
+  // Backdate plan A run so `since` filter can isolate plan B cleanly
+  repo.db
+    .prepare('UPDATE task_runs SET created_at = ?, updated_at = ? WHERE run_id = ?')
+    .run('2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', runA.run_id);
+
+  const lintB = service.validate(makePlan('plan-digest-b', 'task-b'));
+  const runB = repo.importPlan(lintB.plan!, lintB.spec_hash!, lintB.task_risks).runs[0]!;
+  repo.db
+    .prepare('UPDATE task_runs SET created_at = ?, updated_at = ? WHERE run_id = ?')
+    .run('2026-06-15T12:00:00.000Z', '2026-06-15T12:00:00.000Z', runB.run_id);
+
+  const outboxBefore = (
+    repo.db.prepare('SELECT COUNT(*) AS count FROM outbox').get() as { count: number }
+  ).count;
+
+  const { client, call } = await connectPlanner(service, repo);
+  try {
+    // 1. Read-only contract metadata in tools/list
+    const listed = await client.listTools();
+    const digestTool = listed.tools.find((t) => t.name === 'orch_digest');
+    expect(digestTool).toBeDefined();
+    expect(digestTool?.annotations).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    });
+
+    // 2. Unfiltered digest returns both plans + formatted CLI text with secrets redacted
+    const allRawResponse = await client.callTool({ name: 'orch_digest', arguments: {} });
+    expect(allRawResponse.isError).toBe(false);
+    const allSerialized = JSON.stringify(allRawResponse);
+    expect(allSerialized).not.toContain(secretGithub);
+    expect(allSerialized).not.toContain(secretOpenAi);
+
+    const allDigest = await call<{
+      plan_id: string | null;
+      since_iso: string | null;
+      summary: { total_runs: number; blocked_on_human: number; queued: number };
+      attention_tasks: Array<{ plan_id: string; task_id: string; blocked_reason: string | null }>;
+      text?: string;
+    }>('orch_digest', {});
+    expect(allDigest.plan_id).toBeNull();
+    expect(allDigest.since_iso).toBeNull();
+    expect(allDigest.summary.total_runs).toBe(2);
+    expect(allDigest.summary.blocked_on_human).toBe(1);
+    expect(allDigest.summary.queued).toBe(1);
+    expect(allDigest.attention_tasks[0]?.blocked_reason).not.toContain(secretGithub);
+    expect(allDigest.attention_tasks[0]?.blocked_reason).not.toContain(secretOpenAi);
+    expect(allDigest.text).toContain('=== Morning Digest (all plans) ===');
+    expect(allDigest.text).not.toContain(secretGithub);
+    expect(allDigest.text).not.toContain(secretOpenAi);
+
+    // 3. include_text: false omits formatted text
+    const noText = await call<{ summary: { total_runs: number }; text?: string }>('orch_digest', {
+      include_text: false,
+    });
+    expect(noText.summary.total_runs).toBe(2);
+    expect(noText.text).toBeUndefined();
+
+    // 4. Filter by plan_id isolates only that plan
+    const planADigest = await call<{
+      plan_id: string | null;
+      summary: { total_runs: number; blocked_on_human: number };
+      text?: string;
+    }>('orch_digest', { plan_id: 'plan-digest-a' });
+    expect(planADigest.plan_id).toBe('plan-digest-a');
+    expect(planADigest.summary.total_runs).toBe(1);
+    expect(planADigest.summary.blocked_on_human).toBe(1);
+    expect(planADigest.text).toContain('plan=plan-digest-a');
+
+    // 5. Filter by since (ISO UTC) isolates only newer runs
+    const sinceDigest = await call<{
+      since_iso: string | null;
+      summary: { total_runs: number; queued: number; blocked_on_human: number };
+    }>('orch_digest', { since: '2026-06-01T00:00:00.000Z' });
+    expect(sinceDigest.since_iso).toBe('2026-06-01T00:00:00.000Z');
+    expect(sinceDigest.summary.total_runs).toBe(1);
+    expect(sinceDigest.summary.queued).toBe(1);
+    expect(sinceDigest.summary.blocked_on_human).toBe(0);
+
+    // 6. Invalid non-ISO since and unknown fields rejected by strict Zod schema (redacting secrets)
+    const badSince = await client.callTool({
+      name: 'orch_digest',
+      arguments: { since: 'not-a-timestamp' },
+    });
+    expect(badSince.isError).toBe(true);
+
+    const unknownField = await client.callTool({
+      name: 'orch_digest',
+      arguments: { [secretGithub]: true },
+    });
+    expect(unknownField.isError).toBe(true);
+    expect(JSON.stringify(unknownField)).not.toContain(secretGithub);
+
+    // 7. Read-only contract: zero SQLite mutations / zero outbox events added
+    const outboxAfter = (
+      repo.db.prepare('SELECT COUNT(*) AS count FROM outbox').get() as { count: number }
+    ).count;
+    expect(outboxAfter).toBe(outboxBefore);
+    expect(repo.listPlans()).toHaveLength(2);
+    expect(repo.listTaskRuns()).toHaveLength(2);
+  } finally {
+    await client.close();
+  }
+
+  // 8. Repo unavailable -> clear error without side effects
+  const noRepoSession = await connectPlanner(service);
+  try {
+    const unavailable = await noRepoSession.client.callTool({
+      name: 'orch_digest',
+      arguments: {},
+    });
+    expect(unavailable.isError).toBe(true);
+    expect(JSON.stringify(unavailable)).toContain('indisponível');
+  } finally {
+    await noRepoSession.client.close();
     handle.close();
   }
 });

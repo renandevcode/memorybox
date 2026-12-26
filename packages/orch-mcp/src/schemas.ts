@@ -5,6 +5,7 @@ import {
   CheckerModeSchema,
   CommitShaSchema,
   ContentHashSchema,
+  IsoUtcDatetimeSchema,
   PlanConstraintSchema,
   PlanTaskSchema,
   RiskLevelSchema,
@@ -130,6 +131,14 @@ export const OrchDoctorInputSchema = z
   .object({
     repo_path: id.optional(),
     socket_path: id.optional(),
+    include_text: z.boolean().optional(),
+  })
+  .strict();
+
+export const OrchDigestInputSchema = z
+  .object({
+    plan_id: id.optional(),
+    since: IsoUtcDatetimeSchema.optional(),
     include_text: z.boolean().optional(),
   })
   .strict();
