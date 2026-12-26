@@ -422,4 +422,64 @@ describe('checker_mode: exogenous vs opt-in same_provider_clean_session', () => 
       handle.close();
     }
   });
+
+  it('clears quota-pool:* COOLDOWN state in provider_health after Maker and Checker succeed', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-pool-health-reset-'));
+    tempDirs.push(dir);
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home, { recursive: true });
+    const { repoPath, baseSha } = await initTempRepo(dir);
+
+    const lint = lintPlanSpec(makePlan(repoPath, baseSha, 'plan-pool-reset', 'exogenous'));
+    expect(lint.valid).toBe(true);
+
+    const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+      const run = imported.runs[0]!;
+
+      const agyMaker = makeFakeMaker('agy');
+      const claudeChecker = makeFakeChecker('claude-code');
+      const pastIso = '2020-01-01T00:00:00.000Z';
+      for (const providerKey of [
+        `quota-pool:${agyMaker.modelIdentity.quota_pool_id}`,
+        `quota-pool:${claudeChecker.modelIdentity.quota_pool_id}`,
+      ]) {
+        handle.db
+          .prepare(
+            `INSERT INTO provider_health (provider, status, consecutive_failures, last_error_kind, last_error_at, resume_at, updated_at)
+             VALUES (?, 'COOLDOWN', 4, 'INFRA_FAILURE', ?, ?, ?)`,
+          )
+          .run(providerKey, pastIso, pastIso, pastIso);
+      }
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: home,
+        maker: agyMaker,
+        makers: [agyMaker],
+        checkerPool: { version: 1, checkers: [claudeChecker] },
+      });
+
+      await runner.runAll({ planId: lint.plan!.plan_id });
+      expect(repo.getTaskRun(run.run_id)?.state).toBe('APPROVED');
+
+      for (const providerKey of [
+        'agy',
+        `quota-pool:${agyMaker.modelIdentity.quota_pool_id}`,
+        'claude-code',
+        `quota-pool:${claudeChecker.modelIdentity.quota_pool_id}`,
+      ]) {
+        expect(repo.getProviderHealth(providerKey)).toMatchObject({
+          status: 'HEALTHY',
+          consecutive_failures: 0,
+          last_error_kind: null,
+          resume_at: null,
+        });
+      }
+    } finally {
+      handle.close();
+    }
+  });
 });

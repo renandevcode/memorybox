@@ -506,6 +506,7 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     ['TMPDIR', '/tmp'],
     ['LANG', 'C.UTF-8'],
     ['MEMORYBOX_ROLE', 'executor'],
+    ['PYTHONDONTWRITEBYTECODE', '1'],
   ];
 
   if (codexRuntime !== undefined) {

@@ -1582,6 +1582,7 @@ export class OrchestratorRunner {
     // Handle NEEDS_DECISION -> BLOCKED_ON_DECISION -> Deterministic Resolver (Stage A) or BLOCKED_ON_HUMAN
     if (makerResult.outcome === 'NEEDS_DECISION') {
       this.repo.recordProviderSuccess(makerResult.provider);
+      this.repo.recordProviderSuccess('quota-pool:' + maker.modelIdentity.quota_pool_id);
       const parsedQuestion = WorkerQuestionSchema.safeParse(
         makerResult.workerQuestion !== undefined
           ? { ...makerResult.workerQuestion, execution_id: executionId }
@@ -2040,6 +2041,7 @@ export class OrchestratorRunner {
     }
 
     this.repo.recordProviderSuccess(makerResult.provider);
+    this.repo.recordProviderSuccess('quota-pool:' + maker.modelIdentity.quota_pool_id);
     return { attempt, executionId, attemptArtifactDir };
   }
 
@@ -2513,6 +2515,7 @@ export class OrchestratorRunner {
 
     if (checkerResult.verdict !== 'UNAVAILABLE') {
       this.repo.recordProviderSuccess(checkerInvocation.provider);
+      this.repo.recordProviderSuccess('quota-pool:' + checker.modelIdentity.quota_pool_id);
     } else {
       this.repo.recordProviderFailure({
         provider: checkerInvocation.provider,

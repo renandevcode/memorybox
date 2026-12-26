@@ -475,6 +475,21 @@ describe('Phase 2.2-C — deterministic watch snapshot & PT-BR templates', () =>
       expect(snap.action_line).toContain('em retry (CLI_ERROR)');
       expect(snap.action_line).not.toContain('Você não precisa fazer nada.');
       expect(snap.short_line).not.toContain('Você não precisa fazer nada.');
+
+      // Once the current attempt advances to GATE_RUNNING, REVIEWING, or INTEGRATING,
+      // retrying_after_failure must clear so normal verification is not labeled as a retry.
+      for (const nextState of ['GATE_RUNNING', 'REVIEWING', 'INTEGRATING'] as const) {
+        repo.transitionTaskRun({
+          runId: run.run_id,
+          toState: nextState,
+          expectedFencingToken: lease.fencing_token,
+          eventType: `test.enter_${nextState.toLowerCase()}`,
+        });
+        const verifyingSnap = buildWatchSnapshot(repo, { planId: 'plan-retry-visibility' });
+        expect(verifyingSnap.active_card?.retrying_after_failure).toBe(false);
+        expect(verifyingSnap.text).not.toContain('⚠ retry em andamento');
+        expect(verifyingSnap.action_line).toBe('Você não precisa fazer nada.');
+      }
     } finally {
       handle.close();
     }

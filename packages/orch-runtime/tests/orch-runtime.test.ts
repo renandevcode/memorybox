@@ -69,6 +69,10 @@ describe('@memorybox/orch-runtime primitives', () => {
     expect(cmd.argv).toContain('--clearenv');
     expect(cmd.argv).toContain('MEMORYBOX_ROLE');
     expect(cmd.argv).toContain('executor');
+    const bytecodeIdx = cmd.argv.indexOf('PYTHONDONTWRITEBYTECODE');
+    expect(bytecodeIdx).toBeGreaterThan(-1);
+    expect(cmd.argv[bytecodeIdx - 1]).toBe('--setenv');
+    expect(cmd.argv[bytecodeIdx + 1]).toBe('1');
     expect(cmd.argv).toContain(path.join(fakeHome, '.memorybox'));
     expect(cmd.argv).toContain(path.join(fakeHome, '.orchestrator'));
 

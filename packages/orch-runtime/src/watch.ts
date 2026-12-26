@@ -342,9 +342,7 @@ function computeRunSignalAndStage(
     run.state === 'PREPARING' ||
     run.state === 'CLAIMED' ||
     run.state === 'RETRY_QUEUED' ||
-    run.state === 'RECOVERING' ||
-    run.state === 'GATE_RUNNING' ||
-    run.state === 'REVIEWING';
+    run.state === 'RECOVERING';
   const retryingAfterFailure = isRetryingState && (failedAttempts > 0 || hasRecentInfraRetryEvent);
 
   const signalTimestamps: number[] = [];
