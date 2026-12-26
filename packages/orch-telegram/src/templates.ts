@@ -15,6 +15,8 @@ export type ParsedTelegramCallback =
   | { readonly kind: 'run_retry'; readonly runId: string }
   | { readonly kind: 'run_skip'; readonly runId: string }
   | { readonly kind: 'run_abort'; readonly runId: string }
+  | { readonly kind: 'memory_approve'; readonly itemId: string }
+  | { readonly kind: 'memory_reject'; readonly itemId: string }
   | { readonly kind: 'invalid'; readonly raw: string };
 
 /**
@@ -161,8 +163,37 @@ export function encodeRunActionCallbackData(
   return data;
 }
 
+export function encodeMemoryReviewCallbackData(
+  itemId: string,
+  action: 'approve' | 'reject',
+): string {
+  const code = action === 'approve' ? 'a' : 'r';
+  const data = `mbq:${itemId}:${code}`;
+  if (Buffer.byteLength(data, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    throw new Error(
+      `Memory review callback_data for "${itemId}" exceeds ${MAX_TELEGRAM_CALLBACK_BYTES} bytes`,
+    );
+  }
+  return data;
+}
+
 export function parseTelegramCallbackData(raw: string): ParsedTelegramCallback {
   if (Buffer.byteLength(raw, 'utf8') > MAX_TELEGRAM_CALLBACK_BYTES) {
+    return { kind: 'invalid', raw };
+  }
+
+  if (raw.startsWith('mbq:')) {
+    const parts = raw.split(':');
+    if (parts.length !== 3) {
+      return { kind: 'invalid', raw };
+    }
+    const itemId = parts[1]!;
+    const action = parts[2]!;
+    if (itemId.length === 0) {
+      return { kind: 'invalid', raw };
+    }
+    if (action === 'a') return { kind: 'memory_approve', itemId };
+    if (action === 'r') return { kind: 'memory_reject', itemId };
     return { kind: 'invalid', raw };
   }
 
@@ -863,6 +894,99 @@ export function renderRunActionResolvedMessage(input: {
     cleanedOriginalReason !== null
       ? [`Motivo da pausa: ${cleanedOriginalReason}`, '', ...statusLines]
       : statusLines;
+
+  return {
+    text: redactText(lines.join('\n')).redacted,
+    replyMarkup: { inline_keyboard: [] },
+  };
+}
+
+export interface RenderMemoryReviewCardInput {
+  readonly itemId: string;
+  readonly lifecycle: 'proposed' | 'contested';
+  readonly scope: string;
+  readonly epistemicType: string;
+  readonly origin: string;
+  readonly title: string;
+  readonly summary: string;
+}
+
+/**
+ * Closed, redacted Telegram card for a quarantined Memory Box item (`proposed` or `contested`).
+ * Uses compact callback prefixes `mbq:<item_id>:a` and `mbq:<item_id>:r` (`<= 64` bytes).
+ */
+export function renderMemoryReviewCard(input: RenderMemoryReviewCardInput): RenderedTelegramCard {
+  const header =
+    input.lifecycle === 'contested'
+      ? '⚠️ Memória em conflito para revisão'
+      : '🧠 Nova memória em quarentena';
+  const safeScope = truncateLine(sanitizeForTelegramTemplate(input.scope), 30);
+  const safeType = truncateLine(sanitizeForTelegramTemplate(input.epistemicType), 30);
+  const safeOrigin = truncateLine(sanitizeForTelegramTemplate(input.origin), 40);
+  const safeTitle = truncateLine(sanitizeForTelegramTemplate(input.title), 120) || 'Sem título';
+  const safeSummary =
+    truncateLine(sanitizeForTelegramTemplate(input.summary), 240) || 'Sem resumo disponível.';
+
+  const lines = [
+    header,
+    '',
+    `Título: ${safeTitle}`,
+    `Resumo: ${safeSummary}`,
+    `Escopo: ${safeScope} · Tipo: ${safeType} · Origem: ${safeOrigin}`,
+  ];
+
+  return {
+    text: redactText(lines.join('\n')).redacted,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: input.lifecycle === 'contested' ? '✅ Aprovar (resolver conflito)' : '✅ Aprovar',
+            callback_data: encodeMemoryReviewCallbackData(input.itemId, 'approve'),
+          },
+          {
+            text: '❌ Rejeitar',
+            callback_data: encodeMemoryReviewCallbackData(input.itemId, 'reject'),
+          },
+        ],
+      ],
+    },
+  };
+}
+
+export function renderMemoryReviewResolvedMessage(input: {
+  readonly title?: string;
+  readonly summary?: string;
+  readonly outcome: 'approved' | 'rejected' | 'contested' | 'already_resolved' | 'error';
+  readonly detail?: string;
+}): RenderedTelegramCard {
+  const safeTitle = input.title
+    ? truncateLine(sanitizeForTelegramTemplate(input.title), 120)
+    : undefined;
+  const safeSummary = input.summary
+    ? truncateLine(sanitizeForTelegramTemplate(input.summary), 200)
+    : undefined;
+  const safeDetail = input.detail
+    ? truncateLine(sanitizeForTelegramTemplate(input.detail), 160)
+    : undefined;
+
+  const statusHeading =
+    input.outcome === 'approved'
+      ? '✅ Memória aprovada'
+      : input.outcome === 'rejected'
+        ? '❌ Memória rejeitada'
+        : input.outcome === 'contested'
+          ? '⚠️ Conflito detectado (mantida em contested)'
+          : input.outcome === 'already_resolved'
+            ? 'ℹ️ Memória já resolvida anteriormente'
+            : '⚠️ Falha ao processar revisão da memória';
+
+  const lines = [
+    statusHeading,
+    ...(safeTitle ? ['', `Título: ${safeTitle}`] : []),
+    ...(safeSummary ? [`Resumo: ${safeSummary}`] : []),
+    ...(safeDetail ? ['', safeDetail] : []),
+  ];
 
   return {
     text: redactText(lines.join('\n')).redacted,

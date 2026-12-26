@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { redactText } from '@memorybox/redaction';
 import { resolveMemoryBoxContextConfig } from './context-client.js';
+import { resolveMemoryBoxReviewConfig } from './review-client.js';
 import { resolveDefaultMemoryBoxSocketPath } from './outbox-drainer.js';
 import {
   buildExecutorSandboxCommand,
@@ -434,10 +435,11 @@ function readEnvFileTokenOverlay(
   orchestratorHome: string,
   baseEnv: Readonly<Record<string, string | undefined>>,
 ): Readonly<Record<string, string | undefined>> {
-  if (
+  const hasContext =
     (baseEnv['ORCH_CONTEXT_TOKEN']?.trim().length ?? 0) > 0 ||
-    (baseEnv['MEMORYBOX_TOKEN']?.trim().length ?? 0) > 0
-  ) {
+    (baseEnv['MEMORYBOX_TOKEN']?.trim().length ?? 0) > 0;
+  const hasReview = (baseEnv['ORCH_REVIEW_TOKEN']?.trim().length ?? 0) > 0;
+  if (hasContext && hasReview) {
     return baseEnv;
   }
   const envPath = path.join(orchestratorHome, '.env');
@@ -454,7 +456,9 @@ function readEnvFileTokenOverlay(
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx <= 0) continue;
     const key = trimmed.slice(0, eqIdx).trim();
-    if (key !== 'ORCH_CONTEXT_TOKEN' && key !== 'MEMORYBOX_TOKEN') continue;
+    if (key !== 'ORCH_CONTEXT_TOKEN' && key !== 'MEMORYBOX_TOKEN' && key !== 'ORCH_REVIEW_TOKEN') {
+      continue;
+    }
     let val = trimmed.slice(eqIdx + 1).trim();
     if (
       (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
@@ -708,6 +712,24 @@ export async function runOrchDoctor(options: RunOrchDoctorOptions = {}): Promise
               'Memory Box daemon.sock acessível, mas ORCH_CONTEXT_TOKEN / MEMORYBOX_TOKEN está ausente (compilação cairá silenciosamente em MEMORY_UNAVAILABLE).',
             remediation:
               'Configure ORCH_CONTEXT_TOKEN (ou MEMORYBOX_TOKEN) em ~/.orchestrator/.env para habilitar context.compile via UDS.',
+          },
+    );
+
+    const reviewCfg = resolveMemoryBoxReviewConfig(effectiveEnv);
+    checks.push(
+      reviewCfg.token !== undefined
+        ? {
+            id: 'memorybox_review_token',
+            status: 'pass',
+            message: 'Token de revisão humana Memory Box configurado (ORCH_REVIEW_TOKEN).',
+          }
+        : {
+            id: 'memorybox_review_token',
+            status: 'warn',
+            message:
+              'ORCH_REVIEW_TOKEN não configurado; aprovação de memórias em quarentena via Telegram permanece desativada (use mb review/approve no CLI).',
+            remediation:
+              'Provisione um token client_kind="telegram_hitl" em ORCH_REVIEW_TOKEN no ~/.orchestrator/.env (0600) para habilitar revisão de memórias pelo Telegram.',
           },
     );
   }

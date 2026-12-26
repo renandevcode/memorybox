@@ -6,6 +6,7 @@ import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-pers
 import {
   ContextCompilerClient,
   GhCliPullRequestProvider,
+  MemoryBoxReviewClient,
   acquireDaemonLock,
   daemonStatus,
   buildExecutorSandboxCommand,
@@ -21,6 +22,7 @@ import {
   redactString,
   removeDisposableWorktree,
   resolveMemoryBoxContextConfig,
+  resolveMemoryBoxReviewConfig,
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { loadDaemonPolicy } from './daemon-policy.js';
@@ -178,6 +180,13 @@ async function runForeground(options: DaemonOptions): Promise<void> {
     const contextConfig = resolveMemoryBoxContextConfig(process.env);
     const contextToken = contextConfig.token;
     const socketPath = contextConfig.socketPath;
+    const reviewConfig = resolveMemoryBoxReviewConfig(process.env);
+    const memoryReviewClient = reviewConfig.token
+      ? new MemoryBoxReviewClient({
+          token: reviewConfig.token,
+          socketPath: reviewConfig.socketPath,
+        })
+      : undefined;
     const userId =
       overrides.telegramUserIdOverride ?? Number(process.env['TELEGRAM_ALLOWED_USER_ID']);
     const chatId =
@@ -208,6 +217,7 @@ async function runForeground(options: DaemonOptions): Promise<void> {
       allowedUserId: userId,
       allowedPrivateChatId: chatId,
       pollTimeoutSeconds: 2,
+      memoryReviewClient,
       onRunsCancelled: async (runs) => {
         for (const run of runs) {
           if (run.worktree_path === null) continue;
@@ -328,6 +338,17 @@ async function runForeground(options: DaemonOptions): Promise<void> {
           log(`Telegram digest delivery failed: ${String(error)}`);
         }
       }),
+      ...(memoryReviewClient !== undefined
+        ? [
+            periodic(shutdown.signal, 60_000, async () => {
+              try {
+                await bot.sendPendingMemoryReviewCards();
+              } catch (error) {
+                log(`Memory Box review queue poll failed: ${String(error)}`);
+              }
+            }),
+          ]
+        : []),
     ];
     try {
       await Promise.all(loops);

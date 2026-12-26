@@ -21,6 +21,13 @@ const ORCHESTRATOR_ALLOWED_METHODS: ReadonlySet<DaemonMethod> = new Set<DaemonMe
   'skills.resolve',
 ]);
 
+const TELEGRAM_HITL_ALLOWED_METHODS: ReadonlySet<DaemonMethod> = new Set<DaemonMethod>([
+  'health',
+  'review_list',
+  'review_approve',
+  'review_reject',
+]);
+
 /**
  * Invariant 5: Scope and identity derive strictly from the authenticated session.
  * Parameters supplied by the LLM may only restrict scope, never widen or escalate privileges.
@@ -126,6 +133,32 @@ export function assertOrchestratorMethodAllowed(
       new DaemonError(
         'FORBIDDEN',
         `Orchestrator session is not authorized to invoke method "${method}" (SEC-001)`,
+        { details: { method, client_kind: session.client_kind } },
+      ),
+    );
+  }
+
+  return ok(undefined);
+}
+
+/**
+ * SEC-001 / SEC-003: Dedicated `telegram_hitl` tokens are strictly confined to human
+ * quarantine review endpoints (`review_list`, `review_approve`, `review_reject`) and `health`.
+ * They can never read personal vault items, search memories, compile context, or append events.
+ */
+export function assertTelegramHitlMethodAllowed(
+  session: SessionRecord,
+  method: DaemonMethod,
+): Result<void, DaemonError> {
+  if (session.client_kind !== 'telegram_hitl') {
+    return ok(undefined);
+  }
+
+  if (!TELEGRAM_HITL_ALLOWED_METHODS.has(method)) {
+    return err(
+      new DaemonError(
+        'FORBIDDEN',
+        `telegram_hitl session is not authorized to invoke method "${method}" (SEC-003)`,
         { details: { method, client_kind: session.client_kind } },
       ),
     );

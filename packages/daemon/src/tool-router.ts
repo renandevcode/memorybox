@@ -114,6 +114,7 @@ import {
   assertHasCapability,
   assertOrchestratorMethodAllowed,
   assertProjectAllowed,
+  assertTelegramHitlMethodAllowed,
   deriveWriteOrigin,
   resolveEffectiveSearchScopes,
 } from './auth/session.js';
@@ -332,6 +333,12 @@ export class ToolRouter {
       return orchMethodCheck;
     }
 
+    // SEC-003: Dedicated telegram_hitl tokens are strictly restricted to human review endpoints.
+    const tgHitlCheck = assertTelegramHitlMethodAllowed(session, method);
+    if (!tgHitlCheck.ok) {
+      return tgHitlCheck;
+    }
+
     switch (method) {
       case 'health':
         return ok(this.handleHealth());
@@ -477,6 +484,7 @@ export class ToolRouter {
       case 'claude-code':
       case 'cli':
       case 'orchestrator':
+      case 'telegram_hitl':
         return 'claude';
     }
   }
@@ -1185,12 +1193,13 @@ export class ToolRouter {
     session: SessionRecord,
     params: unknown,
   ): Result<ReviewListOutput, DaemonError> {
-    // Invariant 4: Only authenticated human CLI sessions may inspect/act on the review queue.
-    if (session.client_kind !== 'cli') {
+    // Invariant 4 & SEC-003: Only authenticated human CLI or dedicated telegram_hitl sessions
+    // may inspect/act on the review queue; agents, orchestrator, and MCP remain 100% blocked.
+    if (session.client_kind !== 'cli' && session.client_kind !== 'telegram_hitl') {
       return err(
         new DaemonError(
           'FORBIDDEN',
-          `review_list is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+          `review_list is restricted to authenticated human review sessions (cli, telegram_hitl), got "${session.client_kind}"`,
         ),
       );
     }
@@ -1264,12 +1273,13 @@ export class ToolRouter {
     session: SessionRecord,
     params: unknown,
   ): Result<ReviewApproveOutput, DaemonError> {
-    // Invariant 4: Only authenticated human CLI sessions may approve proposed/contested items.
-    if (session.client_kind !== 'cli') {
+    // Invariant 4 & SEC-003: Only authenticated human CLI or dedicated telegram_hitl sessions
+    // may approve proposed/contested items; agents, orchestrator, and MCP remain 100% blocked.
+    if (session.client_kind !== 'cli' && session.client_kind !== 'telegram_hitl') {
       return err(
         new DaemonError(
           'FORBIDDEN',
-          `review_approve is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+          `review_approve is restricted to authenticated human review sessions (cli, telegram_hitl), got "${session.client_kind}"`,
         ),
       );
     }
@@ -1283,14 +1293,37 @@ export class ToolRouter {
       );
     }
 
+    const isTelegramHitl = session.client_kind === 'telegram_hitl';
+    if (isTelegramHitl) {
+      const approvedBy = parsed.data.approved_by?.trim() ?? '';
+      const humanMessageId = parsed.data.human_message_id?.trim() ?? '';
+      if (!/^telegram:\d+$/.test(approvedBy) || humanMessageId.length === 0) {
+        return err(
+          new DaemonError(
+            'INVALID_REQUEST',
+            'telegram_hitl review_approve requires approved_by ("telegram:<user_id>") and human_message_id',
+          ),
+        );
+      }
+    }
+
+    const channel: 'cli' | 'telegram_hitl' = isTelegramHitl ? 'telegram_hitl' : 'cli';
+    const approvedBy = isTelegramHitl ? parsed.data.approved_by!.trim() : session.user_id;
+    const humanMessageId = isTelegramHitl ? parsed.data.human_message_id!.trim() : null;
+    const safeReason =
+      parsed.data.reason !== undefined ? redactText(parsed.data.reason).redacted : undefined;
+
     const result = this.storage.approveMemoryItem({
       id: parsed.data.id,
-      actorId: session.user_id,
+      actorId: approvedBy,
       scopes: session.allowed_scopes,
       tenantId: session.tenant_id,
       allowedProjectIds: session.allowed_project_ids,
-      reason: parsed.data.reason,
+      reason: safeReason,
       resolveConflict: parsed.data.resolve_conflict,
+      channel,
+      approvedBy,
+      humanMessageId,
     });
     if (!result.ok) {
       return err(mapStorageErrorToDaemonError(result.error));
@@ -1310,12 +1343,13 @@ export class ToolRouter {
     session: SessionRecord,
     params: unknown,
   ): Result<ReviewRejectOutput, DaemonError> {
-    // Invariant 4: Only authenticated human CLI sessions may reject proposed/contested items.
-    if (session.client_kind !== 'cli') {
+    // Invariant 4 & SEC-003: Only authenticated human CLI or dedicated telegram_hitl sessions
+    // may reject proposed/contested items; agents, orchestrator, and MCP remain 100% blocked.
+    if (session.client_kind !== 'cli' && session.client_kind !== 'telegram_hitl') {
       return err(
         new DaemonError(
           'FORBIDDEN',
-          `review_reject is restricted to authenticated CLI sessions, got "${session.client_kind}"`,
+          `review_reject is restricted to authenticated human review sessions (cli, telegram_hitl), got "${session.client_kind}"`,
         ),
       );
     }
@@ -1329,13 +1363,36 @@ export class ToolRouter {
       );
     }
 
+    const isTelegramHitl = session.client_kind === 'telegram_hitl';
+    if (isTelegramHitl) {
+      const approvedBy = parsed.data.approved_by?.trim() ?? '';
+      const humanMessageId = parsed.data.human_message_id?.trim() ?? '';
+      if (!/^telegram:\d+$/.test(approvedBy) || humanMessageId.length === 0) {
+        return err(
+          new DaemonError(
+            'INVALID_REQUEST',
+            'telegram_hitl review_reject requires approved_by ("telegram:<user_id>") and human_message_id',
+          ),
+        );
+      }
+    }
+
+    const channel: 'cli' | 'telegram_hitl' = isTelegramHitl ? 'telegram_hitl' : 'cli';
+    const approvedBy = isTelegramHitl ? parsed.data.approved_by!.trim() : session.user_id;
+    const humanMessageId = isTelegramHitl ? parsed.data.human_message_id!.trim() : null;
+    const safeReason =
+      parsed.data.reason !== undefined ? redactText(parsed.data.reason).redacted : undefined;
+
     const result = this.storage.rejectMemoryItem({
       id: parsed.data.id,
-      actorId: session.user_id,
+      actorId: approvedBy,
       scopes: session.allowed_scopes,
       tenantId: session.tenant_id,
       allowedProjectIds: session.allowed_project_ids,
-      reason: parsed.data.reason,
+      reason: safeReason,
+      channel,
+      approvedBy,
+      humanMessageId,
     });
     if (!result.ok) {
       return err(mapStorageErrorToDaemonError(result.error));
@@ -2644,6 +2701,15 @@ export class ToolRouter {
         new DaemonError('SECRET_DETECTED', formatSecretScanSummary(secretScan.findings), {
           details: { findings: secretScan.findings },
         }),
+      );
+    }
+
+    if (session.client_kind === 'telegram_hitl') {
+      return err(
+        new DaemonError(
+          'FORBIDDEN',
+          'telegram_hitl sessions cannot invoke memory_handoff (SEC-003)',
+        ),
       );
     }
 

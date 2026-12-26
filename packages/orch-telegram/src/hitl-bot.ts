@@ -14,6 +14,8 @@ import {
   parseTelegramCallbackData,
   renderDecisionCard,
   renderDeniedOrExpiredMessage,
+  renderMemoryReviewCard,
+  renderMemoryReviewResolvedMessage,
   renderMorningDigestMessage,
   renderPlanApprovalCard,
   renderPlanApprovalResolvedMessage,
@@ -26,6 +28,47 @@ import {
 
 export const DEFAULT_DAILY_CARD_LIMIT = 3;
 export const DEFAULT_RESEND_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export interface TelegramMemoryReviewItem {
+  readonly id: string;
+  readonly scope: 'project' | 'org';
+  readonly epistemic_type: string;
+  readonly lifecycle: 'proposed' | 'contested';
+  readonly origin: string;
+  readonly title: string;
+  readonly summary: string;
+}
+
+export interface TelegramMemoryReviewActionResult {
+  readonly status: 'approved' | 'rejected' | 'contested' | 'already_resolved' | 'error';
+  readonly lifecycle?: string;
+  readonly message: string;
+}
+
+export interface TelegramMemoryReviewPort {
+  listPendingReview(options?: {
+    readonly limit?: number;
+  }): Promise<readonly TelegramMemoryReviewItem[]>;
+  approveItem(input: {
+    readonly id: string;
+    readonly approvedBy: string;
+    readonly humanMessageId: string;
+    readonly note?: string;
+    readonly resolveConflict?: boolean;
+  }): Promise<TelegramMemoryReviewActionResult>;
+  rejectItem(input: {
+    readonly id: string;
+    readonly approvedBy: string;
+    readonly humanMessageId: string;
+    readonly reason?: string;
+  }): Promise<TelegramMemoryReviewActionResult>;
+}
+
+export interface MemoryReviewCardDeliveryReport {
+  readonly sentItemIds: readonly string[];
+  readonly skippedDuplicateItemIds: readonly string[];
+  readonly deferredByCapItemIds: readonly string[];
+}
 
 export interface TelegramHitlBotOptions {
   readonly repo: OrchestratorRepository;
@@ -42,6 +85,8 @@ export interface TelegramHitlBotOptions {
   readonly sourceId?: string;
   /** Optional hook invoked after Telegram skip/abort cancels runs (e.g. disposable worktree cleanup). */
   readonly onRunsCancelled?: (runs: readonly TaskRunRecord[]) => Promise<void> | void;
+  /** Optional dedicated UDS client (`ORCH_REVIEW_TOKEN`) for Memory Box quarantine review cards. */
+  readonly memoryReviewClient?: TelegramMemoryReviewPort;
   /** Injectable clock (ms since epoch) for deterministic testing. */
   readonly now?: () => number;
 }
@@ -125,6 +170,7 @@ export class TelegramHitlBot {
   private readonly pollTimeoutSeconds: number;
   private readonly sourceId: string;
   private readonly onRunsCancelled?: (runs: readonly TaskRunRecord[]) => Promise<void> | void;
+  private readonly memoryReviewClient?: TelegramMemoryReviewPort;
   private readonly now: () => number;
   private polling = false;
   private pollLoopPromise: Promise<void> | null = null;
@@ -140,6 +186,7 @@ export class TelegramHitlBot {
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 25;
     this.sourceId = options.sourceId ?? 'orchestrator';
     this.onRunsCancelled = options.onRunsCancelled;
+    this.memoryReviewClient = options.memoryReviewClient;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -447,6 +494,97 @@ export class TelegramHitlBot {
 
     const humanMessageId = String(cq.message?.message_id ?? cq.id);
     const answeredBy = `telegram:${cq.from.id}`;
+
+    if (parsed.kind === 'memory_approve' || parsed.kind === 'memory_reject') {
+      if (this.memoryReviewClient === undefined) {
+        await answer({
+          callback_query_id: cq.id,
+          text: 'Revisão de memórias pelo Telegram não está configurada neste daemon.',
+        });
+        return;
+      }
+
+      const recorded = this.repo.getMemoryReviewCard(parsed.itemId);
+      if (
+        recorded !== null &&
+        cq.message !== undefined &&
+        (recorded.telegram_chat_id !== String(cq.message.chat.id) ||
+          (recorded.telegram_message_id !== null &&
+            recorded.telegram_message_id !== cq.message.message_id))
+      ) {
+        await answer({
+          callback_query_id: cq.id,
+          text: 'Cartão de revisão inválido ou substituído.',
+        });
+        return;
+      }
+
+      const actionResult =
+        parsed.kind === 'memory_approve'
+          ? await this.memoryReviewClient.approveItem({
+              id: parsed.itemId,
+              approvedBy: answeredBy,
+              humanMessageId,
+              resolveConflict: recorded?.lifecycle === 'contested',
+            })
+          : await this.memoryReviewClient.rejectItem({
+              id: parsed.itemId,
+              approvedBy: answeredBy,
+              humanMessageId,
+              reason: 'Rejected via Telegram HITL',
+            });
+
+      if (recorded !== null && actionResult.status !== 'error') {
+        const mappedStatus =
+          actionResult.status === 'approved'
+            ? 'APPROVED'
+            : actionResult.status === 'rejected'
+              ? 'REJECTED'
+              : actionResult.status === 'already_resolved'
+                ? 'ALREADY_RESOLVED'
+                : null;
+        if (mappedStatus !== null) {
+          this.repo.markMemoryReviewCardResolved({
+            itemId: parsed.itemId,
+            status: mappedStatus,
+            resolvedAt: nowIso,
+          });
+        }
+      }
+
+      if (cq.message !== undefined) {
+        const resolved = renderMemoryReviewResolvedMessage({
+          title: recorded?.title,
+          summary: recorded?.summary,
+          outcome: actionResult.status,
+          detail:
+            actionResult.status === 'already_resolved'
+              ? 'Este item já foi aprovado ou rejeitado anteriormente (ex.: via mb approve).'
+              : actionResult.status === 'contested' || actionResult.status === 'error'
+                ? actionResult.message
+                : undefined,
+        });
+        await edit({
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          text: resolved.text,
+          reply_markup: resolved.replyMarkup,
+        });
+      }
+
+      await answer({
+        callback_query_id: cq.id,
+        text:
+          actionResult.status === 'approved'
+            ? 'Memória aprovada.'
+            : actionResult.status === 'rejected'
+              ? 'Memória rejeitada.'
+              : actionResult.status === 'already_resolved'
+                ? 'Memória já resolvida anteriormente.'
+                : redactText(actionResult.message).redacted.slice(0, 180),
+      });
+      return;
+    }
 
     if (parsed.kind === 'run_retry' || parsed.kind === 'run_skip' || parsed.kind === 'run_abort') {
       const action =
@@ -1120,6 +1258,73 @@ export class TelegramHitlBot {
       }
     }
     return { sentRunIds, skippedRunIds };
+  }
+
+  /**
+   * Polls Memory Box pending quarantine items (`proposed` + `contested`) via `ORCH_REVIEW_TOKEN`,
+   * deduplicates already-sent items in `state.sqlite`, respects the daily card cap, and sends
+   * one compact sanitized card per pending item.
+   */
+  async sendPendingMemoryReviewCards(): Promise<MemoryReviewCardDeliveryReport> {
+    if (this.memoryReviewClient === undefined) {
+      return { sentItemIds: [], skippedDuplicateItemIds: [], deferredByCapItemIds: [] };
+    }
+
+    const items = await this.memoryReviewClient.listPendingReview({ limit: 20 });
+    const nowIso = new Date(this.now()).toISOString();
+    const utcDay = nowIso.slice(0, 10);
+
+    const sentItemIds: string[] = [];
+    const skippedDuplicateItemIds: string[] = [];
+    const deferredByCapItemIds: string[] = [];
+
+    for (const item of items) {
+      if (this.repo.hasSentMemoryReviewCard(item.id)) {
+        skippedDuplicateItemIds.push(item.id);
+        continue;
+      }
+
+      const sentToday =
+        this.repo.countTelegramCardsSentOnDay(utcDay) +
+        this.repo.countMemoryReviewCardsSentOnDay(utcDay);
+      if (sentToday >= this.dailyCardLimit) {
+        deferredByCapItemIds.push(item.id);
+        continue;
+      }
+
+      const rendered = renderMemoryReviewCard({
+        itemId: item.id,
+        lifecycle: item.lifecycle,
+        scope: item.scope,
+        epistemicType: item.epistemic_type,
+        origin: item.origin,
+        title: item.title,
+        summary: item.summary,
+      });
+
+      const sent = await this.api.sendMessage({
+        chat_id: this.allowedPrivateChatId,
+        text: rendered.text,
+        reply_markup: rendered.replyMarkup,
+      });
+
+      this.repo.recordMemoryReviewCardSent({
+        itemId: item.id,
+        lifecycle: item.lifecycle,
+        scope: item.scope,
+        epistemicType: item.epistemic_type,
+        title: redactText(item.title).redacted,
+        summary: redactText(item.summary).redacted,
+        origin: item.origin,
+        chatId: String(this.allowedPrivateChatId),
+        messageId: sent.message_id,
+        utcDay,
+        sentAt: nowIso,
+      });
+      sentItemIds.push(item.id);
+    }
+
+    return { sentItemIds, skippedDuplicateItemIds, deferredByCapItemIds };
   }
 
   /**

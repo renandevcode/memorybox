@@ -760,6 +760,26 @@ FROM tasks t
 LEFT JOIN task_runs r ON r.plan_id = t.plan_id AND r.task_id = t.task_id;
 `;
 
+const MIGRATION_015_SQL = `
+CREATE TABLE IF NOT EXISTS telegram_memory_review_cards (
+  item_id TEXT PRIMARY KEY,
+  lifecycle TEXT NOT NULL CHECK (lifecycle IN ('proposed', 'contested')),
+  scope TEXT NOT NULL,
+  epistemic_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  telegram_chat_id TEXT NOT NULL,
+  telegram_message_id INTEGER,
+  utc_day TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'APPROVED', 'REJECTED', 'ALREADY_RESOLVED')),
+  sent_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tg_mem_review_day ON telegram_memory_review_cards (utc_day);
+`;
+
 export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -800,6 +820,7 @@ export const ORCHESTRATOR_MIGRATIONS: readonly Migration[] = [
   { version: 12, name: '012_skill_pack_receipts', sql: MIGRATION_012_SQL },
   { version: 13, name: '013_telegram_run_notifications', sql: MIGRATION_013_SQL },
   { version: 14, name: '014_sequential_cards_and_publication', sql: MIGRATION_014_SQL },
+  { version: 15, name: '015_telegram_memory_review_cards', sql: MIGRATION_015_SQL },
 ];
 
 export function runOrchestratorMigrations(db: BetterSqlite3.Database): number[] {

@@ -280,6 +280,24 @@ export interface TelegramRunNotificationRecord {
   readonly sent_at: string;
 }
 
+export type TelegramMemoryReviewCardStatus = 'SENT' | 'APPROVED' | 'REJECTED' | 'ALREADY_RESOLVED';
+
+export interface TelegramMemoryReviewCardRecord {
+  readonly item_id: string;
+  readonly lifecycle: 'proposed' | 'contested';
+  readonly scope: string;
+  readonly epistemic_type: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly origin: string;
+  readonly telegram_chat_id: string;
+  readonly telegram_message_id: number | null;
+  readonly utc_day: string;
+  readonly status: TelegramMemoryReviewCardStatus;
+  readonly sent_at: string;
+  readonly resolved_at: string | null;
+}
+
 export interface PlanCardRecord {
   readonly plan_id: string;
   readonly card_number: number;
@@ -3499,6 +3517,86 @@ export class OrchestratorRepository {
       .prepare('SELECT COUNT(*) AS cnt FROM telegram_daily_cards WHERE utc_day = ?')
       .get(utcDay) as { readonly cnt: number };
     return row.cnt;
+  }
+
+  countMemoryReviewCardsSentOnDay(utcDay: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM telegram_memory_review_cards WHERE utc_day = ?')
+      .get(utcDay) as { readonly cnt: number };
+    return row.cnt;
+  }
+
+  hasSentMemoryReviewCard(itemId: string): boolean {
+    return (
+      this.db
+        .prepare('SELECT 1 FROM telegram_memory_review_cards WHERE item_id = ?')
+        .get(itemId) !== undefined
+    );
+  }
+
+  getMemoryReviewCard(itemId: string): TelegramMemoryReviewCardRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM telegram_memory_review_cards WHERE item_id = ?')
+      .get(itemId) as TelegramMemoryReviewCardRecord | undefined;
+    return row ?? null;
+  }
+
+  recordMemoryReviewCardSent(input: {
+    readonly itemId: string;
+    readonly lifecycle: 'proposed' | 'contested';
+    readonly scope: string;
+    readonly epistemicType: string;
+    readonly title: string;
+    readonly summary: string;
+    readonly origin: string;
+    readonly chatId: string;
+    readonly messageId: number | null;
+    readonly utcDay: string;
+    readonly sentAt?: string;
+  }): boolean {
+    const sentAt = input.sentAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO telegram_memory_review_cards (
+          item_id, lifecycle, scope, epistemic_type, title, summary, origin,
+          telegram_chat_id, telegram_message_id, utc_day, status, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SENT', ?)`,
+      )
+      .run(
+        input.itemId,
+        input.lifecycle,
+        input.scope,
+        input.epistemicType,
+        input.title,
+        input.summary,
+        input.origin,
+        input.chatId,
+        input.messageId,
+        input.utcDay,
+        sentAt,
+      );
+    return res.changes > 0;
+  }
+
+  markMemoryReviewCardResolved(input: {
+    readonly itemId: string;
+    readonly status: Exclude<TelegramMemoryReviewCardStatus, 'SENT'>;
+    readonly resolvedAt?: string;
+  }): void {
+    const resolvedAt = input.resolvedAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE telegram_memory_review_cards
+         SET status = ?, resolved_at = ?
+         WHERE item_id = ?`,
+      )
+      .run(input.status, resolvedAt, input.itemId);
+  }
+
+  listMemoryReviewCards(): TelegramMemoryReviewCardRecord[] {
+    return this.db
+      .prepare('SELECT * FROM telegram_memory_review_cards ORDER BY sent_at ASC')
+      .all() as TelegramMemoryReviewCardRecord[];
   }
 
   getLatestEventSeq(): number {

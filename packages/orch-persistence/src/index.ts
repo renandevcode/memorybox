@@ -72,6 +72,8 @@ export {
   type ShadowResolutionRecord,
   type TaskRecord,
   type TaskRunRecord,
+  type TelegramMemoryReviewCardRecord,
+  type TelegramMemoryReviewCardStatus,
   type TelegramRunNotificationRecord,
   type TelegramUpdateRecord,
   type TransitionTaskRunInput,

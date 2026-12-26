@@ -408,6 +408,7 @@ export async function runBaselineGatePreflight(input: {
         /TELEGRAM/i.test(k) ||
         k === 'ORCH_EVENTS_TOKEN' ||
         k === 'ORCH_CONTEXT_TOKEN' ||
+        k === 'ORCH_REVIEW_TOKEN' ||
         k === 'MEMORYBOX_TOKEN' ||
         k === 'MEMORYBOX_WRITE_TOKEN' ||
         k === 'MEMORYBOX_ADMIN_TOKEN'

@@ -34,6 +34,9 @@ export class ForbiddenSandboxEnvError extends Error {
 
 const FORBIDDEN_EXECUTOR_ENV_KEYS = new Set<string>([
   'TELEGRAM_BOT_TOKEN',
+  'ORCH_REVIEW_TOKEN',
+  'ORCH_EVENTS_TOKEN',
+  'ORCH_CONTEXT_TOKEN',
   'MEMORYBOX_TOKEN',
   'MEMORYBOX_WRITE_TOKEN',
   'MEMORYBOX_ADMIN_TOKEN',

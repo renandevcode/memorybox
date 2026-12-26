@@ -280,6 +280,9 @@ export interface ApproveMemoryItemInput {
   readonly allowedProjectIds?: readonly string[] | null;
   readonly reason?: string;
   readonly resolveConflict?: boolean;
+  readonly channel?: 'cli' | 'telegram_hitl';
+  readonly approvedBy?: string | null;
+  readonly humanMessageId?: string | null;
 }
 
 export interface ApproveMemoryItemResult {
@@ -297,6 +300,9 @@ export interface RejectMemoryItemInput {
   readonly tenantId?: string | null;
   readonly allowedProjectIds?: readonly string[] | null;
   readonly reason?: string;
+  readonly channel?: 'cli' | 'telegram_hitl';
+  readonly approvedBy?: string | null;
+  readonly humanMessageId?: string | null;
 }
 
 export interface RejectMemoryItemResult {
@@ -500,6 +506,9 @@ interface ReviewAuditEventRow {
   previous_lifecycle: string;
   new_lifecycle: string;
   reason: string | null;
+  channel?: string | null;
+  approved_by?: string | null;
+  human_message_id?: string | null;
   created_at: string;
 }
 
@@ -719,6 +728,9 @@ function mapRowToReviewAuditEvent(
     previous_lifecycle: row.previous_lifecycle,
     new_lifecycle: row.new_lifecycle,
     reason: row.reason,
+    ...(row.channel !== undefined && row.channel !== null ? { channel: row.channel } : {}),
+    ...(row.approved_by !== undefined ? { approved_by: row.approved_by } : {}),
+    ...(row.human_message_id !== undefined ? { human_message_id: row.human_message_id } : {}),
     created_at: row.created_at,
   });
 
@@ -1103,14 +1115,29 @@ export class LocalDatabase {
       backfillTokensTx();
     }
 
-    // P2 retrocompatible migration: allow 'orchestrator' in telemetry_events.client_kind CHECK
+    // v2.2.9 retrocompatible migration: explicit review provenance columns on memory_review_audit
+    const auditColumns = this.getTableColumns('memory_review_audit');
+    if (!auditColumns.includes('channel')) {
+      this.db.exec(
+        "ALTER TABLE memory_review_audit ADD COLUMN channel TEXT NOT NULL DEFAULT 'cli' CHECK (channel IN ('cli', 'telegram_hitl'))",
+      );
+    }
+    if (!auditColumns.includes('approved_by')) {
+      this.db.exec('ALTER TABLE memory_review_audit ADD COLUMN approved_by TEXT');
+    }
+    if (!auditColumns.includes('human_message_id')) {
+      this.db.exec('ALTER TABLE memory_review_audit ADD COLUMN human_message_id TEXT');
+    }
+
+    // P2/v2.2.9 retrocompatible migration: allow 'orchestrator' and 'telegram_hitl' in telemetry_events.client_kind CHECK
     const telemetryTableSql = this.db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'telemetry_events'")
       .get() as { sql: string | null } | undefined;
     if (
       telemetryTableSql?.sql !== null &&
       telemetryTableSql?.sql !== undefined &&
-      !telemetryTableSql.sql.includes("'orchestrator'")
+      (!telemetryTableSql.sql.includes("'orchestrator'") ||
+        !telemetryTableSql.sql.includes("'telegram_hitl'"))
     ) {
       const migrateTelemetryTable = this.db.transaction(() => {
         this.db.exec(`
@@ -1118,7 +1145,7 @@ export class LocalDatabase {
             id TEXT PRIMARY KEY,
             event_type TEXT NOT NULL CHECK (event_type IN ('daemon_rpc', 'bootstrap', 'sync_run')),
             method TEXT,
-            client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator')),
+            client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator', 'telegram_hitl')),
             agent TEXT CHECK (agent IS NULL OR agent IN ('claude-code', 'codex', 'antigravity')),
             ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0, 1)),
             error_code TEXT,
@@ -2673,6 +2700,19 @@ export class LocalDatabase {
 
     const reason =
       input.reason !== undefined && input.reason.trim().length > 0 ? input.reason.trim() : null;
+    const channel: 'cli' | 'telegram_hitl' = input.channel ?? 'cli';
+    const approvedBy =
+      input.approvedBy !== undefined &&
+      input.approvedBy !== null &&
+      input.approvedBy.trim().length > 0
+        ? input.approvedBy.trim()
+        : actorId;
+    const humanMessageId =
+      input.humanMessageId !== undefined &&
+      input.humanMessageId !== null &&
+      input.humanMessageId.trim().length > 0
+        ? input.humanMessageId.trim()
+        : null;
 
     const selectByIdStmt = this.db.prepare('SELECT * FROM memory_items WHERE id = ? LIMIT 1');
     const updateLifecycleStmt = this.db.prepare(
@@ -2686,10 +2726,10 @@ export class LocalDatabase {
     const insertAuditStmt = this.db.prepare(
       `INSERT INTO memory_review_audit (
         id, item_id, target_item_id, action, actor_id, actor_kind,
-        previous_lifecycle, new_lifecycle, reason, created_at
+        previous_lifecycle, new_lifecycle, reason, channel, approved_by, human_message_id, created_at
       ) VALUES (
         @id, @item_id, @target_item_id, @action, @actor_id, @actor_kind,
-        @previous_lifecycle, @new_lifecycle, @reason, @created_at
+        @previous_lifecycle, @new_lifecycle, @reason, @channel, @approved_by, @human_message_id, @created_at
       )`,
     );
 
@@ -2852,6 +2892,9 @@ export class LocalDatabase {
           previous_lifecycle: item.lifecycle,
           new_lifecycle: 'contested',
           reason: conflictReason,
+          channel,
+          approved_by: approvedBy,
+          human_message_id: humanMessageId,
           created_at: now,
         };
 
@@ -2930,6 +2973,9 @@ export class LocalDatabase {
         previous_lifecycle: item.lifecycle,
         new_lifecycle: 'active',
         reason,
+        channel,
+        approved_by: approvedBy,
+        human_message_id: humanMessageId,
         created_at: now,
       };
 
@@ -2980,6 +3026,19 @@ export class LocalDatabase {
 
     const reason =
       input.reason !== undefined && input.reason.trim().length > 0 ? input.reason.trim() : null;
+    const channel: 'cli' | 'telegram_hitl' = input.channel ?? 'cli';
+    const approvedBy =
+      input.approvedBy !== undefined &&
+      input.approvedBy !== null &&
+      input.approvedBy.trim().length > 0
+        ? input.approvedBy.trim()
+        : actorId;
+    const humanMessageId =
+      input.humanMessageId !== undefined &&
+      input.humanMessageId !== null &&
+      input.humanMessageId.trim().length > 0
+        ? input.humanMessageId.trim()
+        : null;
 
     const selectByIdStmt = this.db.prepare('SELECT * FROM memory_items WHERE id = ? LIMIT 1');
     const updateLifecycleStmt = this.db.prepare(
@@ -2992,10 +3051,10 @@ export class LocalDatabase {
     const insertAuditStmt = this.db.prepare(
       `INSERT INTO memory_review_audit (
         id, item_id, target_item_id, action, actor_id, actor_kind,
-        previous_lifecycle, new_lifecycle, reason, created_at
+        previous_lifecycle, new_lifecycle, reason, channel, approved_by, human_message_id, created_at
       ) VALUES (
         @id, @item_id, @target_item_id, @action, @actor_id, @actor_kind,
-        @previous_lifecycle, @new_lifecycle, @reason, @created_at
+        @previous_lifecycle, @new_lifecycle, @reason, @channel, @approved_by, @human_message_id, @created_at
       )`,
     );
 
@@ -3075,6 +3134,9 @@ export class LocalDatabase {
         previous_lifecycle: item.lifecycle,
         new_lifecycle: 'rejected',
         reason,
+        channel,
+        approved_by: approvedBy,
+        human_message_id: humanMessageId,
         created_at: now,
       };
 

@@ -35,7 +35,14 @@ import {
 } from './summary.js';
 import { WorkCheckpointSummarySchema } from './work-item.js';
 
-export const CLIENT_KINDS = ['claude-code', 'codex', 'antigravity', 'cli', 'orchestrator'] as const;
+export const CLIENT_KINDS = [
+  'claude-code',
+  'codex',
+  'antigravity',
+  'cli',
+  'orchestrator',
+  'telegram_hitl',
+] as const;
 export const ClientKindSchema = z.enum(CLIENT_KINDS);
 export type ClientKind = z.infer<typeof ClientKindSchema>;
 
@@ -449,6 +456,10 @@ export const REVIEW_AUDIT_ACTOR_KINDS = ['human', 'system'] as const;
 export const ReviewAuditActorKindSchema = z.enum(REVIEW_AUDIT_ACTOR_KINDS);
 export type ReviewAuditActorKind = z.infer<typeof ReviewAuditActorKindSchema>;
 
+export const REVIEW_AUDIT_CHANNELS = ['cli', 'telegram_hitl'] as const;
+export const ReviewAuditChannelSchema = z.enum(REVIEW_AUDIT_CHANNELS);
+export type ReviewAuditChannel = z.infer<typeof ReviewAuditChannelSchema>;
+
 export const ReviewAuditEventSchema = z.object({
   id: UlidSchema,
   item_id: UlidSchema,
@@ -459,6 +470,9 @@ export const ReviewAuditEventSchema = z.object({
   previous_lifecycle: LifecycleSchema,
   new_lifecycle: LifecycleSchema,
   reason: z.string().nullable(),
+  channel: ReviewAuditChannelSchema.optional(),
+  approved_by: z.string().min(1).nullable().optional(),
+  human_message_id: z.string().min(1).nullable().optional(),
   created_at: IsoUtcDatetimeSchema,
 });
 export type ReviewAuditEvent = z.infer<typeof ReviewAuditEventSchema>;
@@ -504,6 +518,8 @@ export const ReviewApproveInputSchema = z
     id: UlidSchema,
     reason: z.string().trim().min(1).max(500).optional(),
     resolve_conflict: z.boolean().optional(),
+    approved_by: z.string().trim().min(1).max(120).optional(),
+    human_message_id: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 export type ReviewApproveInput = z.infer<typeof ReviewApproveInputSchema>;
@@ -522,6 +538,8 @@ export const ReviewRejectInputSchema = z
   .object({
     id: UlidSchema,
     reason: z.string().trim().min(1).max(500).optional(),
+    approved_by: z.string().trim().min(1).max(120).optional(),
+    human_message_id: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 export type ReviewRejectInput = z.infer<typeof ReviewRejectInputSchema>;

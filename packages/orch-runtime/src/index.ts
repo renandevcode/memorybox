@@ -226,6 +226,18 @@ export {
 } from './worker-eligibility.js';
 
 export {
+  MemoryBoxReviewClient,
+  resolveMemoryBoxReviewConfig,
+  type MemoryBoxReviewClientOptions,
+  type MemoryBoxReviewPort,
+  type MemoryReviewActionResult,
+  type MemoryReviewApproveRequest,
+  type MemoryReviewRejectRequest,
+  type PendingMemoryReviewItem,
+  type ResolvedMemoryBoxReviewConfig,
+} from './review-client.js';
+
+export {
   HUMAN_CARD_STATUSES,
   buildWatchSnapshot,
   cardStatusToHumanPtBr,

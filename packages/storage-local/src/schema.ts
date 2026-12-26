@@ -102,6 +102,9 @@ CREATE TABLE IF NOT EXISTS memory_review_audit (
   previous_lifecycle TEXT NOT NULL CHECK (previous_lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
   new_lifecycle TEXT NOT NULL CHECK (new_lifecycle IN ('proposed', 'active', 'superseded', 'expired', 'contested', 'rejected')),
   reason TEXT,
+  channel TEXT NOT NULL DEFAULT 'cli' CHECK (channel IN ('cli', 'telegram_hitl')),
+  approved_by TEXT,
+  human_message_id TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -157,7 +160,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
   id TEXT PRIMARY KEY,
   event_type TEXT NOT NULL CHECK (event_type IN ('daemon_rpc', 'bootstrap', 'sync_run')),
   method TEXT,
-  client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator')),
+  client_kind TEXT CHECK (client_kind IS NULL OR client_kind IN ('claude-code', 'codex', 'antigravity', 'cli', 'orchestrator', 'telegram_hitl')),
   agent TEXT CHECK (agent IS NULL OR agent IN ('claude-code', 'codex', 'antigravity')),
   ok INTEGER NOT NULL DEFAULT 1 CHECK (ok IN (0, 1)),
   error_code TEXT,

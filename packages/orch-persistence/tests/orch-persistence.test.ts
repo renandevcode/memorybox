@@ -60,7 +60,7 @@ describe('@memorybox/orch-persistence', () => {
     const handle = openOrchestratorDb({ dbPath });
     try {
       expect(handle.sqliteVersion).toMatch(/^3\.\d+\.\d+/);
-      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(handle.appliedMigrations).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
       const journalMode = handle.db.pragma('journal_mode', { simple: true });
       const synchronous = handle.db.pragma('synchronous', { simple: true });
@@ -92,6 +92,7 @@ describe('@memorybox/orch-persistence', () => {
         'telegram_updates',
         'telegram_daily_cards',
         'telegram_run_notifications',
+        'telegram_memory_review_cards',
         'memory_exposures',
         'verified_outcomes',
         'shadow_resolutions',
@@ -141,7 +142,7 @@ describe('@memorybox/orch-persistence', () => {
     const upgraded = openOrchestratorDb({ dbPath });
     try {
       const repo = new OrchestratorRepository(upgraded.db);
-      expect(upgraded.appliedMigrations).toEqual([7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(upgraded.appliedMigrations).toEqual([7, 8, 9, 10, 11, 12, 13, 14, 15]);
       expect(repo.getTaskRun(runId)).toMatchObject({ state: 'CLAIMED', capacity_wait_ms: 0 });
       expect(repo.listAttempts(runId)).toEqual([
         expect.objectContaining({ attempt_id: attemptId }),
