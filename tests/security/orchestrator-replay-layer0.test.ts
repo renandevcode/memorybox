@@ -1183,17 +1183,25 @@ exit 0
 
       // Populate parent repo's untracked node_modules (root + workspace package) reusing this
       // monorepo's locally installed typescript + vitest without any network access.
+      // Resolve via realpath so symlinks stay valid inside bwrap's `--tmpfs /tmp` even when
+      // this test itself executes inside a disposable `/tmp/...` worktree (e.g. baseline preflight).
       const hostRepoNodeModules = path.resolve(process.cwd(), 'node_modules');
       const repoRootNm = path.join(repoPath, 'node_modules');
       await fs.mkdir(path.join(repoRootNm, '.bin'), { recursive: true });
       await fs.mkdir(path.join(repoRootNm, '.vite-temp'), { recursive: true });
       await fs.mkdir(path.join(repoRootNm, '.vite'), { recursive: true });
-      await fs.symlink(path.join(hostRepoNodeModules, '.pnpm'), path.join(repoRootNm, '.pnpm'));
       await fs.symlink(
-        path.join(hostRepoNodeModules, 'typescript'),
+        await fs.realpath(path.join(hostRepoNodeModules, '.pnpm')),
+        path.join(repoRootNm, '.pnpm'),
+      );
+      await fs.symlink(
+        await fs.realpath(path.join(hostRepoNodeModules, 'typescript')),
         path.join(repoRootNm, 'typescript'),
       );
-      await fs.symlink(path.join(hostRepoNodeModules, 'vitest'), path.join(repoRootNm, 'vitest'));
+      await fs.symlink(
+        await fs.realpath(path.join(hostRepoNodeModules, 'vitest')),
+        path.join(repoRootNm, 'vitest'),
+      );
       for (const binName of ['tsc', 'vitest']) {
         const srcBin = path.join(hostRepoNodeModules, '.bin', binName);
         const dstBin = path.join(repoRootNm, '.bin', binName);
