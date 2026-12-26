@@ -2,6 +2,8 @@ import { runCompileCommand } from './commands/compile.js';
 import { runConnectCommand } from './commands/connect.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctorCommand } from './commands/doctor.js';
+import { runExportAgentsCommand } from './commands/export-agents.js';
+import { runGuardCommand } from './commands/guard.js';
 import { runEvalCommand } from './commands/eval.js';
 import { runHandoffCommand } from './commands/handoff.js';
 import { runHookCommand } from './commands/hook.js';
@@ -55,6 +57,8 @@ Commands:
   sync       Synchronize corporate memory with Sync Hub and renew 7-day Ed25519 lease
   skills     Explain verified Skill Pack guidance or pin releases for the project
   reindex    Rebuild the local SQLite FTS5 index from canonical personal Markdown files
+  guard      Declarative warn-only guardrails (init | uninstall | doctor --repo <path>)
+  export-agents  Compile the project briefing into a delimited AGENTS.md block (--repo <path>)
 
 Global Options:
   -h, --help       Show this help message
@@ -145,6 +149,10 @@ export async function runCli(
       return runSyncCommand(rest, io);
     case 'reindex':
       return runReindexCommand(rest, io);
+    case 'guard':
+      return runGuardCommand(rest, io);
+    case 'export-agents':
+      return runExportAgentsCommand(rest, io);
     default:
       io.stderr(`Unknown command: "${command}"\n\n${ROOT_HELP}`);
       return EXIT_USAGE;

@@ -1,0 +1,375 @@
+{
+  "schema": "stage1-guardrails-labeled-v1",
+  "provenance": "Casos escritos à mão (positivos + negativos quase-iguais). NÃO são medidos do histórico de produção: as 5 regras foram mineradas desse histórico, então este conjunto mede consistência do motor, não generalização.",
+  "cases": [
+    {
+      "id": "G1-P1",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  return result({ ...report, text: render(report) });"]
+    },
+    {
+      "id": "G1-P2",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/tools/doctor.ts",
+      "added": ["  return result(doctorReport);"]
+    },
+    {
+      "id": "G1-P3",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  return result(digest);"]
+    },
+    {
+      "id": "G1-P4",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  return result({ ...payload });"]
+    },
+    {
+      "id": "G1-N1",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  return result({ ok: true, count: 3 });"]
+    },
+    {
+      "id": "G1-N2",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  const summary = safeJson(report);", "  return result(summary);"]
+    },
+    {
+      "id": "G1-N3",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  return result({ ...safeJson(report) });"]
+    },
+    {
+      "id": "G1-N4",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/cli/src/commands/doctor.ts",
+      "added": ["  return result({ ...report });"]
+    },
+    {
+      "id": "G1-N5",
+      "rule_id": "G1_MCP_UNREDACTED_SPREAD",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/server.ts",
+      "added": ["  // exemplo: result({ ...report }) deve passar por safeJson"]
+    },
+
+    {
+      "id": "G2-P1",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "python3 scripts/run_gate.py"
+    },
+    {
+      "id": "G2-P2",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "cd worktree && python -c \"import mod\""
+    },
+    {
+      "id": "G2-P3",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "pnpm build && python3 tools/check.py"
+    },
+    {
+      "id": "G2-P4",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "",
+      "added": [],
+      "changed_paths": ["worktree/pkg/__pycache__/mod.cpython-312.pyc"]
+    },
+    {
+      "id": "G2-P5",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "",
+      "added": [],
+      "changed_paths": ["tools/helper.pyc"]
+    },
+    {
+      "id": "G2-N1",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/run_gate.py"
+    },
+    {
+      "id": "G2-N2",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "python3 -B scripts/run_gate.py"
+    },
+    {
+      "id": "G2-N3",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "pnpm test"
+    },
+    {
+      "id": "G2-N4",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "echo python3 é ótimo"
+    },
+    {
+      "id": "G2-N5",
+      "rule_id": "G2_PYTHON_BYTECODE_WORKTREE",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "",
+      "added": [],
+      "changed_paths": ["tools/app.py", "src/pycache_notes.md"]
+    },
+
+    {
+      "id": "G3-P1",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "bwrap --ro-bind / / --bind ~/.orchestrator/worktrees/x /w node run.js"
+    },
+    {
+      "id": "G3-P2",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "bwrap --ro-bind / / bwrap --bind /w /w true"
+    },
+    {
+      "id": "G3-P3",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-core/src/worktree.ts",
+      "added": ["  const dir = path.join(orchestratorHome, 'worktrees');"]
+    },
+    {
+      "id": "G3-P4",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-runtime/src/sandbox.ts",
+      "added": ["  const root = '~/.orchestrator/worktrees/run-1';"]
+    },
+    {
+      "id": "G3-N1",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "bwrap --ro-bind / / true"
+    },
+    {
+      "id": "G3-N2",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "ls ~/.orchestrator/worktrees"
+    },
+    {
+      "id": "G3-N3",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-core/src/worktree.ts",
+      "added": [
+        "  // forbid worktrees under orchestratorHome: path.join(orchestratorHome, 'worktrees')"
+      ]
+    },
+    {
+      "id": "G3-N4",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/cli/src/worktree.ts",
+      "added": ["  const dir = path.join(orchestratorHome, 'worktrees');"]
+    },
+    {
+      "id": "G3-N5",
+      "rule_id": "G3_BWRAP_SANDBOX_INVARIANT",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-core/src/paths.ts",
+      "added": ["  const dir = path.join(orchestratorHome, 'logs');"]
+    },
+
+    {
+      "id": "G4-P1",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "pnpm test",
+      "hasPackageJson": false
+    },
+    {
+      "id": "G4-P2",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "shell_command",
+      "label": "violation",
+      "command": "cd svc && pnpm build",
+      "hasPackageJson": false
+    },
+    {
+      "id": "G4-P3",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-core/src/tests/py.ts",
+      "added": ["  run('python -m unittest discover -s tests');"]
+    },
+    {
+      "id": "G4-P4",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-runtime/src/gate.ts",
+      "added": ["  spawn('python3', ['-m', 'unittest', 'discover']);"]
+    },
+    {
+      "id": "G4-N1",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "pnpm test",
+      "hasPackageJson": true
+    },
+    {
+      "id": "G4-N2",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "npm test",
+      "hasPackageJson": false
+    },
+    {
+      "id": "G4-N3",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "shell_command",
+      "label": "clean",
+      "command": "echo pnpm test",
+      "hasPackageJson": false
+    },
+    {
+      "id": "G4-N4",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-core/src/tests/py.ts",
+      "added": [
+        "  run('python -m unittest discover -s tests');",
+        "  assert(out.includes('NO_TESTS_EXECUTED') === false);"
+      ]
+    },
+    {
+      "id": "G4-N5",
+      "rule_id": "G4_GATE_ECOSYSTEM_AND_ZERO_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-core/src/gate.ts",
+      "added": ["  run('vitest run');"]
+    },
+
+    {
+      "id": "G5-P1",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  since: id.optional(),"]
+    },
+    {
+      "id": "G5-P2",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  created_at: id,"]
+    },
+    {
+      "id": "G5-P3",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/tests/redact.test.ts",
+      "added": ["  const secretGithub = \"[REDACTED:github]\";"]
+    },
+    {
+      "id": "G5-P4",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "violation",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  log_path: id.optional(),"]
+    },
+    {
+      "id": "G5-N1",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  since: z.string().datetime(),"]
+    },
+    {
+      "id": "G5-N2",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  id: id,"]
+    },
+    {
+      "id": "G5-N3",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  // since: id (antigo, removido)"]
+    },
+    {
+      "id": "G5-N4",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/tests/redact.test.ts",
+      "added": ["  expect(out).toContain(\"[REDACTED:github]\");"]
+    },
+    {
+      "id": "G5-N5",
+      "rule_id": "G5_ZOD_SEMANTIC_AND_REDACTION_TEST",
+      "surface": "git_diff",
+      "label": "clean",
+      "path": "packages/orch-mcp/src/schemas.ts",
+      "added": ["  created_at: z.string(),"]
+    }
+  ]
+}

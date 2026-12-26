@@ -208,3 +208,6 @@ export {
   type ResolveCliTokenOptions,
 } from './uds-client.js';
 export { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, type CliExitCode, type CliIo } from './types.js';
+export { runGuardCommand, GUARD_HELP } from './commands/guard.js';
+export { runExportAgentsCommand, exportAgentsForRepo } from './commands/export-agents.js';
+export * from './guardrails/index.js';
