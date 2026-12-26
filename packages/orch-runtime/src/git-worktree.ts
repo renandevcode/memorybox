@@ -505,6 +505,27 @@ export async function findModifiedGateConfigs(
     .filter((p) => isGateConfigPath(p));
 }
 
+async function filterUnignoredPaths(
+  worktreePath: string,
+  relPaths: readonly string[],
+): Promise<readonly string[]> {
+  if (relPaths.length === 0) return [];
+  const checkArgs = ['-c', 'core.quotepath=false', 'check-ignore', '--', ...relPaths];
+  const res = await runGit(worktreePath, checkArgs, {
+    allowFailure: true,
+  });
+  if (res.exitCode !== 0 && res.exitCode !== 1) {
+    throw new GitCommandError(worktreePath, checkArgs, res.stderr);
+  }
+  const ignored = new Set(
+    res.stdout
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0),
+  );
+  return relPaths.filter((p) => !ignored.has(p));
+}
+
 /**
  * Stages all changes in the disposable worktree and creates an immutable commit object via
  * `git write-tree` + `git commit-tree` with explicit parent `expectedHead` and
@@ -516,8 +537,12 @@ export async function createCandidateCommit(input: {
   readonly message: string;
 }): Promise<string> {
   const hydratedPaths = readHydratedNodeModulesPathsSync(input.worktreePath);
+  // Only pass `:(exclude)` pathspecs for hydrated paths NOT already covered by `.gitignore`:
+  // Git fails `git add` when an explicit `:(exclude)` pathspec names an ignored path, while
+  // unignored hydrated `node_modules` must still be excluded before staging to avoid bloat/commits.
+  const unignoredHydrated = await filterUnignoredPaths(input.worktreePath, hydratedPaths);
   const addArgs =
-    hydratedPaths.length > 0
+    unignoredHydrated.length > 0
       ? [
           '-c',
           'core.hooksPath=/dev/null',
@@ -525,10 +550,36 @@ export async function createCandidateCommit(input: {
           '-A',
           '--',
           '.',
-          ...hydratedPaths.map((p) => `:(exclude)${p}`),
+          ...unignoredHydrated.map((p) => `:(exclude)${p}`),
         ]
       : ['-c', 'core.hooksPath=/dev/null', 'add', '-A'];
   await runGit(input.worktreePath, addArgs);
+  if (hydratedPaths.length > 0) {
+    // Defense-in-depth: guarantee no hydrated node_modules path can ever enter the staged tree.
+    const stagedHydrated = await runGit(
+      input.worktreePath,
+      [
+        '-c',
+        'core.hooksPath=/dev/null',
+        'diff',
+        '--cached',
+        '--name-only',
+        '-z',
+        '--',
+        ...hydratedPaths,
+      ],
+      { allowFailure: true },
+    );
+    if (stagedHydrated.stdout.length > 0) {
+      await runGit(input.worktreePath, [
+        '-c',
+        'core.hooksPath=/dev/null',
+        'reset',
+        '--',
+        ...hydratedPaths,
+      ]);
+    }
+  }
   const treeRes = await runGit(input.worktreePath, [
     '-c',
     'core.hooksPath=/dev/null',

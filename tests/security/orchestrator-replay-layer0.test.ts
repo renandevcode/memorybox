@@ -14,6 +14,7 @@ import {
   ProcessSupervisor,
   buildExecutorSandboxCommand,
   collectWorktreeChanges,
+  createCandidateCommit,
   detectRepoStack,
   ensureDisposableWorktree,
   probeBwrapAvailability,
@@ -1363,6 +1364,86 @@ process.stdout.write(JSON.stringify({
           ['typecheck', true],
           ['test', true],
         ]);
+
+        // 4. createCandidateCommit in hydrated worktree WITH `.gitignore` covering node_modules:
+        //    must not fail on `:(exclude)` of ignored paths and must never commit node_modules.
+        await fs.writeFile(
+          path.join(worktreePath, 'packages', 'app', 'src', 'index.ts'),
+          "import { add } from '@demo/lib';\nexport function doubleSum(a: number, b: number): number {\n  return add(a, b) * 2;\n}\nexport const marker = 'b29-with-gitignore';\n",
+          'utf8',
+        );
+        const commitWithIgnore = await createCandidateCommit({
+          worktreePath,
+          expectedHead: baseSha,
+          message: 'test: candidate commit with gitignore',
+        });
+        expect(commitWithIgnore).toMatch(/^[0-9a-f]{40}$/);
+        const filesWithIgnore = (
+          await runGit(worktreePath, ['ls-tree', '-r', '--name-only', commitWithIgnore])
+        ).stdout
+          .trim()
+          .split('\n');
+        expect(filesWithIgnore).toContain('packages/app/src/index.ts');
+        expect(filesWithIgnore.some((f) => f.includes('node_modules'))).toBe(false);
+
+        // 5. createCandidateCommit in hydrated worktree WITHOUT `.gitignore`:
+        //    must still exclude hydrated node_modules via `:(exclude)` and never commit them.
+        const noIgnoreRoot = path.join(root, 'no-gitignore');
+        await fs.mkdir(noIgnoreRoot, { recursive: true });
+        const { repoPath: noIgnoreRepo, baseSha: noIgnoreBaseSha } = await initTempRepo(
+          noIgnoreRoot,
+          {
+            'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+            'package.json': JSON.stringify({ name: 'no-gitignore-demo', private: true }),
+            'packages/app/package.json': JSON.stringify({ name: '@demo/app', private: true }),
+            'packages/app/src/index.ts': 'export const ok = true;\n',
+          },
+        );
+        await fs.mkdir(path.join(noIgnoreRepo, 'node_modules', 'dummy-pkg'), { recursive: true });
+        await fs.writeFile(
+          path.join(noIgnoreRepo, 'node_modules', 'dummy-pkg', 'index.js'),
+          'module.exports = 1;\n',
+          'utf8',
+        );
+        await fs.mkdir(path.join(noIgnoreRepo, 'packages', 'app', 'node_modules', 'ws-pkg'), {
+          recursive: true,
+        });
+        await fs.writeFile(
+          path.join(noIgnoreRepo, 'packages', 'app', 'node_modules', 'ws-pkg', 'index.js'),
+          'module.exports = 2;\n',
+          'utf8',
+        );
+        const noIgnoreWt = path.join(resolveWorktreesRoot(orchHome), 'run-b29-no-gitignore');
+        try {
+          await ensureDisposableWorktree({
+            repoPath: noIgnoreRepo,
+            worktreePath: noIgnoreWt,
+            baseSha: noIgnoreBaseSha,
+          });
+          await fs.writeFile(
+            path.join(noIgnoreWt, 'packages', 'app', 'src', 'index.ts'),
+            'export const ok = true;\nexport const edited = true;\n',
+            'utf8',
+          );
+          const noIgnoreChanges = await collectWorktreeChanges(noIgnoreWt, noIgnoreBaseSha);
+          expect(noIgnoreChanges.changes.map((c) => c.path)).toEqual(['packages/app/src/index.ts']);
+
+          const commitNoIgnore = await createCandidateCommit({
+            worktreePath: noIgnoreWt,
+            expectedHead: noIgnoreBaseSha,
+            message: 'test: candidate commit without gitignore',
+          });
+          expect(commitNoIgnore).toMatch(/^[0-9a-f]{40}$/);
+          const filesNoIgnore = (
+            await runGit(noIgnoreWt, ['ls-tree', '-r', '--name-only', commitNoIgnore])
+          ).stdout
+            .trim()
+            .split('\n');
+          expect(filesNoIgnore).toContain('packages/app/src/index.ts');
+          expect(filesNoIgnore.some((f) => f.includes('node_modules'))).toBe(false);
+        } finally {
+          await removeDisposableWorktree(noIgnoreRepo, noIgnoreWt).catch(() => undefined);
+        }
       } finally {
         await removeDisposableWorktree(repoPath, worktreePath).catch(() => undefined);
       }
