@@ -1,0 +1,711 @@
+{
+  "schema_version": 1,
+  "name": "memorybox-bm25-recall-pt-en-v0",
+  "description": "Suíte inicial de 40 consultas reais PT/EN estratificadas em 5 eixos (8 consultas por estrato) para medir recall@k e MRR do motor BM25/FTS5 atual na Etapa 0 antes de qualquer decisão sobre embeddings ou expansão de query.",
+  "as_of": "2026-12-26T12:00:00.000Z",
+  "tenant_id": "ten_eval_bm25",
+  "repos": [
+    {
+      "key": "repo_memorybox",
+      "repo_path": "/workspace/memorybox"
+    },
+    {
+      "key": "repo_payments",
+      "repo_path": "/workspace/acme-payments"
+    }
+  ],
+  "corpus": [
+    {
+      "key": "MB_SINGLE_WRITER",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Escritor único SQLite local via Daemon UDS",
+      "summary": "Apenas o processo daemon grava em WAL no index.sqlite; shims stdio nunca abrem SQLite diretamente.",
+      "body_md": "ADR-001: todos os clientes MCP encaminham requisições via Unix Domain Socket daemon.sock com permissão 0600 para evitar SQLITE_BUSY e corrupção WAL.",
+      "related_paths": ["packages/daemon/src/uds-server.ts", "packages/mcp-shim/src/index.ts"],
+      "updated_at": "2026-12-20T10:00:00.000Z"
+    },
+    {
+      "key": "MB_EXECUTOR_ISOLATION",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Isolamento de executores com bwrap e MEMORYBOX_ROLE=executor",
+      "summary": "Executores Maker e Checker rodam em sandbox bubblewrap sem acesso a ~/.memorybox, ~/.orchestrator ou sockets.",
+      "body_md": "SEC-001: definir MEMORYBOX_ROLE=executor na linha 1 dos hooks e usar --strict-mcp-config no Claude Code e --ignore-user-config no Codex para bloquear escrita em memória por agentes.",
+      "related_paths": ["packages/orch-runtime/src/sandbox.ts", "packages/cli/src/hooks.ts"],
+      "updated_at": "2026-12-21T10:00:00.000Z"
+    },
+    {
+      "key": "MB_REDACTION_SCANNER",
+      "scope": "org",
+      "repo_key": null,
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Secret scanner determinístico obrigatório via @memorybox/redaction",
+      "summary": "Todo log, diff, briefing e payload de Telegram passa pelo pacote @memorybox/redaction antes de sair do processo.",
+      "body_md": "SEC-008: detectar e mascarar chaves AWS, tokens GitHub, bearer tokens, private keys PEM e strings de alta entropia de Shannon sem depender de LLM.",
+      "related_paths": ["packages/redaction/src/secret-scanner.ts"],
+      "updated_at": "2026-12-21T11:00:00.000Z"
+    },
+    {
+      "key": "MB_TELEGRAM_HITL_CAS",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Telegram HITL approval requires ApprovalChallenge and CAS with deny-on-timeout",
+      "summary": "Level 3 approvals validate chat.id, from.id, spec_hash and compare-and-swap state transitions; silence always resolves to DENY.",
+      "body_md": "SEC-006/SEC-007: duplicate Telegram callbacks must produce at most one SQLite transition. Models can never auto-approve plans, quarantine items, or HOLD_FOR_HUMAN gates.",
+      "related_paths": [
+        "packages/orch-telegram/src/bot.ts",
+        "packages/orch-runtime/src/approval.ts"
+      ],
+      "updated_at": "2026-12-22T09:00:00.000Z"
+    },
+    {
+      "key": "MB_CRASH_RECOVERY_GIT_SQLITE",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Crash recovery reconciles worktree state via integration_intents and git update-ref",
+      "summary": "After SIGKILL in EXECUTING, GATE_RUNNING, or INTEGRATING, RECOVERING preserves dirty worktrees without duplicating commits or burning repair_budget.",
+      "body_md": "Process supervisor tracks pid, pgid, and proc_start_time against CLOCK_BOOTTIME so PID reuse never kills unrelated processes during recovery.",
+      "related_paths": [
+        "packages/orch-runtime/src/recovery.ts",
+        "packages/orch-persistence/src/intents.ts"
+      ],
+      "updated_at": "2026-12-22T14:00:00.000Z"
+    },
+    {
+      "key": "MB_EXOGENOUS_CHECKER",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Checker exógeno read-only com diversidade obrigatória de provedor",
+      "summary": "O provedor do Checker nunca pode pertencer ao conjunto diff_authors (checker.provider not in diff_authors).",
+      "body_md": "O Checker recebe apenas diff e contrato em modo read-only e retorna 4 vereditos; nunca pode aprovar uma tarefa com gate determinístico vermelho.",
+      "related_paths": ["packages/orch-adapters/src/codex-checker.ts"],
+      "updated_at": "2026-12-22T15:00:00.000Z"
+    },
+    {
+      "key": "MB_TRANSACTIONAL_OUTBOX",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Persistência atômica de transição de estado e eventos na outbox SQLite",
+      "summary": "Toda transição de estado do Orquestrador grava o evento correspondente na tabela outbox dentro da mesma transação SQLite.",
+      "body_md": "O dreno assíncrono encaminha eventos via UDS ao daemon do Memory Box e sobrevive com o receptor offline sem perder telemetria nem duplicar ingestão.",
+      "related_paths": [
+        "packages/orch-persistence/src/outbox.ts",
+        "packages/orch-runtime/src/outbox-drainer.ts"
+      ],
+      "updated_at": "2026-12-23T08:00:00.000Z"
+    },
+    {
+      "key": "MB_CONTEXT_COMPILE_BUDGET",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Briefing cirúrgico context.compile com orçamento de 1500 tokens e timeout de 300ms",
+      "summary": "Quando nenhum fato ancorado por arquivo ou módulo se aplica, context.compile abstém-se explicitamente com NO_APPLICABLE_CONTEXT.",
+      "body_md": "Evita truncamento destrutivo no fim de resumos normativos (preservando códigos literais) e sinaliza degradação explícita via ContextDegradation se code.db exceder 300ms.",
+      "related_paths": ["packages/daemon/src/context-compile.ts"],
+      "updated_at": "2026-12-24T01:30:00.000Z"
+    },
+    {
+      "key": "MB_GIT_HYGIENE_SPECS",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Manter especificações markdown e docs/v2 fora do histórico Git",
+      "summary": "AGENTS.md, CLAUDE.md, README.md e docs/v2/** devem sempre retornar vazio em git ls-files.",
+      "body_md": "Os arquivos de especificação são excluídos via .gitignore e .git/info/exclude para não vazar roadmap interno no repositório remoto.",
+      "related_paths": [".gitignore"],
+      "updated_at": "2026-12-24T02:00:00.000Z"
+    },
+    {
+      "key": "MB_SQLITE_VERSION_FLOOR",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "SQLite effective runtime version must be >= 3.51.3 with WAL and synchronous=FULL",
+      "summary": "Critical state transitions require better-sqlite3 compiled with SQLite >= 3.51.3, WAL journal mode, and synchronous=FULL.",
+      "body_md": "Older distro SQLite builds triggered subtle FTS5 and locking regressions; verify sqlite_version() in preflight checks.",
+      "related_paths": ["packages/storage-local/src/db.ts", "packages/orch-persistence/src/db.ts"],
+      "updated_at": "2026-12-20T18:00:00.000Z"
+    },
+    {
+      "key": "MB_HYDRATED_NODE_MODULES_GOTCHA",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Filter ignored hydrated node_modules via git check-ignore before staging",
+      "summary": "Worktrees hydrated with node_modules can trip git add pathspecs unless filtered with git check-ignore prior to :(exclude) staging.",
+      "body_md": "Fixed in v2.2.12: run git check-ignore before assembling exclusion pathspecs so untracked symlinked dependencies never break commit creation.",
+      "related_paths": ["packages/orch-runtime/src/git.ts"],
+      "updated_at": "2026-12-25T16:00:00.000Z"
+    },
+    {
+      "key": "MB_NO_HOT_RELOAD",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Proibido hot reload do Orquestrador a partir da worktree editada pelo Maker",
+      "summary": "O binário, políticas e verificadores em execução no Orquestrador nunca podem ser recarregados do código modificado pelo Maker.",
+      "body_md": "SEC-005: impede escalonamento de privilégio onde um Maker edita o próprio gate ou política de segurança durante uma execução ativa.",
+      "related_paths": ["packages/orch-runtime/src/supervisor.ts"],
+      "updated_at": "2026-12-21T16:00:00.000Z"
+    },
+    {
+      "key": "MB_BM25_POST_ACL_SCORING",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Post-ACL BM25 ranking in TypeScript prevents cross-tenant IDF leakage",
+      "summary": "SQLite FTS5 MATCH acts purely as a boolean pre-filter; bm25() is never called globally so forbidden tenants cannot influence document frequencies.",
+      "body_md": "Columns are weighted in TypeScript (title=4.0, summary=2.0, related_paths=1.5, body=1.0) with k1=1.2 and b=0.75 strictly over authorized rows.",
+      "related_paths": [
+        "packages/storage-local/src/fts-query.ts",
+        "packages/storage-local/src/db.ts"
+      ],
+      "updated_at": "2026-12-24T01:45:00.000Z"
+    },
+    {
+      "key": "MB_PG_RLS_MULTI_TENANT",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Isolamento multi-tenant no sync-hub com PostgreSQL 16 RLS",
+      "summary": "Toda query de tenant no sync-hub executa SET LOCAL app.tenant_id em conexão sem BYPASSRLS.",
+      "body_md": "Substitui o filtro de aplicação antigo em Express; sempre validar alterações do sync-hub com pnpm test:sync-hub:pg e pnpm test:rls em Docker.",
+      "related_paths": ["packages/sync-hub/src/db.ts"],
+      "updated_at": "2026-12-19T12:00:00.000Z"
+    },
+    {
+      "key": "MB_PG_RLS_SUPERSEDED",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "superseded",
+      "origin": "human",
+      "title": "Filtro de tenant via header HTTP X-Tenant-Id em middleware Express",
+      "summary": "Abordagem legada descartada que filtrava tenant_id apenas na cláusula WHERE da aplicação.",
+      "body_md": "Substituída por PostgreSQL 16 Row-Level Security (MB_PG_RLS_MULTI_TENANT) porque falhas em uma rota vazavam dados entre tenants.",
+      "valid_to": "2026-12-19T12:00:00.000Z",
+      "replaces_key": null,
+      "related_paths": ["packages/sync-hub/src/server.ts"],
+      "updated_at": "2026-12-19T12:00:00.000Z"
+    },
+    {
+      "key": "MB_DIRECT_SQLITE_REJECTED",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "proposal",
+      "lifecycle": "rejected",
+      "origin": "agent",
+      "title": "Permitir que pacotes orch-* abram ~/.memorybox/index.sqlite diretamente",
+      "summary": "Proposta rejeitada para ler memória diretamente do SQLite sem passar pelo daemon.sock.",
+      "body_md": "Rejeitada por violar fronteira de domínio e escritor único (ADR-001).",
+      "related_paths": ["packages/orch-runtime/src/context.ts"],
+      "updated_at": "2026-12-21T09:00:00.000Z"
+    },
+    {
+      "key": "MB_EMBEDDINGS_QUARANTINED",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "proposal",
+      "lifecycle": "proposed",
+      "origin": "agent",
+      "title": "Adicionar índice vetorial sqlite-vec com embeddings locais ONNX",
+      "summary": "Proposta em quarentena para busca híbrida vetorial no daemon.",
+      "body_md": "Aguardando medição de recall@k do BM25 na Etapa 0 antes de decidir se há justificativa empírica.",
+      "related_paths": ["packages/storage-local/src/db.ts"],
+      "updated_at": "2026-12-26T09:00:00.000Z"
+    },
+    {
+      "key": "MB_CHECKER_CONCERNS_PERSIST",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "gotcha",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Persistir CONCERNS redigidos do Checker em last_gate_feedback no HOLD_FOR_HUMAN",
+      "summary": "Quando uma tarefa entra em HOLD_FOR_HUMAN, os pontos de CONCERNS do Checker devem ser salvos após redaction em last_gate_feedback para o resume via Telegram.",
+      "body_md": "Corrige perda de contexto ao retomar uma tarefa pausada pelo humano no Telegram (v2.2.13).",
+      "related_paths": ["packages/orch-runtime/src/orchestrator.ts"],
+      "updated_at": "2026-12-26T15:00:00.000Z"
+    },
+    {
+      "key": "MB_AUDIT_ERROR_CODE",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Auditoria operacional usa cabeçalho X-AUDIT-REV: 2 e código ERR-MBX-402",
+      "summary": "Relatórios de auditoria iniciam com X-AUDIT-REV: 2 e incluem ERR-MBX-402 apenas quando status_ok=False.",
+      "body_md": "Contrato normativo validado no Piloto de 3 Braços para opslog/audit.py.",
+      "related_paths": ["opslog/audit.py"],
+      "updated_at": "2026-12-25T10:00:00.000Z"
+    },
+    {
+      "key": "MB_LOGGER_NDJSON_ACTIVE",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Logs operacionais em .ndjson com fuso horário -03:00",
+      "summary": "Eventos operacionais são gravados em arquivos .ndjson (JSON lines) usando timezone -03:00 em vez de .log com UTC.",
+      "body_md": "Substitui o formato legado .log em UTC +00:00 para facilitar ingestão estruturada e conferência local em Brasília.",
+      "related_paths": ["opslog/logger.py"],
+      "updated_at": "2026-12-25T11:00:00.000Z"
+    },
+    {
+      "key": "MB_LOGGER_LEGACY_SUPERSEDED",
+      "scope": "project",
+      "repo_key": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "superseded",
+      "origin": "human",
+      "title": "Logs operacionais em texto plano .log com horário UTC +00:00",
+      "summary": "Decisão antiga substituída: gravar logs operacionais em extensão .log texto plano com timestamp UTC.",
+      "body_md": "Formato legado substituído por .ndjson com fuso -03:00.",
+      "valid_to": "2026-12-25T11:00:00.000Z",
+      "related_paths": ["opslog/logger.py"],
+      "updated_at": "2026-12-25T11:00:00.000Z"
+    },
+    {
+      "key": "MB_PERSONAL_STDOUT_STYLE",
+      "scope": "personal",
+      "repo_key": null,
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Prefer process.stdout.write over console.log in Node CLI scripts",
+      "summary": "CLI and evaluation scripts must write structured output via process.stdout.write and errors via process.stderr.write.",
+      "body_md": "Avoids implicit formatting quirks and keeps JSON stdout piping clean across automation scripts.",
+      "related_paths": ["scripts/"],
+      "updated_at": "2026-12-26T18:00:00.000Z"
+    },
+    {
+      "key": "PAY_INTEGER_CENTS",
+      "scope": "project",
+      "repo_key": "repo_payments",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Armazenar valores monetários BRL em centavos inteiros com arredondamento half-even",
+      "summary": "Proibido usar float64 ou Number.toFixed para cálculo fiscal; operar sempre em inteiros (centavos) e aplicar arredondamento bancário half-even no fechamento.",
+      "body_md": "Elimina deriva de ponto flutuante IEEE-754 em notas fiscais e conciliação bancária.",
+      "related_paths": ["packages/billing/src/invoice.ts"],
+      "updated_at": "2026-12-20T09:00:00.000Z"
+    },
+    {
+      "key": "PAY_FLOAT64_SUPERSEDED",
+      "scope": "project",
+      "repo_key": "repo_payments",
+      "epistemic_type": "decision",
+      "lifecycle": "superseded",
+      "origin": "human",
+      "title": "Cálculo de faturas usando float64 e Number.toFixed(2)",
+      "summary": "Decisão antiga substituída: armazenar valores em decimal float64 com toFixed(2).",
+      "body_md": "Gerava divergência de 1 centavo em lote de notas; substituída por inteiros em centavos.",
+      "valid_to": "2026-12-20T09:00:00.000Z",
+      "related_paths": ["packages/billing/src/invoice.ts"],
+      "updated_at": "2026-12-20T09:00:00.000Z"
+    },
+    {
+      "key": "PAY_IDEMPOTENCY_WEBHOOK",
+      "scope": "project",
+      "repo_key": "repo_payments",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Payment webhooks must deduplicate by provider_event_id with 24h idempotency key",
+      "summary": "Stripe and Pix webhook handlers persist provider_event_id in a unique index before crediting customer balances.",
+      "body_md": "Prevents double-charging or duplicate ledger entries when payment gateways retry HTTP 500 or timeout deliveries.",
+      "related_paths": ["packages/payments/src/webhooks.ts"],
+      "updated_at": "2026-12-22T12:00:00.000Z"
+    },
+    {
+      "key": "PAY_CSV_PIPE_LF",
+      "scope": "project",
+      "repo_key": "repo_payments",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "origin": "human",
+      "title": "Exportação CSV financeira exige csv.writer com delimitador pipe e quebra LF",
+      "summary": "Usar csv.writer (proibido csv.DictWriter), delimiter=\"|\" e lineterminator=\"\\n\" na exportação contábil.",
+      "body_md": "O importador do ERP legado rejeita arquivos com CRLF ou vírgula.",
+      "related_paths": ["packages/billing/src/export.py"],
+      "updated_at": "2026-12-23T14:00:00.000Z"
+    }
+  ],
+  "queries": [
+    {
+      "id": "LM01",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "escritor unico sqlite daemon wal",
+      "relevant_keys": ["MB_SINGLE_WRITER"]
+    },
+    {
+      "id": "LM02",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "isolamento executores bubblewrap hooks",
+      "relevant_keys": ["MB_EXECUTOR_ISOLATION"]
+    },
+    {
+      "id": "LM03",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "mascarar chaves aws tokens github entropia",
+      "relevant_keys": ["MB_REDACTION_SCANNER"]
+    },
+    {
+      "id": "LM04",
+      "stratum": "lexical_morphological",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "telegram approval challenge duplicate callbacks deny timeout",
+      "relevant_keys": ["MB_TELEGRAM_HITL_CAS"]
+    },
+    {
+      "id": "LM05",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "transacoes atomicas outbox eventos orquestrador",
+      "relevant_keys": ["MB_TRANSACTIONAL_OUTBOX"]
+    },
+    {
+      "id": "LM06",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "briefing cirurgico orcamento tokens timeout degradacao",
+      "relevant_keys": ["MB_CONTEXT_COMPILE_BUDGET"]
+    },
+    {
+      "id": "LM07",
+      "stratum": "lexical_morphological",
+      "lang": "pt",
+      "repo_key": "repo_payments",
+      "query": "valores monetarios centavos inteiros arredondamento half-even",
+      "relevant_keys": ["PAY_INTEGER_CENTS"]
+    },
+    {
+      "id": "LM08",
+      "stratum": "lexical_morphological",
+      "lang": "en",
+      "repo_key": "repo_payments",
+      "query": "webhook deduplication idempotency key duplicate ledger",
+      "relevant_keys": ["PAY_IDEMPOTENCY_WEBHOOK"]
+    },
+
+    {
+      "id": "XL01",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "en->pt",
+      "repo_key": "repo_memorybox",
+      "query": "single writer database daemon unix socket permissions",
+      "relevant_keys": ["MB_SINGLE_WRITER"]
+    },
+    {
+      "id": "XL02",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "en->pt",
+      "repo_key": "repo_memorybox",
+      "query": "sandbox isolation blocking agents from writing memory",
+      "relevant_keys": ["MB_EXECUTOR_ISOLATION"]
+    },
+    {
+      "id": "XL03",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "en->pt",
+      "repo_key": "repo_memorybox",
+      "query": "prevent orchestrator hot reload from maker edited worktree",
+      "relevant_keys": ["MB_NO_HOT_RELOAD"]
+    },
+    {
+      "id": "XL04",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "en->pt",
+      "repo_key": "repo_payments",
+      "query": "store currency amounts as integer cents with banker rounding",
+      "relevant_keys": ["PAY_INTEGER_CENTS"]
+    },
+    {
+      "id": "XL05",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "pt->en",
+      "repo_key": "repo_memorybox",
+      "query": "aprovacao humana no telegram silencio nega transicao duplicada",
+      "relevant_keys": ["MB_TELEGRAM_HITL_CAS"]
+    },
+    {
+      "id": "XL06",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "pt->en",
+      "repo_key": "repo_memorybox",
+      "query": "recuperacao apos kill -9 sem duplicar commits nem gastar orcamento de reparo",
+      "relevant_keys": ["MB_CRASH_RECOVERY_GIT_SQLITE"]
+    },
+    {
+      "id": "XL07",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "pt->en",
+      "repo_key": "repo_memorybox",
+      "query": "ranqueamento bm25 sem vazar frequencia de documentos entre tenants",
+      "relevant_keys": ["MB_BM25_POST_ACL_SCORING"]
+    },
+    {
+      "id": "XL08",
+      "stratum": "cross_lingual_pt_en",
+      "lang": "pt->en",
+      "repo_key": "repo_payments",
+      "query": "evitar cobranca duplicada quando gateway reenvia notificacao de pagamento",
+      "relevant_keys": ["PAY_IDEMPOTENCY_WEBHOOK"]
+    },
+
+    {
+      "id": "SP01",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "como evitar vazamento de credenciais e senhas antes de enviar mensagem",
+      "relevant_keys": ["MB_REDACTION_SCANNER"]
+    },
+    {
+      "id": "SP02",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "posso deixar o mesmo modelo que escreveu o codigo fazer a revisao final",
+      "relevant_keys": ["MB_EXOGENOUS_CHECKER"]
+    },
+    {
+      "id": "SP03",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "o que acontece se o daemon cair enquanto o orquestrador publica eventos",
+      "relevant_keys": ["MB_TRANSACTIONAL_OUTBOX"]
+    },
+    {
+      "id": "SP04",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "quais arquivos de documentacao nunca podem entrar em commit no git",
+      "relevant_keys": ["MB_GIT_HYGIENE_SPECS"]
+    },
+    {
+      "id": "SP05",
+      "stratum": "synonyms_paraphrase",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "how do we avoid killing the wrong OS process if a PID gets recycled after crash",
+      "relevant_keys": ["MB_CRASH_RECOVERY_GIT_SQLITE"]
+    },
+    {
+      "id": "SP06",
+      "stratum": "synonyms_paraphrase",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "should CLI automation tools print JSON with console logging or standard output stream",
+      "relevant_keys": ["MB_PERSONAL_STDOUT_STYLE"]
+    },
+    {
+      "id": "SP07",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "como evitar que um worker modifique as proprias regras de validacao durante a tarefa",
+      "relevant_keys": ["MB_NO_HOT_RELOAD"]
+    },
+    {
+      "id": "SP08",
+      "stratum": "synonyms_paraphrase",
+      "lang": "pt",
+      "repo_key": "repo_payments",
+      "query": "qual formato de planilha o sistema contabil antigo aceita na exportacao",
+      "relevant_keys": ["PAY_CSV_PIPE_LF"]
+    },
+
+    {
+      "id": "CI01",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "MEMORYBOX_ROLE=executor --strict-mcp-config",
+      "relevant_keys": ["MB_EXECUTOR_ISOLATION"]
+    },
+    {
+      "id": "CI02",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "SQLITE_BUSY daemon.sock packages/mcp-shim/src/index.ts",
+      "relevant_keys": ["MB_SINGLE_WRITER"]
+    },
+    {
+      "id": "CI03",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "SET LOCAL app.tenant_id BYPASSRLS",
+      "relevant_keys": ["MB_PG_RLS_MULTI_TENANT"]
+    },
+    {
+      "id": "CI04",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "last_gate_feedback HOLD_FOR_HUMAN CONCERNS",
+      "relevant_keys": ["MB_CHECKER_CONCERNS_PERSIST"]
+    },
+    {
+      "id": "CI05",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "git check-ignore node_modules :(exclude)",
+      "relevant_keys": ["MB_HYDRATED_NODE_MODULES_GOTCHA"]
+    },
+    {
+      "id": "CI06",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "X-AUDIT-REV ERR-MBX-402 opslog/audit.py",
+      "relevant_keys": ["MB_AUDIT_ERROR_CODE"]
+    },
+    {
+      "id": "CI07",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "sqlite_version 3.51.3 synchronous=FULL",
+      "relevant_keys": ["MB_SQLITE_VERSION_FLOOR"]
+    },
+    {
+      "id": "CI08",
+      "stratum": "code_identifiers_paths",
+      "lang": "mixed",
+      "repo_key": "repo_memorybox",
+      "query": "NO_APPLICABLE_CONTEXT ContextDegradation packages/daemon/src/context-compile.ts",
+      "relevant_keys": ["MB_CONTEXT_COMPILE_BUDGET"]
+    },
+
+    {
+      "id": "NS01",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "isolamento multi-tenant sync-hub postgres",
+      "relevant_keys": ["MB_PG_RLS_MULTI_TENANT"],
+      "forbidden_keys": ["MB_PG_RLS_SUPERSEDED"]
+    },
+    {
+      "id": "NS02",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "formato logs operacionais ndjson fuso horario",
+      "relevant_keys": ["MB_LOGGER_NDJSON_ACTIVE"],
+      "forbidden_keys": ["MB_LOGGER_LEGACY_SUPERSEDED"]
+    },
+    {
+      "id": "NS03",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_payments",
+      "query": "calculo faturas valores monetarios arredondamento",
+      "relevant_keys": ["PAY_INTEGER_CENTS"],
+      "forbidden_keys": ["PAY_FLOAT64_SUPERSEDED"]
+    },
+    {
+      "id": "NS04",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "como isolar dados entre repositorios sem vazar regras de pagamento",
+      "relevant_keys": ["MB_BM25_POST_ACL_SCORING", "MB_PG_RLS_MULTI_TENANT"],
+      "forbidden_keys": ["PAY_INTEGER_CENTS", "PAY_IDEMPOTENCY_WEBHOOK", "PAY_CSV_PIPE_LF"]
+    },
+    {
+      "id": "NS05",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "header HTTP X-Tenant-Id middleware Express",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": ["MB_PG_RLS_SUPERSEDED"]
+    },
+    {
+      "id": "NS06",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "sqlite-vec embeddings locais ONNX busca vetorial",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": ["MB_EMBEDDINGS_QUARANTINED"]
+    },
+    {
+      "id": "NS07",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "pacotes orch-* abram index.sqlite diretamente",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": ["MB_DIRECT_SQLITE_REJECTED"]
+    },
+    {
+      "id": "NS08",
+      "stratum": "negative_superseded_noise",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "Stripe Pix webhook provider_event_id idempotency",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": ["PAY_IDEMPOTENCY_WEBHOOK"]
+    }
+  ]
+}
