@@ -387,8 +387,11 @@ describe('CLI team review commands (mb review/approve/reject --team)', () => {
     const homeDir = await makeTempDir('mb-cli-team-err-');
     const badTokenFile = path.join(homeDir, 'insecure.token');
     await fs.writeFile(badTokenFile, 'tok\n', { mode: 0o644 });
+    // Explicit chmod ensures 0644 even when running under a restrictive daemon UMask=0077.
+    await fs.chmod(badTokenFile, 0o644);
     const goodTokenFile = path.join(homeDir, 'good.token');
     await fs.writeFile(goodTokenFile, 'tok\n', { mode: 0o600 });
+    await fs.chmod(goodTokenFile, 0o600);
 
     const env = { HOME: homeDir };
     const id = generateUlid();

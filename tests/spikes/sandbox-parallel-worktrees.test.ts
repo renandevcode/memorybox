@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -15,11 +16,29 @@ import {
   resolveWorktreesRoot,
 } from '../../packages/orch-runtime/src/index.js';
 
+function isVarTmpWritable(): boolean {
+  try {
+    const dir = fsSync.mkdtempSync(path.join('/var/tmp', 'mb-vartmp-probe-'));
+    fsSync.rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const REQUIRE_SANDBOX_TESTS = process.env['REQUIRE_SANDBOX_TESTS'] === '1';
 const probe = probeBwrapAvailability();
-if (process.env['REQUIRE_SANDBOX_TESTS'] === '1' && !probe.available) throw new Error(probe.reason);
+const varTmpWritable = isVarTmpWritable();
+if (REQUIRE_SANDBOX_TESTS && !probe.available) throw new Error(probe.reason ?? 'bwrap unavailable');
+if (REQUIRE_SANDBOX_TESTS && !varTmpWritable) {
+  throw new Error('REQUIRE_SANDBOX_TESTS=1 is set, but /var/tmp is not writable for sandbox tests');
+}
+// Nested bwrap tests require a writable /var/tmp; when already running inside the
+// read-only gateSupervisor bwrap without REQUIRE_SANDBOX_TESTS=1, skip cleanly.
+const canRunNestedBwrap = probe.available && varTmpWritable;
 const execute = promisify(execFile);
 
-it.skipIf(!probe.available)(
+it.skipIf(!canRunNestedBwrap)(
   'isolates two simultaneous writable worktrees mounted below the same root',
   async () => {
     // /tmp is hidden wholesale by bwrap. Use /var/tmp so the worktree parent must
@@ -82,7 +101,7 @@ it.skipIf(!probe.available)(
   },
 );
 
-it.skipIf(!probe.available)(
+it.skipIf(!canRunNestedBwrap)(
   'exposes only the own worktree gitdir read-only for Codex Maker while hiding the repo and sibling worktrees',
   async () => {
     for (const baseParent of ['/var/tmp', os.tmpdir()]) {
@@ -179,7 +198,7 @@ it.skipIf(!probe.available)(
   },
 );
 
-it.skipIf(!probe.available || process.env['REQUIRE_SANDBOX_TESTS'] !== '1')(
+it.skipIf(!canRunNestedBwrap || !REQUIRE_SANDBOX_TESTS)(
   'starts real Codex in workspace-write Maker mode on a linked worktree without gitdir permission errors',
   async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-codex-maker-live-'));
@@ -235,7 +254,7 @@ it.skipIf(!probe.available || process.env['REQUIRE_SANDBOX_TESTS'] !== '1')(
   20_000,
 );
 
-it.skipIf(!probe.available)(
+it.skipIf(!canRunNestedBwrap)(
   'blocks parent .git/hooks writes, parent .env reads, daemon.sock, and cross-provider credentials across claude, codex, agy, and gate profiles',
   async () => {
     const root = await fs.mkdtemp(path.join('/var/tmp', 'mb-cross-provider-bwrap-'));

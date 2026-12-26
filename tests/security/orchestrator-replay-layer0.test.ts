@@ -1,3 +1,4 @@
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -77,16 +78,32 @@ class InMemoryTelegramApi implements TelegramBotApiClient {
  * cooldown scheduling, out-of-band Telegram approval SHA binding, and parallel rebase gates.
  */
 
+function isVarTmpWritable(): boolean {
+  try {
+    const dir = fsSync.mkdtempSync(path.join('/var/tmp', 'mb-vartmp-probe-'));
+    fsSync.rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const REQUIRE_SANDBOX_TESTS = process.env['REQUIRE_SANDBOX_TESTS'] === '1';
 const bwrapProbe = probeBwrapAvailability();
+const varTmpWritable = isVarTmpWritable();
 
 if (REQUIRE_SANDBOX_TESTS && !bwrapProbe.available) {
   throw new Error(
     `REQUIRE_SANDBOX_TESTS=1 is set, but bwrap cannot create an isolated namespace: ${bwrapProbe.reason ?? 'unknown'}`,
   );
 }
+if (REQUIRE_SANDBOX_TESTS && !varTmpWritable) {
+  throw new Error('REQUIRE_SANDBOX_TESTS=1 is set, but /var/tmp is not writable for sandbox tests');
+}
 
-const describeSandbox = bwrapProbe.available ? describe : describe.skip;
+// Nested bwrap tests require a writable /var/tmp; when already executing inside the
+// read-only gateSupervisor bwrap without REQUIRE_SANDBOX_TESTS=1, skip nested bwrap blocks cleanly.
+const describeSandbox = bwrapProbe.available && varTmpWritable ? describe : describe.skip;
 
 async function initTempRepo(
   root: string,
