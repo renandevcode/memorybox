@@ -763,4 +763,172 @@ describe('Phase 2.2-B — sequential cards, ephemeral handoff, local branch resu
       handle.close();
     }
   }, 15_000);
+
+  it('removes and prunes disposable worktrees on APPROVED and FAILED_TERMINAL runs, and isolates consolidated_review with PYTHONDONTWRITEBYTECODE=1 without dirtying main repo', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-v225-worktree-cleanup-'));
+    tempDirs.push(dir);
+    const { repoPath, baseSha } = await initTempRepo(dir, {
+      'app.py': 'def add(a, b):\n    return a + b\n',
+      'test_app.py':
+        'import unittest\nfrom app import add\n\nclass TestApp(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n',
+    });
+    const orchHome = path.join(dir, 'orch-home');
+    const handle = openOrchestratorDb({ dbPath: path.join(orchHome, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const plan: PlanSpec = {
+        schema_version: 1,
+        plan_id: 'plan-v225-cleanup',
+        version: 1,
+        repo_path: repoPath,
+        base_ref: 'main',
+        base_sha: baseSha,
+        constraints: [],
+        authorized_effects: [],
+        tasks: [
+          {
+            id: 't1',
+            title: 'Add sub helper',
+            objective: 'Add sub(a, b)',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['app.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 0,
+            max_wall_minutes: 5,
+            max_idle_minutes: 2,
+            max_model_calls: 3,
+          },
+          {
+            id: 't2',
+            title: 'Add test for sub helper',
+            objective: 'Test sub(a, b)',
+            non_goals: [],
+            depends_on: ['t1'],
+            touches_paths: ['test_app.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 0,
+            max_wall_minutes: 5,
+            max_idle_minutes: 2,
+            max_model_calls: 3,
+          },
+        ],
+      };
+      const lint = lintPlanSpec(plan);
+      expect(lint.valid).toBe(true);
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+
+      let observedConsolidatedWorktree: string | null = null;
+      const maker = makeFakeMaker({
+        handler: (ctx) => {
+          if (ctx.task.id === 't1') {
+            return {
+              edits: [
+                {
+                  path: 'app.py',
+                  content: 'def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n',
+                },
+              ],
+            };
+          }
+          return {
+            edits: [
+              {
+                path: 'test_app.py',
+                content:
+                  'import unittest\nfrom app import add, sub\n\nclass TestApp(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n    def test_sub(self):\n        self.assertEqual(sub(5, 2), 3)\n',
+              },
+            ],
+          };
+        },
+      });
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: orchHome,
+        maker,
+        allowDirectIntegration: true,
+        publication: {
+          enabled: false,
+          onConsolidatedReview: (input) => {
+            observedConsolidatedWorktree = input.worktreePath;
+            return { passed: true, summaryRedacted: 'Consolidated Python review passed' };
+          },
+        },
+      });
+
+      const summary = await runner.runAll({ planId: plan.plan_id });
+      expect(summary.finalRuns.filter((r) => r.state === 'APPROVED')).toHaveLength(2);
+      expect(observedConsolidatedWorktree).not.toBeNull();
+      expect(path.resolve(observedConsolidatedWorktree!)).not.toBe(path.resolve(repoPath));
+
+      // All disposable run worktrees AND the consolidated worktree must be removed and pruned!
+      for (const run of imported.runs) {
+        const refreshed = repo.getTaskRun(run.run_id)!;
+        expect(refreshed.worktree_path).not.toBeNull();
+        await expect(fs.access(refreshed.worktree_path!)).rejects.toThrow();
+      }
+      await expect(fs.access(observedConsolidatedWorktree!)).rejects.toThrow();
+
+      const wtList = (await runGit(repoPath, ['worktree', 'list', '--porcelain'])).stdout;
+      expect(wtList.match(/^worktree /gm)?.length).toBe(1);
+
+      // Main repository must stay completely clean (no __pycache__ left behind)
+      const mainStatus = (await runGit(repoPath, ['status', '--porcelain'])).stdout.trim();
+      expect(mainStatus).toBe('');
+
+      // Also verify FAILED_TERMINAL run cleans up its disposable worktree
+      const failPlan: PlanSpec = {
+        ...plan,
+        plan_id: 'plan-v225-fail-cleanup',
+        tasks: [
+          {
+            id: 'tf',
+            title: 'Broken edit',
+            objective: 'Trigger FAILED_TERMINAL after gate failure',
+            non_goals: [],
+            depends_on: [],
+            touches_paths: ['app.py'],
+            forbidden_paths: [],
+            acceptance: [{ cmd: 'test', required: true }],
+            authorized_effects: [],
+            max_repair_attempts: 0,
+            max_wall_minutes: 5,
+            max_idle_minutes: 2,
+            max_model_calls: 2,
+          },
+        ],
+      };
+      const failLint = lintPlanSpec(failPlan);
+      expect(failLint.valid).toBe(true);
+      const failRun = repo.importPlan(failLint.plan!, failLint.spec_hash!, failLint.task_risks)
+        .runs[0]!;
+      const failingRunner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: orchHome,
+        maker: makeFakeMaker({
+          handler: () => ({
+            edits: [{ path: 'app.py', content: 'def add(a, b):\n    return 999\n' }],
+          }),
+        }),
+        allowDirectIntegration: true,
+      });
+      const failSummary = await failingRunner.runAll({ planId: failPlan.plan_id });
+      expect(
+        failSummary.finalRuns.filter((r) => r.state === 'FAILED_TERMINAL').map((r) => r.run_id),
+      ).toContain(failRun.run_id);
+      const refreshedFail = repo.getTaskRun(failRun.run_id)!;
+      expect(refreshedFail.worktree_path).not.toBeNull();
+      await expect(fs.access(refreshedFail.worktree_path!)).rejects.toThrow();
+      const wtListAfterFail = (await runGit(repoPath, ['worktree', 'list', '--porcelain'])).stdout;
+      expect(wtListAfterFail.match(/^worktree /gm)?.length).toBe(1);
+    } finally {
+      handle.close();
+    }
+  }, 20_000);
 });

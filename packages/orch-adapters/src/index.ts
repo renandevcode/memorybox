@@ -36,10 +36,14 @@ export {
 } from './claude-maker-adapter.js';
 
 export {
+  CLAUDE_CHECKER_JSON_SCHEMA,
+  CLAUDE_CHECKER_MAX_INLINE_DIFF_CHARS,
   ClaudeCheckerAdapter,
+  DEFAULT_CLAUDE_CHECKER_EFFORT,
   DEFAULT_CLAUDE_CHECKER_MODEL,
   buildClaudeCheckerArgv,
   type ClaudeCheckerAdapterOptions,
+  type ClaudeCheckerEffort,
 } from './claude-checker-adapter.js';
 
 export {

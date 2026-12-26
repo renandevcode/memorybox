@@ -16,6 +16,7 @@ export type ClassifiedCliOutput =
       readonly responseText: string;
       readonly inputTokens: number;
       readonly outputTokens: number;
+      readonly cacheReadTokens?: number;
       readonly costUsd: number;
       readonly durationMs: number | null;
     }
@@ -211,7 +212,13 @@ export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
       };
     }
 
-    if (typeof parsed['result'] !== 'string' || parsed['result'].trim().length === 0) {
+    const resultText =
+      typeof parsed['result'] === 'string' && parsed['result'].trim().length > 0
+        ? parsed['result'].trim()
+        : isRecord(parsed['structured_output'])
+          ? JSON.stringify(parsed['structured_output'])
+          : '';
+    if (resultText.length === 0) {
       return {
         ok: false,
         cli: 'claude',
@@ -221,10 +228,9 @@ export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
     }
 
     const usage = isRecord(parsed['usage']) ? parsed['usage'] : {};
+    const cacheReadTokens = readNumber(usage, 'cache_read_input_tokens');
     const inputTokens =
-      readNumber(usage, 'input_tokens') +
-      readNumber(usage, 'cache_creation_input_tokens') +
-      readNumber(usage, 'cache_read_input_tokens');
+      readNumber(usage, 'input_tokens') + readNumber(usage, 'cache_creation_input_tokens');
     const outputTokens = readNumber(usage, 'output_tokens');
     const costUsd = readNumber(parsed, 'total_cost_usd');
     const durationMs = typeof parsed['duration_ms'] === 'number' ? parsed['duration_ms'] : null;
@@ -232,9 +238,10 @@ export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
     return {
       ok: true,
       cli: 'claude',
-      responseText: parsed['result'].trim(),
+      responseText: resultText,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
       costUsd,
       durationMs,
     };

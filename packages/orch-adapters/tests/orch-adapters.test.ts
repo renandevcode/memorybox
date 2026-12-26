@@ -423,9 +423,21 @@ describe('@memorybox/orch-adapters', () => {
     const argv = buildClaudeCheckerArgv('Review this diff', { model: 'claude-sonnet-4-6' });
     expect(argv).toContain('--permission-mode');
     expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
+    expect(argv[argv.indexOf('--effort') + 1]).toBe('low');
     expect(argv[argv.indexOf('--tools') + 1]).toBe('Read,Glob,Grep');
+    expect(argv).toContain('--json-schema');
     expect(argv[argv.indexOf('--model') + 1]).toBe('claude-sonnet-4-6');
     expect(argv.slice(-2)).toEqual(['--', 'Review this diff']);
+
+    const customArgv = buildClaudeCheckerArgv('Review this diff', {
+      model: 'claude-sonnet-4-6',
+      effort: 'medium',
+      tools: '',
+      useJsonSchema: false,
+    });
+    expect(customArgv[customArgv.indexOf('--effort') + 1]).toBe('medium');
+    expect(customArgv[customArgv.indexOf('--tools') + 1]).toBe('');
+    expect(customArgv).not.toContain('--json-schema');
 
     const failClosedAdapter = new ClaudeCheckerAdapter({
       probeBwrap: () => ({ available: false, reason: 'bwrap missing' }),
@@ -504,6 +516,26 @@ describe('@memorybox/orch-adapters', () => {
     expect(roIdx).toBeGreaterThan(-1);
     expect(sandbox.argv).toContain(reviewTree);
     expect(sandbox.argv).not.toContain('--bind');
+    // Inline diff fits within 24KB and touches no agent instructions -> single-turn (--tools "") + --effort low + --json-schema
+    expect(sandbox.argv[sandbox.argv.indexOf('--effort') + 1]).toBe('low');
+    expect(sandbox.argv[sandbox.argv.indexOf('--tools') + 1]).toBe('');
+    expect(sandbox.argv).toContain('--json-schema');
+
+    // Truncated diff (>24KB) or agent-instruction diff keeps read-only tools enabled
+    const truncatedSandbox = okAdapter.buildSandboxedCommand(
+      { ...baseCtx, diffRedacted: '+x\n'.repeat(10_000) },
+      reviewTree,
+    );
+    expect(truncatedSandbox.argv[truncatedSandbox.argv.indexOf('--tools') + 1]).toBe(
+      'Read,Glob,Grep',
+    );
+    const instructionSandbox = okAdapter.buildSandboxedCommand(
+      { ...baseCtx, changes: [{ path: 'AGENTS.md', status: 'modified' as const }] },
+      reviewTree,
+    );
+    expect(instructionSandbox.argv[instructionSandbox.argv.indexOf('--tools') + 1]).toBe(
+      'Read,Glob,Grep',
+    );
 
     const approvedSupervisor = {
       run: async () => ({
@@ -597,6 +629,46 @@ describe('@memorybox/orch-adapters', () => {
     });
     expect(authErr.outcome).toBe('AUTH_ERROR');
     expect(authErr.summary).toContain('401 OAuth access token has expired');
+
+    // v2.2.5: classifyCliOutput keeps cache_read_input_tokens separate from inputTokens and supports structured_output fallback
+    const cachedClaude = classifyCliOutput({
+      cli: 'claude',
+      exitCode: 0,
+      stdout: JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: '',
+        structured_output: {
+          verdict: 'APPROVED',
+          scope_compliant: true,
+          summary: 'Verified via structured_output',
+          evidence: [],
+          concerns: [],
+        },
+        usage: {
+          input_tokens: 8,
+          cache_creation_input_tokens: 5_358,
+          cache_read_input_tokens: 107_574,
+          output_tokens: 152,
+        },
+        total_cost_usd: 0.034,
+      }),
+      stderr: '',
+    });
+    expect(cachedClaude).toMatchObject({
+      ok: true,
+      cli: 'claude',
+      inputTokens: 5_366,
+      cacheReadTokens: 107_574,
+      outputTokens: 152,
+    });
+    if (cachedClaude.ok) {
+      expect(JSON.parse(cachedClaude.responseText)).toMatchObject({
+        verdict: 'APPROVED',
+        summary: 'Verified via structured_output',
+      });
+    }
   });
 
   it('classifies agy OAuth prompts as AUTH_ERROR and aborts PooledMakerAdapter(agy) immediately when file-backed tokens are absent', async () => {

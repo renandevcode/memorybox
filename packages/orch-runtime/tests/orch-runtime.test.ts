@@ -18,6 +18,7 @@ import {
   computeClockDelta,
   createSafeInitialCommit,
   detectRepoStack,
+  detectRepoStackAtCommit,
   ensureDisposableWorktree,
   inspectRepoPreflight,
   parseProcStat,
@@ -1316,5 +1317,99 @@ describe('@memorybox/orch-runtime primitives', () => {
     expect(okReport.ok).toBe(true);
     expect(okReport.checks.find((c) => c.id === 'agy_auth')?.status).toBe('pass');
     expect(okReport.checks.find((c) => c.id === 'claude_auth')?.status).toBe('pass');
+  });
+
+  it('prefers python3 -m unittest over global pytest unless repository explicitly configures or declares pytest', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-py-runner-'));
+    tempDirs.push(dir);
+
+    // 1. Pure stdlib Python repo (no pytest.ini / conftest.py / pyproject / requirements) -> unittest even when pytestAvailable=true
+    const stdlibRepo = path.join(dir, 'stdlib-repo');
+    await fs.mkdir(stdlibRepo, { recursive: true });
+    await fs.writeFile(path.join(stdlibRepo, 'foco.py'), 'def ok(): return True\n', 'utf8');
+    await fs.writeFile(
+      path.join(stdlibRepo, 'test_foco.py'),
+      'import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): self.assertTrue(True)\n',
+      'utf8',
+    );
+    await runGit(stdlibRepo, ['init', '-b', 'main']);
+    await runGit(stdlibRepo, ['config', 'user.email', 'test@memorybox.local']);
+    await runGit(stdlibRepo, ['config', 'user.name', 'Test']);
+    await runGit(stdlibRepo, ['add', '-A']);
+    await runGit(stdlibRepo, ['commit', '-m', 'seed stdlib']);
+    const stdlibSha = (await runGit(stdlibRepo, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    expect(detectRepoStack(stdlibRepo, { pytestAvailable: true })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'unittest',
+    });
+    expect(detectRepoStackAtCommit(stdlibRepo, stdlibSha, { pytestAvailable: true })).toMatchObject(
+      {
+        kind: 'python',
+        pythonTestRunner: 'unittest',
+      },
+    );
+
+    // 2. Repo with explicit pytest.ini -> pytest when available, unittest when unavailable
+    const pytestIniRepo = path.join(dir, 'pytest-ini-repo');
+    await fs.mkdir(pytestIniRepo, { recursive: true });
+    await fs.writeFile(path.join(pytestIniRepo, 'app.py'), 'x = 1\n', 'utf8');
+    await fs.writeFile(path.join(pytestIniRepo, 'pytest.ini'), '[pytest]\n', 'utf8');
+    await runGit(pytestIniRepo, ['init', '-b', 'main']);
+    await runGit(pytestIniRepo, ['config', 'user.email', 'test@memorybox.local']);
+    await runGit(pytestIniRepo, ['config', 'user.name', 'Test']);
+    await runGit(pytestIniRepo, ['add', '-A']);
+    await runGit(pytestIniRepo, ['commit', '-m', 'seed pytest.ini']);
+    const pytestIniSha = (await runGit(pytestIniRepo, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    expect(detectRepoStack(pytestIniRepo, { pytestAvailable: true })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'pytest',
+    });
+    expect(
+      detectRepoStackAtCommit(pytestIniRepo, pytestIniSha, { pytestAvailable: true }),
+    ).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'pytest',
+    });
+    expect(detectRepoStack(pytestIniRepo, { pytestAvailable: false })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'unittest',
+    });
+
+    // 3. Repo with pytest declared in requirements-dev.txt or [tool.pytest] in pyproject.toml -> pytest
+    const reqRepo = path.join(dir, 'req-pytest-repo');
+    await fs.mkdir(reqRepo, { recursive: true });
+    await fs.writeFile(path.join(reqRepo, 'app.py'), 'x = 1\n', 'utf8');
+    await fs.writeFile(
+      path.join(reqRepo, 'requirements-dev.txt'),
+      '# dev deps\npytest>=8.0\n',
+      'utf8',
+    );
+    expect(detectRepoStack(reqRepo, { pytestAvailable: true })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'pytest',
+    });
+
+    const pyprojectRepo = path.join(dir, 'pyproject-pytest-repo');
+    await fs.mkdir(pyprojectRepo, { recursive: true });
+    await fs.writeFile(
+      path.join(pyprojectRepo, 'pyproject.toml'),
+      '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+      'utf8',
+    );
+    expect(detectRepoStack(pyprojectRepo, { pytestAvailable: true })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'pytest',
+    });
+
+    const conftestRepo = path.join(dir, 'conftest-repo');
+    await fs.mkdir(path.join(conftestRepo, 'tests'), { recursive: true });
+    await fs.writeFile(path.join(conftestRepo, 'app.py'), 'x = 1\n', 'utf8');
+    await fs.writeFile(path.join(conftestRepo, 'tests', 'conftest.py'), '# fixtures\n', 'utf8');
+    expect(detectRepoStack(conftestRepo, { pytestAvailable: true })).toMatchObject({
+      kind: 'python',
+      pythonTestRunner: 'pytest',
+    });
   });
 });

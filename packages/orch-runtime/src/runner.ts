@@ -79,6 +79,7 @@ import {
   collectWorktreeChanges,
   createCandidateCommit,
   ensureDisposableWorktree,
+  removeDisposableWorktree,
   resolveRefSha,
   resolveWorktreesRoot,
   updateRefConditional,
@@ -2804,12 +2805,27 @@ export class OrchestratorRunner {
     return 'INTEGRATE';
   }
 
+  private async cleanupTerminalWorktree(run: TaskRunRecord): Promise<void> {
+    if (run.state !== 'APPROVED' && run.state !== 'FAILED_TERMINAL' && run.state !== 'CANCELLED') {
+      return;
+    }
+    if (run.worktree_path === null) {
+      return;
+    }
+    const plan = this.repo.getPlan(run.plan_id);
+    if (plan === null) {
+      return;
+    }
+    await removeDisposableWorktree(plan.repo_path, run.worktree_path).catch(() => undefined);
+  }
+
   async executeSingleAttemptCycle(
     runId: string,
     selected?: { readonly maker: MakerExecutor; readonly release: () => void },
     signal?: AbortSignal,
   ): Promise<TaskRunRecord> {
     const result = await this.executeSingleAttemptCycleInternal(runId, selected, signal);
+    await this.cleanupTerminalWorktree(result);
     await writeCardsBoardProjection({
       orchestratorHome: this.orchestratorHome,
       repo: this.repo,

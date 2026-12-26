@@ -19,6 +19,7 @@ import {
   SystemdInhibitor,
   recoverOrchestratorState,
   redactString,
+  removeDisposableWorktree,
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { loadDaemonPolicy } from './daemon-policy.js';
@@ -205,6 +206,17 @@ async function runForeground(options: DaemonOptions): Promise<void> {
       allowedUserId: userId,
       allowedPrivateChatId: chatId,
       pollTimeoutSeconds: 2,
+      onRunsCancelled: async (runs) => {
+        for (const run of runs) {
+          if (run.worktree_path === null) continue;
+          const plan = repo.getPlan(run.plan_id);
+          if (plan !== null) {
+            await removeDisposableWorktree(plan.repo_path, run.worktree_path).catch(
+              () => undefined,
+            );
+          }
+        }
+      },
     });
     const outbox = new OutboxDrainer({
       repo,

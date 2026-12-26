@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { ModelIdentity } from '@memorybox/orch-core';
+import { isAgentInstructionPath, type ModelIdentity } from '@memorybox/orch-core';
 import {
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
@@ -23,6 +23,42 @@ import type {
 } from './types.js';
 
 export const DEFAULT_CLAUDE_CHECKER_MODEL = 'claude-sonnet-4-6';
+export const DEFAULT_CLAUDE_CHECKER_EFFORT = 'low' as const;
+export const CLAUDE_CHECKER_MAX_INLINE_DIFF_CHARS = 24_000;
+export type ClaudeCheckerEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/**
+ * Compact JSON Schema passed via `--json-schema` to Claude Code CLI (`--print` mode) so
+ * responses conform deterministically to `CheckerResultSchema` without extra retry turns.
+ */
+export const CLAUDE_CHECKER_JSON_SCHEMA = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'scope_compliant', 'summary', 'evidence', 'concerns'],
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['APPROVED', 'REJECTED_WITH_EVIDENCE', 'CONCERNS', 'UNAVAILABLE'],
+    },
+    scope_compliant: { type: 'boolean' },
+    summary: { type: 'string', minLength: 1 },
+    evidence: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          file: { type: 'string' },
+          line: { type: 'integer', minimum: 1 },
+          command_or_test: { type: 'string' },
+          violation: { type: 'string' },
+        },
+      },
+    },
+    concerns: { type: 'array', items: { type: 'string' } },
+    unavailable_reason: { type: 'string' },
+  },
+});
 
 function extractStructuredClaudeAuthError(stdout: string): string | null {
   const trimmed = stdout.trim();
@@ -54,6 +90,9 @@ export interface ClaudeCheckerAdapterOptions {
   readonly bwrapBinary?: string;
   readonly billingMode?: BillingMode;
   readonly model?: string;
+  readonly effort?: ClaudeCheckerEffort;
+  readonly tools?: string;
+  readonly useJsonSchema?: boolean;
   readonly maskDirs?: readonly string[];
   readonly hideDirs?: readonly string[];
   readonly homeDir?: string;
@@ -64,13 +103,18 @@ export interface ClaudeCheckerAdapterOptions {
 
 /**
  * Headless read-only argv for Claude Code as an exogenous Checker (`SEC-001`, `SEC-004`, `SEC-006`):
- * - `--permission-mode plan` + `--tools Read,Glob,Grep` (no write/edit/bash tools)
+ * - `--permission-mode plan` + `--tools` (`""` when the complete diff fits inline, or `Read,Glob,Grep`)
+ * - `--effort low` (configurable) to prevent unbounded extended thinking latency
+ * - `--json-schema` for deterministic `CheckerResultSchema` output
  * - `--strict-mcp-config --no-session-persistence --setting-sources ''` (zero project/user config bleed)
  */
 export function buildClaudeCheckerArgv(
   prompt: string,
-  options?: Pick<ClaudeCheckerAdapterOptions, 'model'>,
+  options?: Pick<ClaudeCheckerAdapterOptions, 'model' | 'effort' | 'tools' | 'useJsonSchema'>,
 ): readonly string[] {
+  const effort = options?.effort ?? DEFAULT_CLAUDE_CHECKER_EFFORT;
+  const tools = options?.tools ?? 'Read,Glob,Grep';
+  const useJsonSchema = options?.useJsonSchema ?? true;
   const argv: string[] = [
     '-p',
     '--safe-mode',
@@ -82,9 +126,15 @@ export function buildClaudeCheckerArgv(
     'plan',
     '--setting-sources',
     '',
+    '--effort',
+    effort,
     '--tools',
-    'Read,Glob,Grep',
+    tools,
   ];
+
+  if (useJsonSchema) {
+    argv.push('--json-schema', CLAUDE_CHECKER_JSON_SCHEMA);
+  }
 
   if (options?.model !== undefined && options.model.length > 0) {
     argv.push('--model', options.model);
@@ -109,6 +159,9 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
   private readonly claudeBinary: string;
   private readonly bwrapBinary: string;
   private readonly model: string;
+  private readonly effort: ClaudeCheckerEffort;
+  private readonly toolsOverride?: string;
+  private readonly useJsonSchema: boolean;
   private readonly maskDirs?: readonly string[];
   private readonly hideDirs?: readonly string[];
   private readonly homeDir?: string;
@@ -120,6 +173,9 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
     this.bwrapBinary = options.bwrapBinary ?? 'bwrap';
     this.billingMode = options.billingMode ?? 'subscription';
     this.model = options.model ?? DEFAULT_CLAUDE_CHECKER_MODEL;
+    this.effort = options.effort ?? DEFAULT_CLAUDE_CHECKER_EFFORT;
+    this.toolsOverride = options.tools;
+    this.useJsonSchema = options.useJsonSchema ?? true;
     this.modelIdentity = {
       adapter: 'claude',
       model_provider: 'anthropic',
@@ -143,7 +199,20 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
     }
 
     const prompt = buildCodexCheckerPrompt(ctx);
-    const claudeArgv = buildClaudeCheckerArgv(prompt, { model: this.model });
+    const changesInstructions = ctx.changes.some(
+      (change) =>
+        isAgentInstructionPath(change.path) ||
+        (change.oldPath !== undefined && isAgentInstructionPath(change.oldPath)),
+    );
+    const diffFitsInline =
+      !changesInstructions && ctx.diffRedacted.length <= CLAUDE_CHECKER_MAX_INLINE_DIFF_CHARS;
+    const tools = this.toolsOverride ?? (diffFitsInline ? '' : 'Read,Glob,Grep');
+    const claudeArgv = buildClaudeCheckerArgv(prompt, {
+      model: this.model,
+      effort: this.effort,
+      tools,
+      useJsonSchema: this.useJsonSchema,
+    });
 
     return buildExecutorSandboxCommand({
       worktreeDir: reviewSource,

@@ -25,6 +25,7 @@ import {
   inspectRepoPreflight,
   recoverOrchestratorState,
   redactString,
+  removeDisposableWorktree,
   resolveGateCatalogAtCommit,
   resolveGateCatalogForRepo,
   runOrchDoctor,
@@ -1007,6 +1008,14 @@ export async function runOrchCli(
               eventPayload: { requested_target: targetId },
               updates: { completed_at: new Date().toISOString() },
             });
+            if (current.worktree_path !== null) {
+              const plan = repo.getPlan(current.plan_id);
+              if (plan !== null) {
+                await removeDisposableWorktree(plan.repo_path, current.worktree_path).catch(
+                  () => undefined,
+                );
+              }
+            }
             cancelledIds.push(current.run_id);
           }
         }

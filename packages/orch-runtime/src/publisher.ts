@@ -331,15 +331,31 @@ async function runConsolidatedDeterministicGates(input: {
     }
 
     const cmd = def.buildCommand(check.args);
+    const safeGateEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (
+        /TELEGRAM/i.test(k) ||
+        k === 'ORCH_EVENTS_TOKEN' ||
+        k === 'ORCH_CONTEXT_TOKEN' ||
+        k === 'MEMORYBOX_TOKEN' ||
+        k === 'MEMORYBOX_WRITE_TOKEN' ||
+        k === 'MEMORYBOX_ADMIN_TOKEN'
+      ) {
+        continue;
+      }
+      safeGateEnv[k] = v;
+    }
+    safeGateEnv['CI'] = '1';
+    safeGateEnv['MEMORYBOX_ROLE'] = 'executor';
+    safeGateEnv['PYTHONDONTWRITEBYTECODE'] = '1';
+    safeGateEnv['GOCACHE'] = '/tmp/go-build-cache';
+
     const res = await input.supervisor.run({
       executable: cmd.executable,
       argv: [...cmd.argv],
       cwd: input.worktreePath,
-      env: {
-        CI: '1',
-        PYTHONDONTWRITEBYTECODE: '1',
-        GOCACHE: '/tmp/go-build-cache',
-      },
+      env: safeGateEnv,
       wallTimeoutMs: def.defaultTimeoutMs,
       idleTimeoutMs: def.defaultTimeoutMs,
       artifactDir: path.join(input.artifactDir, check.cmd),

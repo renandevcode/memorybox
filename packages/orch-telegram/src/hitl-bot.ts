@@ -6,6 +6,7 @@ import type {
   NotifiableRunState,
   OrchestratorRepository,
   PlanApprovalRecord,
+  TaskRunRecord,
 } from '@memorybox/orch-persistence';
 import { redactText } from '@memorybox/redaction';
 import type { TelegramBotApiClient, TelegramUpdate } from './bot-api.js';
@@ -39,6 +40,8 @@ export interface TelegramHitlBotOptions {
   readonly resendWindowMs?: number;
   readonly pollTimeoutSeconds?: number;
   readonly sourceId?: string;
+  /** Optional hook invoked after Telegram skip/abort cancels runs (e.g. disposable worktree cleanup). */
+  readonly onRunsCancelled?: (runs: readonly TaskRunRecord[]) => Promise<void> | void;
   /** Injectable clock (ms since epoch) for deterministic testing. */
   readonly now?: () => number;
 }
@@ -121,6 +124,7 @@ export class TelegramHitlBot {
   private readonly resendWindowMs: number;
   private readonly pollTimeoutSeconds: number;
   private readonly sourceId: string;
+  private readonly onRunsCancelled?: (runs: readonly TaskRunRecord[]) => Promise<void> | void;
   private readonly now: () => number;
   private polling = false;
   private pollLoopPromise: Promise<void> | null = null;
@@ -135,6 +139,7 @@ export class TelegramHitlBot {
     this.resendWindowMs = options.resendWindowMs ?? DEFAULT_RESEND_WINDOW_MS;
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 25;
     this.sourceId = options.sourceId ?? 'orchestrator';
+    this.onRunsCancelled = options.onRunsCancelled;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -497,6 +502,19 @@ export class TelegramHitlBot {
               : 'Esta ação já foi processada anteriormente.',
         });
         return;
+      }
+
+      if ((action === 'skip' || action === 'abort') && this.onRunsCancelled !== undefined) {
+        const cancelledRuns = cas.affectedRunIds
+          .map((id) => this.repo.getTaskRun(id))
+          .filter((r): r is TaskRunRecord => r !== null);
+        if (cancelledRuns.length > 0) {
+          try {
+            await this.onRunsCancelled(cancelledRuns);
+          } catch {
+            // Worktree cleanup is best-effort and must not block Telegram confirmation.
+          }
+        }
       }
 
       const plan = this.repo.getPlan(cas.run.plan_id);

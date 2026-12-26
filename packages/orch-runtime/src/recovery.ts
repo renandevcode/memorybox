@@ -6,6 +6,7 @@ import { redactText } from '@memorybox/redaction';
 import {
   isAccessibleGitRepo,
   preserveWorktreeArtifacts,
+  removeDisposableWorktree,
   resolveRefSha,
   withRepositoryIntegrationLock,
   type PreservedWorktreeManifest,
@@ -218,6 +219,11 @@ export async function recoverOrchestratorState(
               candidateCommit: intent.candidate_commit,
               outboxEnvelope,
             });
+            if (recoveringRun.worktree_path !== null) {
+              await removeDisposableWorktree(plan.repo_path, recoveringRun.worktree_path).catch(
+                () => undefined,
+              );
+            }
             reconciledIntentOutcome = 'COMMITTED';
             finalState = 'APPROVED';
           } else {

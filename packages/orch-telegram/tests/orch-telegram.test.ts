@@ -1515,4 +1515,61 @@ describe('@memorybox/orch-telegram HITL bot security & durability (SEC-002, SEC-
     });
     expect(exoCard.text).not.toContain('Modo 1 provedor');
   });
+
+  it('invokes onRunsCancelled callback when Telegram skip or abort cancels runs so daemon can prune worktrees', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-tg-cancel-hook-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const api = new FakeTelegramBotApiClient();
+      const cancelledRunIds: string[] = [];
+      const bot = new TelegramHitlBot({
+        repo,
+        api,
+        allowedUserId: 1001,
+        allowedPrivateChatId: 1001,
+        onRunsCancelled: (runs) => {
+          cancelledRunIds.push(...runs.map((r) => r.run_id));
+        },
+      });
+
+      const lint = lintPlanSpec(makeSimplePlan('/tmp/app-cancel', 'f'.repeat(40), 'plan-tg-hook'));
+      const [run1] = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs;
+      repo.transitionTaskRun({
+        runId: run1!.run_id,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'attempt.blocked_on_human',
+        updates: {
+          blocked_reason: 'CLI_ERROR: failed',
+          worktree_path: '/tmp/fake-wt/run1',
+        },
+      });
+      await bot.notifyRunStatus(run1!.run_id);
+      const msg = api.sentMessages[0]!;
+      const skipBtn = msg
+        .reply_markup!.inline_keyboard.flat()
+        .find((b) => b.text.includes('Pular'))!;
+
+      api.enqueueUpdates({
+        update_id: 9001,
+        callback_query: {
+          id: 'cb_skip_hook_1',
+          from: { id: 1001, is_bot: false, username: 'owner' },
+          data: skipBtn.callback_data,
+          message: {
+            message_id: msg.message_id,
+            chat: { id: 1001, type: 'private' },
+            date: 1_700_000_000,
+            text: msg.text,
+          },
+        },
+      });
+      await bot.pollOnce();
+      expect(cancelledRunIds).toEqual([run1!.run_id]);
+    } finally {
+      handle.close();
+    }
+  });
 });

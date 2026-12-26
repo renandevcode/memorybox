@@ -68,6 +68,84 @@ function readUtf8Safe(filePath: string): string {
   }
 }
 
+function textMentionsPytest(content: string): boolean {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (line.length === 0) continue;
+    if (/\bpytest\b/i.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasExplicitPytestConfigInDir(
+  repoPath: string,
+  entries: readonly fs.Dirent[],
+  pyproject: string,
+  testsDirName: string | undefined,
+): boolean {
+  if (
+    isFile(path.join(repoPath, 'pytest.ini')) ||
+    isFile(path.join(repoPath, '.pytest.ini')) ||
+    isFile(path.join(repoPath, 'conftest.py')) ||
+    (testsDirName !== undefined && isFile(path.join(repoPath, testsDirName, 'conftest.py')))
+  ) {
+    return true;
+  }
+  if (/\[tool\.pytest\b/i.test(pyproject) || textMentionsPytest(pyproject)) {
+    return true;
+  }
+  if (isFile(path.join(repoPath, 'setup.cfg'))) {
+    const setupCfg = readUtf8Safe(path.join(repoPath, 'setup.cfg'));
+    if (/\[tool:pytest\]/i.test(setupCfg)) {
+      return true;
+    }
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && /^requirements.*\.txt$/i.test(entry.name)) {
+      if (textMentionsPytest(readUtf8Safe(path.join(repoPath, entry.name)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasExplicitPytestConfigAtCommit(
+  repoPath: string,
+  baseSha: string,
+  files: readonly string[],
+  fileSet: ReadonlySet<string>,
+  pyproject: string,
+): boolean {
+  if (
+    fileSet.has('pytest.ini') ||
+    fileSet.has('.pytest.ini') ||
+    files.some((f) => f === 'conftest.py' || f.endsWith('/conftest.py'))
+  ) {
+    return true;
+  }
+  if (/\[tool\.pytest\b/i.test(pyproject) || textMentionsPytest(pyproject)) {
+    return true;
+  }
+  if (fileSet.has('setup.cfg')) {
+    const setupCfg = readGitFileAtCommit(repoPath, baseSha, 'setup.cfg') ?? '';
+    if (/\[tool:pytest\]/i.test(setupCfg)) {
+      return true;
+    }
+  }
+  for (const relPath of files) {
+    if (/^requirements[^/]*\.txt$/i.test(relPath)) {
+      const content = readGitFileAtCommit(repoPath, baseSha, relPath) ?? '';
+      if (textMentionsPytest(content)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface DetectRepoStackOptions {
   /**
    * Optional planned `touches_paths` hint used ONLY when `repoPath` is an empty Git repository
@@ -177,7 +255,13 @@ export function detectRepoStack(
       isFile(path.join(repoPath, 'ruff.toml')) ||
       isFile(path.join(repoPath, '.ruff.toml')) ||
       /\[tool\.ruff\b/i.test(pyproject);
-    const pytestReady = options?.pytestAvailable ?? isPytestAvailable();
+    const hasPytestEvidence = hasExplicitPytestConfigInDir(
+      repoPath,
+      entries,
+      pyproject,
+      testsDirName,
+    );
+    const pytestReady = hasPytestEvidence && (options?.pytestAvailable ?? isPytestAvailable());
 
     return {
       kind: 'python',
@@ -194,12 +278,11 @@ export function detectRepoStack(
   if (entries.length === 0) {
     const hints = options?.touchesPathsHint ?? [];
     if (hints.some((p) => /\.py$/i.test(p))) {
-      const pytestReady = options?.pytestAvailable ?? isPytestAvailable();
       return {
         kind: 'python',
         directoryExists: true,
         isEmptyRepo: true,
-        pythonTestRunner: pytestReady ? 'pytest' : 'unittest',
+        pythonTestRunner: 'unittest',
       };
     }
     if (hints.some((p) => /\.go$/i.test(p))) {
@@ -339,7 +422,14 @@ export function detectRepoStackAtCommit(
       fileSet.has('mypy.ini') || fileSet.has('.mypy.ini') || /\[tool\.mypy\b/i.test(pyproject);
     const hasPythonLint =
       fileSet.has('ruff.toml') || fileSet.has('.ruff.toml') || /\[tool\.ruff\b/i.test(pyproject);
-    const pytestReady = options?.pytestAvailable ?? isPytestAvailable();
+    const hasPytestEvidence = hasExplicitPytestConfigAtCommit(
+      repoPath,
+      baseSha,
+      files,
+      fileSet,
+      pyproject,
+    );
+    const pytestReady = hasPytestEvidence && (options?.pytestAvailable ?? isPytestAvailable());
 
     return {
       kind: 'python',
@@ -355,12 +445,11 @@ export function detectRepoStackAtCommit(
   if (files.length === 0) {
     const hints = options?.touchesPathsHint ?? [];
     if (hints.some((p) => /\.py$/i.test(p))) {
-      const pytestReady = options?.pytestAvailable ?? isPytestAvailable();
       return {
         kind: 'python',
         directoryExists: true,
         isEmptyRepo: true,
-        pythonTestRunner: pytestReady ? 'pytest' : 'unittest',
+        pythonTestRunner: 'unittest',
       };
     }
     if (hints.some((p) => /\.go$/i.test(p))) {
