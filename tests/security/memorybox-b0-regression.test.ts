@@ -904,14 +904,24 @@ describe('Memory Box Bloco Zero — Permanent Adversarial Regression Suite (Find
         codeIndex: env.codeIndex,
         now: () => new Date('2026-12-24T12:00:00.000Z'),
       });
-      const compiled = engine.compile(
-        makeSession(),
-        makeCompileRequest('repo_b0', env.baseSha, { token_budget: 4000 }),
+      // Interactive MCP discovery (memory_get available) keeps compact cards <= 45 tokens/card
+      const compiledInteractive = engine.compile(
+        makeSession({ client_kind: 'claude-code' }),
+        makeCompileRequest('repo_b0', env.baseSha, {
+          execution: {
+            run_id: 'run_b0_f7_interactive',
+            attempt_id: 'att_1',
+            execution_id: 'exec_1',
+            role: 'interactive',
+            provider: 'claude-code',
+          },
+          token_budget: 4000,
+        }),
       );
-      expect(compiled.ok).toBe(true);
-      if (!compiled.ok) return;
+      expect(compiledInteractive.ok).toBe(true);
+      if (!compiledInteractive.ok) return;
 
-      const cardLines = compiled.value.briefing
+      const cardLines = compiledInteractive.value.briefing
         .split('\n')
         .filter((line) => /^- \[[0-9A-HJKMNP-TV-Z]{26}\] /.test(line));
       expect(cardLines).toHaveLength(15);
@@ -920,9 +930,25 @@ describe('Memory Box Bloco Zero — Permanent Adversarial Regression Suite (Find
       const meanTokens = tokenCounts.reduce((a, b) => a + b, 0) / tokenCounts.length;
       expect(meanTokens).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
       expect(Math.max(...tokenCounts)).toBeLessThanOrEqual(COMPACT_CARD_MAX_TOKENS);
-      expect(compiled.value.briefing).not.toContain('usr_audit_author_');
-      expect(compiled.value.briefing).not.toContain('pr:audit_ref_');
-      expect(compiled.value.briefing).not.toContain('sess_audit_');
+      expect(compiledInteractive.value.briefing).not.toContain('usr_audit_author_');
+      expect(compiledInteractive.value.briefing).not.toContain('pr:audit_ref_');
+      expect(compiledInteractive.value.briefing).not.toContain('sess_audit_');
+
+      // Autonomous execution (maker, no memory_get) preserves full normative summary without
+      // destructive mid-sentence truncation while still stripping verbose provenance
+      const compiledAutonomous = engine.compile(
+        makeSession(),
+        makeCompileRequest('repo_b0', env.baseSha, { token_budget: 4000 }),
+      );
+      expect(compiledAutonomous.ok).toBe(true);
+      if (!compiledAutonomous.ok) return;
+      expect(compiledAutonomous.value.fact_ids).toHaveLength(15);
+      expect(compiledAutonomous.value.briefing).toContain('auditoria completa caso 0');
+      expect(compiledAutonomous.value.briefing).not.toContain('usr_audit_author_');
+      expect(compiledAutonomous.value.briefing).not.toContain('pr:audit_ref_');
+      expect(compiledAutonomous.value.briefing).not.toContain('sess_audit_');
+      expect(compiledAutonomous.value.briefing).not.toContain('## Steering');
+      expect(compiledAutonomous.value.briefing).not.toContain('- Objective:');
 
       // Full provenance remains intact in SQLite & MemoryReceipt audit trail
       const router = new ToolRouter({

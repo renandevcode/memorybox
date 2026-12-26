@@ -33,7 +33,7 @@ import {
 } from '@memorybox/storage-local';
 import { assertHasCapability, assertProjectAllowed } from '../auth/session.js';
 import type { SessionRecord } from '../auth/token-store.js';
-import { formatCompactBriefingCard } from '../context-compiler.js';
+import { formatAutonomousBriefingCard, formatCompactBriefingCard } from '../context-compiler.js';
 import { DaemonError } from '../errors.js';
 import { estimateMarkdownTokens, truncateText } from '../token-budget.js';
 
@@ -564,18 +564,7 @@ export class ContextCompileEngine {
       isChecker
         ? `# Exogenous Verification Briefing (role=checker)`
         : `# Surgical Context Briefing (role=${role})`,
-      `- Objective: ${request.objective}`,
     ];
-    if (request.acceptance_criteria.length > 0) {
-      headerLines.push(
-        `- Acceptance Criteria:\n${request.acceptance_criteria.map((c) => `  - ${c}`).join('\n')}`,
-      );
-    }
-    if (moduleResolution.modules.length > 0) {
-      headerLines.push(
-        `- Modules: ${moduleResolution.modules.join(', ')} (anchors: ${moduleResolution.anchors.slice(0, 6).join(', ')})`,
-      );
-    }
     sections.push(headerLines.join('\n'));
 
     // Priority 1: Active WorkCheckpoint (excluded for checker)
@@ -594,19 +583,65 @@ export class ContextCompileEngine {
       }
     }
 
-    // Priority 2: Mandatory Policies & Anchored Decisions (lean <= 45 token cards)
+    // Priority 2: Mandatory Policies & Anchored Decisions
+    // - Interactive discovery (MCP, memory_get available): lean <= 45 token compact cards.
+    // - Autonomous execution (maker/checker, no memory_get): render full summary without
+    //   destructive mid-sentence truncation whenever token_budget has headroom; fail-closed
+    //   on mandatory policies that do not fit, and emit explicit BRIEFING_CARD_TRUNCATED
+    //   warning if a non-policy decision must be truncated to fit remaining budget.
     if (mandatoryItems.length > 0) {
       const lines: string[] = ['## Binding Decisions & Policies'];
       for (const entry of mandatoryItems) {
-        const line = formatMemoryItemLine(entry.item);
-        const candidateSection = [...lines, line].join('\n');
-        if (currentTokens(candidateSection) <= tokenBudget) {
-          lines.push(line);
-          includedFactIds.push(entry.item.id);
-        } else {
-          budgetTrimmed = true;
-          break;
+        if (isInteractive) {
+          const line = formatMemoryItemLine(entry.item);
+          const candidateSection = [...lines, line].join('\n');
+          if (currentTokens(candidateSection) <= tokenBudget) {
+            lines.push(line);
+            includedFactIds.push(entry.item.id);
+          } else {
+            budgetTrimmed = true;
+            break;
+          }
+          continue;
         }
+
+        const fullCard = formatAutonomousBriefingCard(entry.item);
+        const fullCandidate = [...lines, fullCard.line].join('\n');
+        if (currentTokens(fullCandidate) <= tokenBudget) {
+          lines.push(fullCard.line);
+          includedFactIds.push(entry.item.id);
+          continue;
+        }
+
+        // Never silently truncate an applicable mandatory policy (`authority === 'policy'`).
+        // Leaving it excluded triggers MANDATORY_POLICY_MISSING + fail-closed zeroed payload.
+        if (effectiveAuthority(entry.item) === 'policy') {
+          budgetTrimmed = true;
+          continue;
+        }
+
+        // Non-policy binding decision: attempt bounded truncation only with explicit warning.
+        const usedTokens = currentTokens([...lines, ''].join('\n'));
+        const remainingTokens = tokenBudget - usedTokens;
+        const remainingMaxBytes = Math.floor(remainingTokens * 3.5) - 4;
+        if (remainingMaxBytes >= 64) {
+          const truncatedCard = formatAutonomousBriefingCard(entry.item, {
+            maxBytes: remainingMaxBytes,
+          });
+          if (currentTokens([...lines, truncatedCard.line].join('\n')) <= tokenBudget) {
+            lines.push(truncatedCard.line);
+            includedFactIds.push(entry.item.id);
+            budgetTrimmed = true;
+            if (truncatedCard.truncated) {
+              warnings.push(
+                `BRIEFING_CARD_TRUNCATED: Binding decision ${entry.item.id} was truncated to fit token_budget=${String(tokenBudget)}; increase token_budget for full summary.`,
+              );
+            }
+            continue;
+          }
+        }
+        budgetTrimmed = true;
+        break;
       }
       if (lines.length > 1) {
         sections.push(lines.join('\n'));
@@ -728,15 +763,6 @@ export class ContextCompileEngine {
         if (failLines.length > 1) {
           sections.push(failLines.join('\n'));
         }
-      }
-
-      // Priority 6: Steering Instruction
-      const steering =
-        '## Steering\nUse the provided symbols, real code snippets, and expansion pointers above before scanning the repository. Verify changes with the deterministic gate commands.';
-      if (currentTokens(steering) <= tokenBudget) {
-        sections.push(steering);
-      } else {
-        budgetTrimmed = true;
       }
     }
 

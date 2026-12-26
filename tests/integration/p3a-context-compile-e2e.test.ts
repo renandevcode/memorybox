@@ -357,12 +357,13 @@ describe('P3A E2E: OrchestratorRunner (PREPARING & REVIEWING) <-> MemoryBoxDaemo
       expect(finalRun1.snapshot_id).toMatch(/^snap_/);
       expect(finalRun1.briefing_hash).toMatch(/^sha256:/);
 
-      // Maker received surgical briefing with code.db snippet, policy, WorkCheckpoint, steering, NO personal canary
+      // Maker received surgical briefing with code.db snippet, full policy, WorkCheckpoint, zero redundant boilerplate, NO personal canary
       expect(capturedMakerBriefing).toBeDefined();
       expect(capturedMakerBriefing).toContain('BRL Half-Even Rounding Policy');
       expect(capturedMakerBriefing).toContain('computeInvoiceTotal');
       expect(capturedMakerBriefing).toContain('MAKER_CHECKPOINT_PROSE_ONLY_FOR_MAKER');
-      expect(capturedMakerBriefing).toContain('## Steering');
+      expect(capturedMakerBriefing).not.toContain('## Steering');
+      expect(capturedMakerBriefing).not.toContain('(anchors:');
       expect(capturedMakerBriefing).not.toContain('PERSONAL_CANARY_MUST_NOT_LEAK');
 
       // Checker received isolated briefing: policy YES, Maker prose/WorkCheckpoint/personal NO

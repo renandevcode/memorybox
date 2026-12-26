@@ -69,6 +69,11 @@ export type CompactCardSource = Pick<MemoryItem, 'id' | 'title' | 'summary'> & {
   readonly related_paths?: readonly string[];
 };
 
+export interface AutonomousBriefingCardResult {
+  readonly line: string;
+  readonly truncated: boolean;
+}
+
 function truncateUtf8Bytes(raw: string, maxBytes: number): string {
   const normalized = raw.replace(/\s+/g, ' ').trim();
   if (maxBytes <= 0 || normalized.length === 0) {
@@ -155,6 +160,61 @@ export function formatCompactBriefingCard(item: CompactCardSource): string {
     return `${prefix}${compactTitle}${anchorSuffix}`;
   }
   return `${prefix}${compactTitle}${separator}${compactSummary}${anchorSuffix}`;
+}
+
+/**
+ * Formats a `Binding Decisions & Policies` card for autonomous execution briefings
+ * (`role !== 'interactive'`), where the executor inside `bwrap` cannot call `memory_get`.
+ *
+ * Renders the full redacted `title` and `summary` without destructive mid-sentence truncation
+ * whenever `maxBytes` is omitted or has headroom, while stripping verbose provenance
+ * (`author_id`, `source_ref`, `session_id`, `valid_from`, `body_md`).
+ *
+ * When `maxBytes` is tighter than the full line, clamps deterministically and returns
+ * `truncated: true` so the caller can emit an explicit warning/flag.
+ */
+export function formatAutonomousBriefingCard(
+  item: CompactCardSource,
+  options: { readonly maxBytes?: number } = {},
+): AutonomousBriefingCardResult {
+  const safeTitle = redactText(item.title).redacted.replace(/\s+/g, ' ').trim();
+  const safeSummary = redactText(item.summary).redacted.replace(/\s+/g, ' ').trim();
+  const shortAnchor = formatShortAnchor(item);
+
+  const prefix = `- [${item.id}] `;
+  const separator = ' — ';
+  const anchorSuffix = shortAnchor !== null ? ` (${shortAnchor})` : '';
+
+  const fullLine =
+    safeSummary.length === 0
+      ? `${prefix}${safeTitle}${anchorSuffix}`
+      : `${prefix}${safeTitle}${separator}${safeSummary}${anchorSuffix}`;
+
+  const maxBytes = options.maxBytes;
+  if (maxBytes === undefined || Buffer.byteLength(fullLine, 'utf8') <= maxBytes) {
+    return { line: fullLine, truncated: false };
+  }
+
+  const fixedBytes =
+    Buffer.byteLength(prefix, 'utf8') +
+    (safeSummary.length === 0 ? 0 : Buffer.byteLength(separator, 'utf8')) +
+    Buffer.byteLength(anchorSuffix, 'utf8');
+  const contentBudget = Math.max(24, maxBytes - fixedBytes);
+  const titleBytes = Buffer.byteLength(safeTitle, 'utf8');
+  const maxTitleBytes = Math.min(titleBytes, Math.max(32, Math.floor(contentBudget * 0.4)));
+  const clampedTitle = truncateUtf8Bytes(safeTitle, maxTitleBytes);
+  const remainingSummaryBytes = Math.max(
+    12,
+    contentBudget - Buffer.byteLength(clampedTitle, 'utf8'),
+  );
+  const clampedSummary = truncateUtf8Bytes(safeSummary, remainingSummaryBytes);
+
+  const clampedLine =
+    clampedSummary.length === 0
+      ? `${prefix}${clampedTitle}${anchorSuffix}`
+      : `${prefix}${clampedTitle}${separator}${clampedSummary}${anchorSuffix}`;
+
+  return { line: clampedLine, truncated: clampedLine !== fullLine };
 }
 
 /**

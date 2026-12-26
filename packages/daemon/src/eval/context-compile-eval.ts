@@ -26,6 +26,7 @@ export const CONTEXT_COMPILE_EVAL_STRATA = [
   'clean_abstention',
   'anchored_decision',
   'noise_isolation',
+  'no_destructive_truncation',
 ] as const;
 export const ContextCompileEvalStratumSchema = z.enum(CONTEXT_COMPILE_EVAL_STRATA);
 export type ContextCompileEvalStratum = z.infer<typeof ContextCompileEvalStratumSchema>;
@@ -48,6 +49,7 @@ export const ContextCompileEvalCaseSchema = z
   .object({
     id: z.string().min(1),
     stratum: ContextCompileEvalStratumSchema,
+    role: z.enum(['maker', 'checker', 'interactive']).default('maker'),
     title: z.string().min(1),
     touches_paths: z.array(z.string().min(1)),
     objective: z.string().min(1),
@@ -64,6 +66,9 @@ export const ContextCompileEvalCaseSchema = z
         forbidden_keys: z.array(z.string().min(1)).default([]),
         expected_first_key: z.string().min(1).optional(),
         max_avg_card_tokens: z.number().positive().optional(),
+        max_briefing_tokens: z.number().positive().optional(),
+        forbid_card_truncation: z.boolean().default(false),
+        required_substrings: z.array(z.string().min(1)).default([]),
         forbidden_substrings: z.array(z.string().min(1)).default([]),
       })
       .strict(),
@@ -241,6 +246,7 @@ export async function runContextCompileEval(
   const results: ContextCompileEvalCaseResult[] = [];
   const durations: number[] = [];
   const allCardTokens: number[] = [];
+  const interactiveCardTokens: number[] = [];
 
   for (const testCase of dataset.cases) {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-eval-cc-'));
@@ -331,7 +337,7 @@ export async function runContextCompileEval(
 
       const session: SessionRecord = {
         token_id: generateUlid(),
-        client_kind: 'orchestrator',
+        client_kind: testCase.role === 'interactive' ? 'claude-code' : 'orchestrator',
         user_id: 'eval-runner',
         allowed_scopes: ['personal', 'project', 'org'],
         capabilities: ['context:compile'],
@@ -345,7 +351,7 @@ export async function runContextCompileEval(
       const compiled = engine.compile(session, {
         schema_version: 1,
         principal: {
-          principal_type: 'orchestrator',
+          principal_type: testCase.role === 'interactive' ? 'agent' : 'orchestrator',
           principal_id: 'eval-runner',
           workspace_id: 'local',
         },
@@ -356,7 +362,7 @@ export async function runContextCompileEval(
           run_id: `run_${testCase.id}`,
           attempt_id: 'att_1',
           execution_id: 'exec_1',
-          role: 'maker',
+          role: testCase.role,
           provider: 'claude-code',
         },
         work_item: {
@@ -422,6 +428,14 @@ export async function runContextCompileEval(
               `briefing exceeded token_budget (${String(briefingTokens)} > ${String(testCase.token_budget)})`,
             );
           }
+          if (
+            testCase.expect.max_briefing_tokens !== undefined &&
+            briefingTokens > testCase.expect.max_briefing_tokens
+          ) {
+            failures.push(
+              `briefing tokens (${String(briefingTokens)}) exceeded max_briefing_tokens (${String(testCase.expect.max_briefing_tokens)})`,
+            );
+          }
         }
 
         for (const reqKey of testCase.expect.required_keys) {
@@ -447,6 +461,12 @@ export async function runContextCompileEval(
           }
         }
 
+        for (const required of testCase.expect.required_substrings) {
+          if (!res.briefing.includes(required)) {
+            failures.push(`required normative substring "${required}" missing from briefing`);
+          }
+        }
+
         for (const forbidden of testCase.expect.forbidden_substrings) {
           if (res.briefing.includes(forbidden)) {
             failures.push(`forbidden substring "${forbidden}" found in briefing`);
@@ -457,12 +477,27 @@ export async function runContextCompileEval(
           .split('\n')
           .filter((line) => /^- \[[0-9A-HJKMNP-TV-Z]{26}\] /.test(line));
         caseCardCount = cardLines.length;
+        if (testCase.expect.forbid_card_truncation) {
+          for (const line of cardLines) {
+            if (line.includes('…')) {
+              failures.push(`destructive ellipsis truncation found in card line: ${line}`);
+            }
+          }
+          if (res.warnings.some((w) => w.includes('BRIEFING_CARD_TRUNCATED'))) {
+            failures.push('unexpected BRIEFING_CARD_TRUNCATED warning while budget had headroom');
+          }
+        }
         if (cardLines.length > 0) {
           const counts = cardLines.map((line) => estimateMarkdownTokens(line));
           allCardTokens.push(...counts);
+          if (testCase.role === 'interactive') {
+            interactiveCardTokens.push(...counts);
+          }
           caseAvgTokens = round2(counts.reduce((acc, v) => acc + v, 0) / counts.length);
-          const cap = testCase.expect.max_avg_card_tokens ?? COMPACT_CARD_MAX_TOKENS;
-          if (caseAvgTokens > cap) {
+          const cap =
+            testCase.expect.max_avg_card_tokens ??
+            (testCase.role === 'interactive' ? COMPACT_CARD_MAX_TOKENS : undefined);
+          if (cap !== undefined && caseAvgTokens > cap) {
             failures.push(
               `average card tokens (${String(caseAvgTokens)}) exceeded cap (${String(cap)})`,
             );
@@ -509,6 +544,10 @@ export async function runContextCompileEval(
       ? 0
       : round2(allCardTokens.reduce((acc, v) => acc + v, 0) / allCardTokens.length);
   const maxCardTokens = allCardTokens.length === 0 ? 0 : Math.max(...allCardTokens);
+  const interactiveAvgCardTokens =
+    interactiveCardTokens.length === 0
+      ? null
+      : round2(interactiveCardTokens.reduce((acc, v) => acc + v, 0) / interactiveCardTokens.length);
 
   const gateFailureReasons: string[] = [];
   if (failed > 0) {
@@ -516,9 +555,9 @@ export async function runContextCompileEval(
       `context.compile eval failed ${String(failed)}/${String(total)} case(s) (0 failures required)`,
     );
   }
-  if (avgCardTokens > COMPACT_CARD_MAX_TOKENS) {
+  if (interactiveAvgCardTokens !== null && interactiveAvgCardTokens > COMPACT_CARD_MAX_TOKENS) {
     gateFailureReasons.push(
-      `Average card tokens (${String(avgCardTokens)}) exceeded ${String(COMPACT_CARD_MAX_TOKENS)}`,
+      `Interactive average card tokens (${String(interactiveAvgCardTokens)}) exceeded ${String(COMPACT_CARD_MAX_TOKENS)}`,
     );
   }
 

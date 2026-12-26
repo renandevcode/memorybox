@@ -174,15 +174,18 @@ describe('Golden 30 Eval Suite & Kill Gate', () => {
     expect(res.ok).toBe(true);
     if (!res.ok) throw res.error;
 
-    expect(res.value.total).toBeGreaterThanOrEqual(3);
+    expect(res.value.total).toBeGreaterThanOrEqual(9);
     expect(res.value.failed).toBe(0);
     expect(res.value.gate_passed).toBe(true);
-    expect(res.value.avg_card_tokens).toBeLessThanOrEqual(45);
+    expect(
+      res.value.strata.some((s) => s.stratum === 'no_destructive_truncation' && s.passed >= 2),
+    ).toBe(true);
 
     const formatted = formatContextCompileEvalReportText(res.value, { verbose: true });
     expect(formatted).toContain('clean_abstention');
     expect(formatted).toContain('anchored_decision');
     expect(formatted).toContain('noise_isolation');
+    expect(formatted).toContain('no_destructive_truncation');
     expect(formatted).toContain('PASS');
 
     // Negative check: failing any single compile case fails the Kill Gate

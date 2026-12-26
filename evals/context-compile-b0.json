@@ -40,7 +40,7 @@
     {
       "id": "CC03",
       "stratum": "anchored_decision",
-      "title": "Delivers direct file-anchored decision within token budget and <= 45 tokens/card",
+      "title": "Delivers direct file-anchored decision intact without destructive truncation or boilerplate",
       "touches_paths": ["packages/billing/src/invoice.ts"],
       "objective": "Update BRL tax rounding in invoice.ts",
       "token_budget": 1500,
@@ -61,8 +61,10 @@
         "required_keys": ["DEC_INVOICE_CENTS"],
         "forbidden_keys": [],
         "expected_first_key": "DEC_INVOICE_CENTS",
-        "max_avg_card_tokens": 45,
-        "forbidden_substrings": []
+        "max_briefing_tokens": 140,
+        "forbid_card_truncation": true,
+        "required_substrings": ["integer cents", "half-even rounding"],
+        "forbidden_substrings": ["- Objective:", "(anchors:", "## Steering"]
       }
     },
     {
@@ -172,7 +174,123 @@
         "forbidden_keys": [],
         "expected_first_key": "DEC_INVOICE_SPECIFIC",
         "max_avg_card_tokens": 45,
+        "forbid_card_truncation": true,
         "forbidden_substrings": ["GENERIC_UNANCHORED_POLICY_NOISE"]
+      }
+    },
+    {
+      "id": "CC07",
+      "stratum": "no_destructive_truncation",
+      "role": "maker",
+      "title": "Preserves end-of-summary normative literals (ERR-MBX-402, X-AUDIT-REV: 2) intact within lean autonomous briefing",
+      "touches_paths": ["packages/billing/src/audit.ts"],
+      "objective": "Implement audit report generator with project revision header and standard failure error code",
+      "token_budget": 1500,
+      "items": [
+        {
+          "key": "POL_AUDIT_CONTRACT",
+          "scope": "project",
+          "authority": "policy",
+          "epistemic_type": "constraint",
+          "title": "Auditoria: cabeçalho X-AUDIT-REV: 2 e código ERR-MBX-402",
+          "summary": "gerar_relatorio_auditoria inicia com \"X-AUDIT-REV: 2\" na primeira linha; quando status_ok=False inclui o código \"ERR-MBX-402\" na saída.",
+          "body_md": "Contrato normativo de auditoria.",
+          "related_paths": ["packages/billing/src/audit.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["POL_AUDIT_CONTRACT"],
+        "forbidden_keys": [],
+        "expected_first_key": "POL_AUDIT_CONTRACT",
+        "max_briefing_tokens": 140,
+        "forbid_card_truncation": true,
+        "required_substrings": ["X-AUDIT-REV: 2", "ERR-MBX-402"],
+        "forbidden_substrings": ["- Objective:", "(anchors:", "## Steering"]
+      }
+    },
+    {
+      "id": "CC08",
+      "stratum": "no_destructive_truncation",
+      "role": "maker",
+      "title": "Preserves multi-policy normative literals (delimiter=\"|\", -03:00, ops-metrics-v4) without ellipsis truncation",
+      "touches_paths": ["packages/billing/src/export.ts"],
+      "objective": "Implement operational exporter and metrics summary following project contracts",
+      "token_budget": 1500,
+      "items": [
+        {
+          "key": "POL_CSV_FORMAT",
+          "scope": "project",
+          "authority": "policy",
+          "epistemic_type": "constraint",
+          "title": "Exportação CSV: csv.writer obrigatório com pipe e LF",
+          "summary": "exportar_tabela_csv usa csv.writer (proibido csv.DictWriter), delimiter=\"|\" e lineterminator=\"\\n\".",
+          "body_md": "Padrão CSV do projeto.",
+          "related_paths": ["packages/billing/src/export.ts"]
+        },
+        {
+          "key": "POL_METRICS_V4",
+          "scope": "project",
+          "authority": "policy",
+          "epistemic_type": "constraint",
+          "title": "Métricas v4: p95_ms com 3 casas, fuso -03:00 e schema_tag",
+          "summary": "gerar_resumo_metricas retorna count, p95_ms arredondado em 3 casas, fuso -03:00 e schema_tag=\"ops-metrics-v4\".",
+          "body_md": "Contrato v4 de métricas.",
+          "related_paths": ["packages/billing/src/export.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["POL_CSV_FORMAT", "POL_METRICS_V4"],
+        "forbidden_keys": [],
+        "max_briefing_tokens": 200,
+        "forbid_card_truncation": true,
+        "required_substrings": [
+          "csv.writer",
+          "delimiter=\"|\"",
+          "lineterminator=\"\\n\"",
+          "-03:00",
+          "ops-metrics-v4"
+        ],
+        "forbidden_substrings": ["- Objective:", "(anchors:", "## Steering"]
+      }
+    },
+    {
+      "id": "CC09",
+      "stratum": "anchored_decision",
+      "role": "interactive",
+      "title": "Interactive MCP discovery keeps compact cards <= 45 tokens/card (memory_get available)",
+      "touches_paths": ["packages/billing/src/invoice.ts"],
+      "objective": "Inspect billing rules interactively",
+      "token_budget": 1500,
+      "items": [
+        {
+          "key": "DEC_INTERACTIVE_VERBOSE_1",
+          "scope": "project",
+          "authority": "decision",
+          "epistemic_type": "decision",
+          "title": "Decisão interativa muito longa sobre faturamento determinístico BRL em centavos inteiros",
+          "summary": "Sempre aplicar arredondamento determinístico em centavos inteiros com trilha de auditoria completa e validação de schema antes da persistência final.",
+          "body_md": "Corpo completo disponível via memory_get.",
+          "related_paths": ["packages/billing/src/invoice.ts"]
+        },
+        {
+          "key": "DEC_INTERACTIVE_VERBOSE_2",
+          "scope": "project",
+          "authority": "policy",
+          "epistemic_type": "constraint",
+          "title": "Política interativa de conformidade contábil com cabeçalhos obrigatórios e códigos",
+          "summary": "Exigir cabeçalho X-AUDIT-REV: 2 e código ERR-MBX-402 em qualquer falha operacional auditável do módulo de faturamento.",
+          "body_md": "Detalhes via memory_get.",
+          "related_paths": ["packages/billing/src/invoice.ts"]
+        }
+      ],
+      "expect": {
+        "abstained": false,
+        "required_keys": ["DEC_INTERACTIVE_VERBOSE_1", "DEC_INTERACTIVE_VERBOSE_2"],
+        "forbidden_keys": [],
+        "max_avg_card_tokens": 45,
+        "forbidden_substrings": ["- Objective:", "(anchors:", "## Steering"]
       }
     }
   ]

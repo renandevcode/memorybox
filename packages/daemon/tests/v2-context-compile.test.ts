@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionRecord } from '../src/auth/token-store.js';
 import {
   COMPACT_CARD_MAX_TOKENS,
+  formatAutonomousBriefingCard,
   formatCompactBriefingCard,
   renderCompactBootstrapBriefing,
 } from '../src/context-compiler.js';
@@ -278,7 +279,8 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       expect(makerRes.value.briefing).toContain('Rounding Policy');
       expect(makerRes.value.briefing).toContain('MAKER_NARRATIVE_SHOULD_NOT_REACH_CHECKER');
       expect(makerRes.value.briefing).toContain('function computeTax');
-      expect(makerRes.value.briefing).toContain('## Steering');
+      expect(makerRes.value.briefing).not.toContain('## Steering');
+      expect(makerRes.value.briefing).not.toContain('(anchors:');
       expect(makerRes.value.briefing).not.toContain('PERSONAL_CANARY_VALUE');
       expect(makerRes.value.briefing).not.toContain('RESTRICTED_CANARY_VALUE');
       expect(makerRes.value.symbols.length).toBeGreaterThan(0);
@@ -572,7 +574,7 @@ describe('context.compile() engine & security invariants (P3A)', () => {
       }
 
       // Mandatory policy above token_budget triggers MANDATORY_POLICY_MISSING + TOKEN_BUDGET_EXCEEDED + zeroed payload + warning
-      const tinyBudget = engine.compile(makeSession(), makeRequest({ token_budget: 80 }));
+      const tinyBudget = engine.compile(makeSession(), makeRequest({ token_budget: 40 }));
       expect(tinyBudget.ok).toBe(true);
       if (tinyBudget.ok) {
         expect(tinyBudget.value.degradation_reasons).toContain('TOKEN_BUDGET_EXCEEDED');
@@ -859,7 +861,7 @@ describe('context.compile() engine & security invariants (P3A)', () => {
     }
   });
 
-  it('B0-B compact cards: averages and caps <= 45 tokens/card with no verbose provenance in briefing while keeping provenance in receipts/storage', async () => {
+  it('B0-B compact cards (interactive MCP discovery): averages and caps <= 45 tokens/card with no verbose provenance while keeping provenance in receipts/storage', async () => {
     const env = setupFixtureEnv();
     try {
       const seededIds: string[] = [];
@@ -892,7 +894,19 @@ describe('context.compile() engine & security invariants (P3A)', () => {
         now: () => new Date('2026-12-21T15:00:00.000Z'),
       });
 
-      const res = engine.compile(makeSession(), makeRequest({ token_budget: 4000 }));
+      const res = engine.compile(
+        makeSession({ client_kind: 'claude-code' }),
+        makeRequest({
+          execution: {
+            run_id: 'run_interactive_compact',
+            attempt_id: 'att_1',
+            execution_id: 'exec_1',
+            role: 'interactive',
+            provider: 'claude-code',
+          },
+          token_budget: 4000,
+        }),
+      );
       expect(res.ok).toBe(true);
       if (!res.ok) return;
 
@@ -964,6 +978,118 @@ describe('context.compile() engine & security invariants (P3A)', () => {
         if (savedReceipt.ok) {
           expect(savedReceipt.value?.id).toBe(boot.receipt_id);
         }
+      }
+    } finally {
+      env.codeIndex.close();
+      env.storage.close();
+    }
+  });
+
+  it('v2.2.8 autonomous briefing: renders full Binding Decisions & Policies without destructive truncation, strips Objective/Modules/Steering boilerplate, and warns explicitly on bounded decision truncation', () => {
+    const env = setupFixtureEnv();
+    try {
+      const auditPolicy = createItem({
+        scope: 'project',
+        authority: 'policy',
+        epistemic_type: 'constraint',
+        title: 'Auditoria: cabeçalho X-AUDIT-REV: 2 e código ERR-MBX-402',
+        summary:
+          'gerar_relatorio_auditoria inicia com "X-AUDIT-REV: 2"; quando status_ok=False inclui o código "ERR-MBX-402".',
+        body_md: 'Corpo detalhado que não deve vazar no briefing.',
+        related_paths: ['packages/billing/src/invoice.ts'],
+        provenance: {
+          author_id: 'usr_hidden_author',
+          source_ref: 'pr:hidden_ref',
+        },
+      });
+      const csvDecision = createItem({
+        scope: 'project',
+        authority: 'decision',
+        epistemic_type: 'decision',
+        title: 'Exportação CSV: csv.writer obrigatório com pipe e LF',
+        summary:
+          'exportar_tabela_csv usa csv.writer (proibido csv.DictWriter), delimiter="|" e lineterminator="\\n".',
+        body_md: 'Corpo detalhado CSV.',
+        related_paths: ['packages/billing/src/invoice.ts'],
+      });
+      expect(env.storage.upsertIndexedItem(auditPolicy).ok).toBe(true);
+      expect(env.storage.upsertIndexedItem(csvDecision).ok).toBe(true);
+
+      const engine = new ContextCompileEngine({
+        storage: env.storage,
+        codeIndex: null,
+        repoPaths: { repo_p3a: env.repoDir },
+        now: () => new Date('2026-12-21T15:00:00.000Z'),
+      });
+
+      const res = engine.compile(
+        makeSession(),
+        makeRequest({
+          objective: 'OBJETIVO_LONGO_QUE_NAO_DEVE_SER_ECOADO_NO_BRIEFING '.repeat(4).trim(),
+          acceptance_criteria: ['CRITERIO_REDUNDANTE_NAO_ECOAR'],
+          token_budget: 1500,
+        }),
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+
+      // 1. Full normative literals survive intact with zero destructive ellipsis truncation
+      expect(res.value.fact_ids).toContain(auditPolicy.id);
+      expect(res.value.fact_ids).toContain(csvDecision.id);
+      expect(res.value.briefing).toContain('X-AUDIT-REV: 2');
+      expect(res.value.briefing).toContain('ERR-MBX-402');
+      expect(res.value.briefing).toContain('delimiter="|"');
+      expect(res.value.briefing).toContain('lineterminator="\\n"');
+      expect(res.value.briefing).not.toContain('…');
+      expect(res.value.briefing).not.toContain('usr_hidden_author');
+      expect(res.value.briefing).not.toContain('pr:hidden_ref');
+
+      // 2. Redundant Objective / Acceptance Criteria / Modules / Steering boilerplate stripped (~80-150 tokens total)
+      expect(res.value.briefing).not.toContain('OBJETIVO_LONGO_QUE_NAO_DEVE_SER_ECOADO');
+      expect(res.value.briefing).not.toContain('CRITERIO_REDUNDANTE_NAO_ECOAR');
+      expect(res.value.briefing).not.toContain('- Objective:');
+      expect(res.value.briefing).not.toContain('(anchors:');
+      expect(res.value.briefing).not.toContain('## Steering');
+      const totalTokens = estimateMarkdownTokens(res.value.briefing);
+      expect(totalTokens).toBeGreaterThanOrEqual(80);
+      expect(totalTokens).toBeLessThanOrEqual(160);
+
+      // 3. Direct helper formatAutonomousBriefingCard reports truncated=false when untruncated and truncated=true when clamped
+      const untruncated = formatAutonomousBriefingCard(auditPolicy);
+      expect(untruncated.truncated).toBe(false);
+      expect(untruncated.line).toContain('ERR-MBX-402');
+      const clamped = formatAutonomousBriefingCard(auditPolicy, { maxBytes: 110 });
+      expect(clamped.truncated).toBe(true);
+      expect(clamped.line).toContain('…');
+
+      // 4. Non-policy binding decision forced to truncate under tight budget emits explicit BRIEFING_CARD_TRUNCATED warning
+      const tightDecisionBudget =
+        estimateMarkdownTokens(
+          `# Surgical Context Briefing (role=maker)\n\n## Binding Decisions & Policies\n${untruncated.line}`,
+        ) + 36;
+      const tightRes = engine.compile(
+        makeSession(),
+        makeRequest({ token_budget: tightDecisionBudget }),
+      );
+      expect(tightRes.ok).toBe(true);
+      if (tightRes.ok) {
+        expect(tightRes.value.degradation_reasons).toContain('TOKEN_BUDGET_EXCEEDED');
+        expect(tightRes.value.degradation_reasons).not.toContain('MANDATORY_POLICY_MISSING');
+        expect(tightRes.value.fact_ids).toContain(auditPolicy.id);
+        expect(tightRes.value.fact_ids).toContain(csvDecision.id);
+        expect(tightRes.value.warnings.some((w) => w.includes('BRIEFING_CARD_TRUNCATED'))).toBe(
+          true,
+        );
+      }
+
+      // 5. Mandatory policy (`authority: 'policy'`) that cannot fit untruncated NEVER truncates silently — fails closed
+      const tooTightForPolicy = engine.compile(makeSession(), makeRequest({ token_budget: 55 }));
+      expect(tooTightForPolicy.ok).toBe(true);
+      if (tooTightForPolicy.ok) {
+        expect(tooTightForPolicy.value.degradation_reasons).toContain('MANDATORY_POLICY_MISSING');
+        expect(tooTightForPolicy.value.degradation_reasons).toContain('TOKEN_BUDGET_EXCEEDED');
+        expect(tooTightForPolicy.value.briefing).toBe('');
+        expect(tooTightForPolicy.value.fact_ids).toEqual([]);
       }
     } finally {
       env.codeIndex.close();
