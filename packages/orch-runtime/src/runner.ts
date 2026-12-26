@@ -2635,6 +2635,15 @@ export class OrchestratorRunner {
         countedAgainstRepair: false,
       });
       this.repo.releaseLease(runId, fencingToken);
+      const concernsFeedback =
+        decision.reason === 'CHECKER_UNAVAILABLE'
+          ? null
+          : redactText(
+              [
+                `Checker (${checkerInvocation.provider}) CONCERNS on Level ${String(taskEffectiveRiskLevel)} task: ${checkerResult.summary}`,
+                ...checkerResult.concerns.map((concern) => `- ${concern}`),
+              ].join('\n'),
+            ).redacted;
       return this.repo.transitionTaskRun({
         runId,
         toState: 'BLOCKED_ON_HUMAN',
@@ -2650,6 +2659,8 @@ export class OrchestratorRunner {
         },
         updates: {
           blocked_reason: redactText(decision.detail).redacted,
+          last_diff_hash: gateResult.diffHash,
+          ...(concernsFeedback !== null ? { last_gate_feedback: concernsFeedback } : {}),
         },
       });
     }

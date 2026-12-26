@@ -482,4 +482,162 @@ describe('checker_mode: exogenous vs opt-in same_provider_clean_session', () => 
       handle.close();
     }
   });
+
+  it('populates redacted last_gate_feedback on HOLD_FOR_HUMAN (Level 3 CONCERNS) and delivers Checker concerns to Maker on resume (v2.2.13)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-concerns-feedback-'));
+    tempDirs.push(dir);
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home, { recursive: true });
+    const { repoPath, baseSha } = await initTempRepo(dir);
+
+    const basePlan = makePlan(repoPath, baseSha, 'plan-concerns-resume', 'exogenous');
+    const level3Plan: PlanSpec = {
+      ...basePlan,
+      authorized_effects: ['modify_protected_test'],
+      tasks: basePlan.tasks.map((t) => ({
+        ...t,
+        authorized_effects: ['modify_protected_test'],
+      })),
+    };
+    const lint = lintPlanSpec(level3Plan);
+    expect(lint.valid).toBe(true);
+    expect(lint.task_risks[0]?.effective_risk_level).toBe(3);
+
+    const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+      const run = imported.runs[0]!;
+
+      const observedFeedbacks: Array<string | null> = [];
+      const baseMaker = makeFakeMaker('agy');
+      const makerWithCapture: MakerExecutor = {
+        ...baseMaker,
+        async execute(ctx) {
+          observedFeedbacks.push(ctx.previousGateFeedback);
+          const content =
+            observedFeedbacks.length === 1
+              ? 'export const value = 2;\n'
+              : 'export const value = 3;\n';
+          await fs.writeFile(path.join(ctx.worktreePath, 'src', 'app.ts'), content, 'utf8');
+          return {
+            outcome: 'COMPLETED',
+            provider: 'agy',
+            model: baseMaker.modelIdentity.model_id,
+            billingMode: 'subscription',
+            exitCode: 0,
+            signal: null,
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0,
+            durationMs: 10,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: `maker attempt ${observedFeedbacks.length}`,
+          };
+        },
+      };
+
+      const secretLeakedInConcern = 'ghp_1234567890abcdef1234567890abcdef1234';
+      let reviewCount = 0;
+      const baseChecker = makeFakeChecker('claude-code');
+      const checker: CheckerExecutor = {
+        ...baseChecker,
+        async review() {
+          reviewCount += 1;
+          if (reviewCount === 1) {
+            return {
+              outcome: 'COMPLETED',
+              provider: 'claude-code',
+              model: baseChecker.modelIdentity.model_id,
+              billingMode: 'subscription',
+              exitCode: 0,
+              signal: null,
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0,
+              durationMs: 10,
+              stdoutPath: null,
+              stderrPath: null,
+              summary: 'Level 3 concerns found',
+              result: {
+                verdict: 'CONCERNS',
+                scope_compliant: true,
+                summary: 'Use explicit IsoUtcDatetimeSchema for since field',
+                evidence: [],
+                concerns: [
+                  `since field must use IsoUtcDatetimeSchema (never leak ${secretLeakedInConcern})`,
+                  'explicitly redact structured fields before returning',
+                ],
+              },
+            };
+          }
+          return {
+            outcome: 'COMPLETED',
+            provider: 'claude-code',
+            model: baseChecker.modelIdentity.model_id,
+            billingMode: 'subscription',
+            exitCode: 0,
+            signal: null,
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0,
+            durationMs: 10,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: 'Concerns addressed',
+            result: {
+              verdict: 'APPROVED',
+              scope_compliant: true,
+              summary: 'All concerns addressed cleanly',
+              evidence: [],
+              concerns: [],
+            },
+          };
+        },
+      };
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: home,
+        maker: makerWithCapture,
+        makers: [makerWithCapture],
+        checkerPool: { version: 1, checkers: [checker] },
+      });
+
+      // 1st run: Level 3 CONCERNS -> pauses in BLOCKED_ON_HUMAN with redacted last_gate_feedback
+      await runner.runAll({ planId: lint.plan!.plan_id });
+      const pausedRun = repo.getTaskRun(run.run_id)!;
+      expect(pausedRun.state).toBe('BLOCKED_ON_HUMAN');
+      expect(pausedRun.last_gate_feedback).toContain(
+        'Checker (claude-code) CONCERNS on Level 3 task',
+      );
+      expect(pausedRun.last_gate_feedback).toContain('since field must use IsoUtcDatetimeSchema');
+      expect(pausedRun.last_gate_feedback).toContain(
+        'explicitly redact structured fields before returning',
+      );
+      expect(pausedRun.last_gate_feedback).not.toContain(secretLeakedInConcern);
+
+      // Simulate Telegram/MCP resume (clears blocked_reason, preserves last_gate_feedback)
+      repo.transitionTaskRun({
+        runId: run.run_id,
+        toState: 'RETRY_QUEUED',
+        eventType: 'run.resume_requested',
+        eventPayload: { requested_by: 'telegram' },
+        updates: { blocked_reason: null, last_deny_cause: null },
+      });
+
+      // 2nd run: Maker receives the exact redacted Checker CONCERNS and Checker approves
+      await runner.runAll({ planId: lint.plan!.plan_id });
+      expect(observedFeedbacks[0]).toBeNull();
+      expect(observedFeedbacks[1]).toContain('since field must use IsoUtcDatetimeSchema');
+      expect(observedFeedbacks[1]).toContain(
+        'explicitly redact structured fields before returning',
+      );
+      expect(observedFeedbacks[1]).not.toContain(secretLeakedInConcern);
+      expect(repo.getTaskRun(run.run_id)?.state).toBe('APPROVED');
+    } finally {
+      handle.close();
+    }
+  });
 });
