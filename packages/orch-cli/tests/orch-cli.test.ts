@@ -6,7 +6,7 @@ import YAML from 'yaml';
 import type { PlanSpec } from '@memorybox/contracts';
 import { FakeAdapter, FakeCheckerAdapter } from '@memorybox/orch-adapters';
 import { OrchestratorRepository, openOrchestratorDb } from '@memorybox/orch-persistence';
-import { runGit } from '@memorybox/orch-runtime';
+import { probeBwrapAvailability, runGit } from '@memorybox/orch-runtime';
 import type { SendMessageParams, TelegramBotApiClient } from '@memorybox/orch-telegram';
 import { runOrchCli } from '../src/index.js';
 import { loadDaemonPolicy } from '../src/daemon-policy.js';
@@ -701,4 +701,103 @@ describe('@memorybox/orch-cli', () => {
     expect(sentMessages[0]!.text).toContain('O serviço do Orquestrador parou inesperadamente');
     expect(sentMessages[0]!.text).toContain('orch-daemon.service');
   });
+
+  it('uses bwrap-backed DaemonGateSupervisor by default in orch run even without --policy', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-cli-bwrap-default-'));
+    tempDirs.push(dir);
+    const repoPath = path.join(dir, 'repo');
+    await fs.mkdir(repoPath, { recursive: true });
+    await fs.writeFile(path.join(repoPath, 'app.py'), 'def add(a, b):\n    return a + b\n', 'utf8');
+    await fs.writeFile(
+      path.join(repoPath, 'test_app.py'),
+      'import unittest\nfrom app import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n',
+      'utf8',
+    );
+    await runGit(repoPath, ['init', '-b', 'main']);
+    await runGit(repoPath, ['config', 'user.email', 'cli@memorybox.local']);
+    await runGit(repoPath, ['config', 'user.name', 'CLI']);
+    await runGit(repoPath, ['add', '-A']);
+    await runGit(repoPath, ['commit', '-m', 'seed']);
+    const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    const orchHome = path.join(dir, 'orch-home');
+    const dbPath = path.join(orchHome, 'state.sqlite');
+    const planPath = path.join(dir, 'plan.yaml');
+    const plan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-cli-bwrap-no-policy',
+      version: 1,
+      repo_path: repoPath,
+      base_ref: 'main',
+      base_sha: baseSha,
+      constraints: [],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 't1',
+          title: 'Python command gate without --policy',
+          objective: 'Ensure DaemonGateSupervisor (bwrap) runs command gates by default',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['app.py'],
+          forbidden_paths: [],
+          acceptance: [{ cmd: 'test', required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 0,
+          max_wall_minutes: 2,
+          max_idle_minutes: 1,
+          max_model_calls: 2,
+        },
+      ],
+    };
+    await fs.writeFile(planPath, YAML.stringify(plan), 'utf8');
+
+    const importIo = createBufferIo();
+    expect(
+      await runOrchCli(['import', planPath, '--db', dbPath, '--json'], { io: importIo.io }),
+    ).toBe(0);
+
+    const runIo = createBufferIo();
+    expect(
+      await runOrchCli(['run', '--plan', plan.plan_id, '--db', dbPath, '--json'], {
+        io: runIo.io,
+        makerOverride: new FakeAdapter({
+          handler: () => ({
+            edits: [{ path: 'app.py', content: 'def add(a, b):\n    return a + b + 0\n' }],
+          }),
+        }),
+        checkerOverride: new FakeCheckerAdapter({
+          provider: 'codex',
+          handler: () => ({
+            result: {
+              verdict: 'APPROVED',
+              scope_compliant: true,
+              summary: 'ok',
+              evidence: [],
+              concerns: [],
+            },
+          }),
+        }),
+      }),
+    ).toBe(0);
+
+    const handle = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const run = repo.listTaskRuns(plan.plan_id)[0]!;
+      const testGate = repo.listGateRuns(run.run_id).find((g) => g.gate_id === 'test');
+      expect(testGate).toBeDefined();
+      if (probeBwrapAvailability().available) {
+        // Real host with bwrap: command gate ran inside bwrap and succeeded
+        expect(testGate?.status).toBe('passed');
+        expect(run.state).toBe('APPROVED');
+      } else {
+        // Nested sandbox without userns: proves bwrap WAS invoked (fail-closed, never bare host exec!)
+        expect(testGate?.status).toBe('failed');
+        expect(testGate?.output_redacted).toMatch(/bwrap/i);
+      }
+    } finally {
+      handle.close();
+    }
+  }, 20_000);
 });

@@ -4,6 +4,7 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { redactText } from '@memorybox/redaction';
+import { resolveMemoryBoxContextConfig } from './context-client.js';
 import { resolveDefaultMemoryBoxSocketPath } from './outbox-drainer.js';
 import {
   buildExecutorSandboxCommand,
@@ -38,6 +39,8 @@ export interface RunOrchDoctorOptions {
   readonly bwrapBinary?: string;
   readonly minFreeBytes?: number;
   readonly nowMs?: number;
+  /** Optional environment override for deterministic token presence checks (never logged). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly probeBwrap?: (bwrapBinary?: string) => BwrapProbeResult;
   /** Optional custom command runner for deterministic unit tests. */
   readonly execSyncProbe?: (
@@ -427,6 +430,45 @@ export function checkClaudeOAuthCredentials(
   }
 }
 
+function readEnvFileTokenOverlay(
+  orchestratorHome: string,
+  baseEnv: Readonly<Record<string, string | undefined>>,
+): Readonly<Record<string, string | undefined>> {
+  if (
+    (baseEnv['ORCH_CONTEXT_TOKEN']?.trim().length ?? 0) > 0 ||
+    (baseEnv['MEMORYBOX_TOKEN']?.trim().length ?? 0) > 0
+  ) {
+    return baseEnv;
+  }
+  const envPath = path.join(orchestratorHome, '.env');
+  let raw: string;
+  try {
+    raw = fs.readFileSync(envPath, 'utf8');
+  } catch {
+    return baseEnv;
+  }
+  const overlay: Record<string, string | undefined> = { ...baseEnv };
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (key !== 'ORCH_CONTEXT_TOKEN' && key !== 'MEMORYBOX_TOKEN') continue;
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1).trim();
+    }
+    if (val.length > 0 && (overlay[key]?.trim().length ?? 0) === 0) {
+      overlay[key] = val;
+    }
+  }
+  return overlay;
+}
+
 /**
  * Mandatory host preflight (`orch doctor`, Fase 2.2-A):
  * Runs probes under the same user, effective daemon `PATH`, and real `bwrap` sandbox used by
@@ -647,6 +689,28 @@ export async function runOrchDoctor(options: RunOrchDoctorOptions = {}): Promise
             'Inicie o daemon do Memory Box (`memorybox daemon start`) para enriquecimento de contexto via UDS (fallback offline continua ativo).',
         },
   );
+
+  // 6b. Memory Box integration token check when daemon.sock is reachable
+  if (sockRes.reachable) {
+    const effectiveEnv = readEnvFileTokenOverlay(orchestratorHome, options.env ?? process.env);
+    const contextCfg = resolveMemoryBoxContextConfig(effectiveEnv);
+    checks.push(
+      contextCfg.token !== undefined
+        ? {
+            id: 'memorybox_context_token',
+            status: 'pass',
+            message: `Token de contexto Memory Box configurado (${contextCfg.tokenSource}).`,
+          }
+        : {
+            id: 'memorybox_context_token',
+            status: 'warn',
+            message:
+              'Memory Box daemon.sock acessível, mas ORCH_CONTEXT_TOKEN / MEMORYBOX_TOKEN está ausente (compilação cairá silenciosamente em MEMORY_UNAVAILABLE).',
+            remediation:
+              'Configure ORCH_CONTEXT_TOKEN (ou MEMORYBOX_TOKEN) em ~/.orchestrator/.env para habilitar context.compile via UDS.',
+          },
+    );
+  }
 
   // 7. Disk space
   checks.push(checkDiskSpace(orchestratorHome, minFreeBytes));

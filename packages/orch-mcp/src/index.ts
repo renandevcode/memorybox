@@ -19,6 +19,7 @@ import {
   deriveOrchestratorRepoId,
   daemonStatus,
   PlanSubmissionService,
+  resolveMemoryBoxContextConfig,
   runOrchDoctor,
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
@@ -92,7 +93,7 @@ export async function runOrchMcp(args: string[]): Promise<number> {
     let bot: TelegramHitlBot | undefined;
     try {
       const repo = new OrchestratorRepository(handle.db);
-      const { MEMORYBOX_TOKEN: token, MEMORYBOX_SOCKET_PATH: socketPath } = process.env;
+      const { token, socketPath } = resolveMemoryBoxContextConfig(process.env);
       bot = configuredBot(repo);
       const home =
         values.home ??
@@ -100,8 +101,7 @@ export async function runOrchMcp(args: string[]): Promise<number> {
       const service = new PlanSubmissionService({
         repo,
         orchestratorHome: home,
-        contextClient:
-          token && socketPath ? new ContextCompilerClient({ token, socketPath }) : undefined,
+        contextClient: token ? new ContextCompilerClient({ token, socketPath }) : undefined,
         preflightChecker: () => runOrchDoctor({ orchestratorHome: home, socketPath }),
         workerEligibilityChecker: (plan) =>
           checkWorkerEligibilityPreflight({
@@ -151,8 +151,7 @@ export async function runOrchMcp(args: string[]): Promise<number> {
           ],
         };
         const task = plan.tasks[0]!;
-        if (!token || !socketPath)
-          return buildOfflineFallbackContext({ plan, task, role: 'planner' });
+        if (!token) return buildOfflineFallbackContext({ plan, task, role: 'planner' });
         return new ContextCompilerClient({ token, socketPath, transportTimeoutMs: 300 }).compile(
           {
             schema_version: 1,

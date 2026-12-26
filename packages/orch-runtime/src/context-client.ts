@@ -45,6 +45,32 @@ export interface ContextCompilerClientOptions {
   readonly transportTimeoutMs?: number;
 }
 
+export interface ResolvedMemoryBoxContextConfig {
+  readonly token: string | undefined;
+  readonly tokenSource: 'ORCH_CONTEXT_TOKEN' | 'MEMORYBOX_TOKEN' | null;
+  readonly socketPath: string;
+}
+
+/**
+ * Unified Orchestrator ↔ MemoryBox context integration config (`v2.2.7`):
+ * - Accepts `ORCH_CONTEXT_TOKEN` first, falling back cleanly to `MEMORYBOX_TOKEN`.
+ * - Resolves `MEMORYBOX_SOCKET_PATH`, falling back to `~/.memorybox/run/daemon.sock`.
+ */
+export function resolveMemoryBoxContextConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ResolvedMemoryBoxContextConfig {
+  const socketPath = env['MEMORYBOX_SOCKET_PATH']?.trim() || resolveDefaultMemoryBoxSocketPath();
+  const orchToken = env['ORCH_CONTEXT_TOKEN']?.trim();
+  if (orchToken && orchToken.length > 0) {
+    return { token: orchToken, tokenSource: 'ORCH_CONTEXT_TOKEN', socketPath };
+  }
+  const mbToken = env['MEMORYBOX_TOKEN']?.trim();
+  if (mbToken && mbToken.length > 0) {
+    return { token: mbToken, tokenSource: 'MEMORYBOX_TOKEN', socketPath };
+  }
+  return { token: undefined, tokenSource: null, socketPath };
+}
+
 function sha256Prefixed(value: string): string {
   return `sha256:${crypto.createHash('sha256').update(value, 'utf8').digest('hex')}`;
 }

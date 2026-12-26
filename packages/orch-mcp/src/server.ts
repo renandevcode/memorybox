@@ -5,11 +5,21 @@ import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/t
 import {
   buildWatchSnapshot,
   readConfiguredCheckerProviders,
+  recoverOrchestratorState,
+  removeDisposableWorktree,
+  terminateProcessGroup,
   type CouncilService,
   type PlanSubmissionService,
 } from '@memorybox/orch-runtime';
-import type { OrchestratorRepository } from '@memorybox/orch-persistence';
-import { CANCELLABLE_TASK_RUN_STATES, councilSuggestion } from '@memorybox/orch-core';
+import {
+  resolveDefaultOrchestratorHome,
+  type OrchestratorRepository,
+} from '@memorybox/orch-persistence';
+import {
+  CANCELLABLE_TASK_RUN_STATES,
+  councilSuggestion,
+  isActiveTaskRunState,
+} from '@memorybox/orch-core';
 import {
   factsDigest,
   loadBlackboardPlan,
@@ -187,27 +197,68 @@ export function createOrchMcpServer({
   server.registerTool(
     'run_cancel',
     {
-      description: 'Cancel a run or plan by atomically updating its durable run state.',
+      description:
+        'Cancel a run or plan by terminating active executions, reconciling state, updating durable run state, and pruning disposable worktrees.',
       inputSchema: RunTargetInputSchema,
     },
-    (input) => {
+    async (input) => {
       if (!repo) return result({ message: 'Run control is unavailable.' }, true);
       const runs = input.run_id
         ? [repo.getTaskRun(input.run_id)].filter((run) => run !== null)
         : repo.listTaskRuns(input.plan_id);
+      const effectiveHome = orchestratorHome ?? resolveDefaultOrchestratorHome();
       const cancelled: string[] = [];
+      let terminatedExecutions = 0;
+      let cleanedWorktrees = 0;
       for (const run of runs) {
-        if (!CANCELLABLE_TASK_RUN_STATES.has(run.state)) continue;
+        let current = repo.getTaskRun(run.run_id);
+        if (current === null) continue;
+        if (isActiveTaskRunState(current.state)) {
+          for (const exec of repo.listSpawnedExecutions(current.run_id)) {
+            if (exec.pid !== null) {
+              const termRes = await terminateProcessGroup({
+                pid: exec.pid,
+                pgid: exec.pgid,
+                expectedStartTime: exec.proc_start_time,
+              });
+              if (termRes.existed) {
+                terminatedExecutions += 1;
+              }
+            }
+          }
+          await recoverOrchestratorState({
+            repo,
+            orchestratorHome: effectiveHome,
+            planId: current.plan_id,
+            runId: current.run_id,
+          });
+          current = repo.getTaskRun(run.run_id);
+          if (current === null) continue;
+        }
+        if (!CANCELLABLE_TASK_RUN_STATES.has(current.state)) continue;
         repo.transitionTaskRun({
-          runId: run.run_id,
+          runId: current.run_id,
           toState: 'CANCELLED',
           eventType: 'run.cancelled',
           eventPayload: { requested_by: 'orch-mcp' },
           updates: { completed_at: new Date().toISOString() },
         });
-        cancelled.push(run.run_id);
+        if (current.worktree_path !== null) {
+          const plan = repo.getPlan(current.plan_id);
+          if (plan !== null) {
+            await removeDisposableWorktree(plan.repo_path, current.worktree_path).catch(
+              () => undefined,
+            );
+            cleanedWorktrees += 1;
+          }
+        }
+        cancelled.push(current.run_id);
       }
-      return result({ cancelled });
+      return result({
+        cancelled,
+        terminated_executions: terminatedExecutions,
+        cleaned_worktrees: cleanedWorktrees,
+      });
     },
   );
   server.registerTool(

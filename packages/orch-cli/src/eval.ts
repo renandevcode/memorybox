@@ -10,6 +10,7 @@ import {
   ContextCompilerClient,
   ProcessSupervisor,
   prepareSkillGuidance,
+  resolveMemoryBoxContextConfig,
   resolveSandboxEmptyDir,
   runGit,
   type CheckerExecutor,
@@ -327,14 +328,15 @@ export async function runOrchEvalCommand(
     const checkerName = values.checker ?? 'auto';
     if (checkerName !== 'auto' && checkerName !== 'codex' && checkerName !== 'agy')
       throw new Error('Checker must be auto, codex, or agy');
-    const contextToken = values['with-skills'] ? process.env['ORCH_CONTEXT_TOKEN'] : undefined;
+    const contextConfig = resolveMemoryBoxContextConfig(process.env);
+    const contextToken = values['with-skills'] ? contextConfig.token : undefined;
     if (values['with-skills'] && !contextToken) {
-      throw new Error('Replay with Skill Packs requires ORCH_CONTEXT_TOKEN');
+      throw new Error('Replay with Skill Packs requires ORCH_CONTEXT_TOKEN or MEMORYBOX_TOKEN');
     }
     const skillClient = contextToken
       ? new ContextCompilerClient({
           token: contextToken,
-          socketPath: process.env['MEMORYBOX_SOCKET_PATH'],
+          socketPath: contextConfig.socketPath,
         })
       : undefined;
     const checkerNames: readonly ('codex' | 'agy')[] =

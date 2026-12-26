@@ -20,6 +20,7 @@ import {
   recoverOrchestratorState,
   redactString,
   removeDisposableWorktree,
+  resolveMemoryBoxContextConfig,
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { loadDaemonPolicy } from './daemon-policy.js';
@@ -174,8 +175,9 @@ async function runForeground(options: DaemonOptions): Promise<void> {
     loadEnvironment(orchestratorHome);
     const token = process.env['TELEGRAM_BOT_TOKEN'];
     const eventToken = process.env['ORCH_EVENTS_TOKEN'];
-    const contextToken = process.env['ORCH_CONTEXT_TOKEN'];
-    const socketPath = process.env['MEMORYBOX_SOCKET_PATH'];
+    const contextConfig = resolveMemoryBoxContextConfig(process.env);
+    const contextToken = contextConfig.token;
+    const socketPath = contextConfig.socketPath;
     const userId =
       overrides.telegramUserIdOverride ?? Number(process.env['TELEGRAM_ALLOWED_USER_ID']);
     const chatId =

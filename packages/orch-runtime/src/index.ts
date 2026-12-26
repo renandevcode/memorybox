@@ -157,9 +157,11 @@ export {
 export {
   ContextCompilerClient,
   buildOfflineFallbackContext,
+  resolveMemoryBoxContextConfig,
   type ContextCompileFallbackInput,
   type ContextCompilerClientOptions,
   type ContextCompilerPort,
+  type ResolvedMemoryBoxContextConfig,
 } from './context-client.js';
 
 export {

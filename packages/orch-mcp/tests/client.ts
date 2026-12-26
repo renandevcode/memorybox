@@ -8,8 +8,9 @@ export async function connectPlanner(
   service: PlanSubmissionService,
   repo?: OrchestratorRepository,
   council?: CouncilService,
+  orchestratorHome?: string,
 ) {
-  const server = createOrchMcpServer({ service, repo, council });
+  const server = createOrchMcpServer({ service, repo, council, orchestratorHome });
   const client = new Client({ name: 'planner-test', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);

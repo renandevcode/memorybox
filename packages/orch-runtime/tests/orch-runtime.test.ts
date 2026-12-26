@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -27,6 +28,7 @@ import {
   readProcessIdentity,
   recoverOrchestratorState,
   resolveGateCatalogAtCommit,
+  resolveMemoryBoxContextConfig,
   resolveWorktreesRoot,
   runBaselineGatePreflight,
   runCounterexampleInDisposableWorktree,
@@ -1411,5 +1413,100 @@ describe('@memorybox/orch-runtime primitives', () => {
       kind: 'python',
       pythonTestRunner: 'pytest',
     });
+  });
+
+  it('unifies ORCH_CONTEXT_TOKEN / MEMORYBOX_TOKEN resolution and warns in orch doctor when daemon.sock is reachable without a token', async () => {
+    expect(
+      resolveMemoryBoxContextConfig({
+        ORCH_CONTEXT_TOKEN: 'orch-tok-1',
+        MEMORYBOX_TOKEN: 'mb-tok-2',
+        MEMORYBOX_SOCKET_PATH: '/tmp/custom.sock',
+      }),
+    ).toEqual({
+      token: 'orch-tok-1',
+      tokenSource: 'ORCH_CONTEXT_TOKEN',
+      socketPath: '/tmp/custom.sock',
+    });
+
+    expect(resolveMemoryBoxContextConfig({ MEMORYBOX_TOKEN: 'mb-tok-only' })).toMatchObject({
+      token: 'mb-tok-only',
+      tokenSource: 'MEMORYBOX_TOKEN',
+    });
+
+    expect(resolveMemoryBoxContextConfig({})).toMatchObject({
+      token: undefined,
+      tokenSource: null,
+    });
+
+    // Doctor warns explicitly when daemon.sock is listening but neither token is configured
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-doctor-tok-'));
+    tempDirs.push(dir);
+    const fakeHome = path.join(dir, 'home');
+    const fakeBin = path.join(dir, 'bin');
+    const orchHome = path.join(fakeHome, '.orchestrator');
+    const sockPath = path.join(dir, 'daemon.sock');
+    await fs.mkdir(fakeBin, { recursive: true });
+    await fs.mkdir(orchHome, { recursive: true });
+    for (const binName of ['codex', 'codex-code-mode-host', 'agy']) {
+      await fs.writeFile(path.join(fakeBin, binName), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    }
+
+    const server = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(sockPath, () => resolve());
+    });
+
+    try {
+      const missingTokenReport = await runOrchDoctor({
+        homeDir: fakeHome,
+        orchestratorHome: orchHome,
+        pathEnv: fakeBin,
+        socketPath: sockPath,
+        env: {},
+        probeBwrap: () => ({ available: true, reason: null }),
+        execSyncProbe: () => ({ ok: true, stdout: 'v1.0.0', stderr: '' }),
+      });
+      const warnCheck = missingTokenReport.checks.find((c) => c.id === 'memorybox_context_token');
+      expect(warnCheck?.status).toBe('warn');
+      expect(warnCheck?.message).toContain('MEMORY_UNAVAILABLE');
+
+      // Setting MEMORYBOX_TOKEN in env clears the warning without exposing the token value
+      const envTokenReport = await runOrchDoctor({
+        homeDir: fakeHome,
+        orchestratorHome: orchHome,
+        pathEnv: fakeBin,
+        socketPath: sockPath,
+        env: { MEMORYBOX_TOKEN: 'mb_secret_token_never_echo' },
+        probeBwrap: () => ({ available: true, reason: null }),
+        execSyncProbe: () => ({ ok: true, stdout: 'v1.0.0', stderr: '' }),
+      });
+      const passEnvCheck = envTokenReport.checks.find((c) => c.id === 'memorybox_context_token');
+      expect(passEnvCheck?.status).toBe('pass');
+      expect(passEnvCheck?.message).toContain('MEMORYBOX_TOKEN');
+      expect(passEnvCheck?.message).not.toContain('mb_secret_token_never_echo');
+
+      // Setting ORCH_CONTEXT_TOKEN in ~/.orchestrator/.env also satisfies the check
+      await fs.writeFile(
+        path.join(orchHome, '.env'),
+        'ORCH_CONTEXT_TOKEN=orch_secret_env_file_tok\n',
+        { mode: 0o600 },
+      );
+      const envFileReport = await runOrchDoctor({
+        homeDir: fakeHome,
+        orchestratorHome: orchHome,
+        pathEnv: fakeBin,
+        socketPath: sockPath,
+        env: {},
+        probeBwrap: () => ({ available: true, reason: null }),
+        execSyncProbe: () => ({ ok: true, stdout: 'v1.0.0', stderr: '' }),
+      });
+      const passFileCheck = envFileReport.checks.find((c) => c.id === 'memorybox_context_token');
+      expect(passFileCheck?.status).toBe('pass');
+      expect(passFileCheck?.message).toContain('ORCH_CONTEXT_TOKEN');
+      expect(passFileCheck?.message).not.toContain('orch_secret_env_file_tok');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,10 @@ import {
   ContextCompilerClient,
   CouncilService,
   PlanSubmissionService,
+  ensureDisposableWorktree,
+  isProcessAlive,
+  readProcessIdentity,
+  resolveWorktreesRoot,
   runGit,
   type PlanStatusReport,
   type CouncilModel,
@@ -1162,6 +1166,120 @@ it('rejects plan_submit with PREFLIGHT_NO_ELIGIBLE_WORKERS before creating a Tel
     expect(singleProviderSubmitted.status).toBe('AWAITING_OUT_OF_BAND_APPROVAL');
     expect(singleProviderSubmitted.challenge.challenge_id).toBeTruthy();
   } finally {
+    await client.close();
+    handle.close();
+  }
+});
+
+it('run_cancel via MCP terminates active child processes, reconciles run state, and prunes disposable worktree like CLI orch cancel', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-mcp-cancel-active-'));
+  roots.push(root);
+  const repoPath = join(root, 'repo');
+  const orchHome = join(root, '.orchestrator');
+  await mkdir(repoPath, { recursive: true });
+  await mkdir(orchHome, { recursive: true });
+  await writeFile(join(repoPath, 'seed.txt'), 'seed\n', 'utf8');
+  await runGit(repoPath, ['init', '-b', 'main']);
+  await runGit(repoPath, ['config', 'user.name', 'Test']);
+  await runGit(repoPath, ['config', 'user.email', 'test@memorybox.local']);
+  await runGit(repoPath, ['add', '-A']);
+  await runGit(repoPath, ['commit', '-m', 'seed']);
+  const baseSha = (await runGit(repoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+  const handle = openOrchestratorDb({ dbPath: join(orchHome, 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo, orchestratorHome: orchHome });
+  const { client, call } = await connectPlanner(service, repo, undefined, orchHome);
+
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  try {
+    const pid = sleeper.pid!;
+    const procIdentity = readProcessIdentity(pid);
+    const plan: PlanSpec = {
+      schema_version: 1,
+      plan_id: 'plan-mcp-cancel-active',
+      version: 1,
+      repo_path: repoPath,
+      base_ref: 'main',
+      base_sha: baseSha,
+      constraints: [],
+      authorized_effects: [],
+      tasks: [
+        {
+          id: 't1',
+          title: 'Active task',
+          objective: 'Cancel while active',
+          non_goals: [],
+          depends_on: [],
+          touches_paths: ['seed.txt'],
+          forbidden_paths: [],
+          acceptance: [{ cmd: 'file_exists', args: { path: 'seed.txt' }, required: true }],
+          authorized_effects: [],
+          max_repair_attempts: 1,
+          max_wall_minutes: 5,
+          max_idle_minutes: 2,
+          max_model_calls: 3,
+        },
+      ],
+    };
+    const run = repo.importPlan(plan, `sha256:${'a'.repeat(64)}`, []).runs[0]!;
+    const wt = join(resolveWorktreesRoot(orchHome), run.run_id);
+    await ensureDisposableWorktree({ repoPath, worktreePath: wt, baseSha });
+
+    const { lease } = repo.acquireLease({ runId: run.run_id, holderId: 'mcp-test' });
+    repo.transitionTaskRun({
+      runId: run.run_id,
+      toState: 'PREPARING',
+      expectedFencingToken: lease.fencing_token,
+      eventType: 'run.started',
+      updates: { worktree_path: wt },
+    });
+    repo.transitionTaskRun({
+      runId: run.run_id,
+      toState: 'EXECUTING',
+      expectedFencingToken: lease.fencing_token,
+      eventType: 'attempt.started',
+    });
+    const att = repo.createAttempt({
+      runId: run.run_id,
+      role: 'maker',
+      expectedFencingToken: lease.fencing_token,
+    });
+    repo.recordExecutionSpawned({
+      attemptId: att.attempt_id,
+      runId: run.run_id,
+      provider: 'agy',
+      billingMode: 'subscription',
+      pid,
+      pgid: procIdentity?.pgid ?? pid,
+      procStartTime: procIdentity?.procStartTime ?? null,
+    });
+
+    const cancelRes = await call<{
+      cancelled: string[];
+      terminated_executions: number;
+      cleaned_worktrees: number;
+    }>('run_cancel', { run_id: run.run_id });
+
+    expect(cancelRes).toEqual({
+      cancelled: [run.run_id],
+      terminated_executions: 1,
+      cleaned_worktrees: 1,
+    });
+    expect(repo.getTaskRun(run.run_id)?.state).toBe('CANCELLED');
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(existsSync(wt)).toBe(false);
+    const wtList = (await runGit(repoPath, ['worktree', 'list', '--porcelain'])).stdout;
+    expect(wtList.match(/^worktree /gm)?.length).toBe(1);
+  } finally {
+    try {
+      if (sleeper.pid !== undefined) process.kill(-sleeper.pid, 'SIGKILL');
+    } catch {
+      // Already terminated
+    }
     await client.close();
     handle.close();
   }

@@ -28,11 +28,13 @@ import {
   removeDisposableWorktree,
   resolveGateCatalogAtCommit,
   resolveGateCatalogForRepo,
+  resolveMemoryBoxContextConfig,
   runOrchDoctor,
   terminateProcessGroup,
   type CheckerExecutor,
   type DoctorCheckResult,
   type MakerExecutor,
+  type ProcessSupervisor,
 } from '@memorybox/orch-runtime';
 import {
   AgyCheckerAdapter,
@@ -60,6 +62,7 @@ export interface RunOrchCliOptions {
   readonly io?: OrchCliIO;
   readonly makerOverride?: MakerExecutor;
   readonly checkerOverride?: CheckerExecutor;
+  readonly gateSupervisorOverride?: ProcessSupervisor;
   readonly telegramApiOverride?: TelegramBotApiClient;
   readonly telegramUserIdOverride?: number;
   readonly telegramChatIdOverride?: number;
@@ -907,13 +910,16 @@ export async function runOrchCli(
           parsed.flags,
           options.checkerOverride,
         );
-        const contextToken = process.env['ORCH_CONTEXT_TOKEN'];
+        const contextConfig = resolveMemoryBoxContextConfig(process.env);
+        const gateSupervisor =
+          options.gateSupervisorOverride ??
+          new DaemonGateSupervisor(orchestratorHome, new AbortController().signal);
         const runner = new OrchestratorRunner({
-          ...(contextToken
+          ...(contextConfig.token
             ? {
                 contextClient: new ContextCompilerClient({
-                  token: contextToken,
-                  socketPath: process.env['MEMORYBOX_SOCKET_PATH'],
+                  token: contextConfig.token,
+                  socketPath: contextConfig.socketPath,
                 }),
               }
             : {}),
@@ -921,6 +927,7 @@ export async function runOrchCli(
           orchestratorHome,
           maker,
           checker,
+          gateSupervisor,
           allowDirectIntegration: policy === undefined && allowDirectIntegration,
           ...(policy === undefined
             ? {}
@@ -930,10 +937,6 @@ export async function runOrchCli(
                 processingPolicy: policy.processingPolicy,
                 concurrency: policy.concurrency,
                 affinity: policy.affinity,
-                gateSupervisor: new DaemonGateSupervisor(
-                  orchestratorHome,
-                  new AbortController().signal,
-                ),
               }),
         });
         const summary = await runner.runAll({ planId, runId });
