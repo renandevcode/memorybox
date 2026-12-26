@@ -25,6 +25,8 @@ export type ClassifiedCliOutput =
       readonly errorKind: CliErrorKind;
       readonly detail: string;
       readonly retryAfterMs?: number;
+      readonly inputTokens?: number;
+      readonly outputTokens?: number;
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -247,21 +249,56 @@ export function classifyCliOutput(input: CliOutputInput): ClassifiedCliOutput {
       detail: `Unexpected agy status: ${String(parsed['status'])}`,
     };
   }
+  const usage = isRecord(parsed['usage']) ? parsed['usage'] : {};
+  const inputTokens = readNumber(usage, 'input_tokens');
+  const outputTokens = readNumber(usage, 'output_tokens');
+  const rawDenied = Array.isArray(parsed['denied_actions']) ? parsed['denied_actions'] : [];
+  const deniedLabels = rawDenied
+    .map((item) => {
+      if (!isRecord(item)) return null;
+      const display = typeof item['display_name'] === 'string' ? item['display_name'].trim() : '';
+      const action = typeof item['action'] === 'string' ? item['action'].trim() : '';
+      if (
+        display.length > 0 &&
+        action.length > 0 &&
+        display.toLowerCase() !== action.toLowerCase()
+      ) {
+        return `${display} (${action})`;
+      }
+      return display || action || null;
+    })
+    .filter((label): label is string => label !== null);
+
   if (typeof parsed['response'] !== 'string' || parsed['response'].trim().length === 0) {
+    if (deniedLabels.length > 0) {
+      const stderrNote = input.stderr.trim();
+      const detail = redactText(
+        `agy auto-denied tool permission (${deniedLabels.join(', ')}) in headless mode${stderrNote ? `: ${stderrNote}` : ''}`,
+      ).redacted.slice(0, 500);
+      return {
+        ok: false,
+        cli: 'agy',
+        errorKind: 'CLI_ERROR',
+        detail,
+        inputTokens,
+        outputTokens,
+      };
+    }
     return {
       ok: false,
       cli: 'agy',
       errorKind: 'EMPTY_OUTPUT_ON_ZERO_EXIT',
       detail: 'agy JSON response field was empty',
+      inputTokens,
+      outputTokens,
     };
   }
-  const usage = isRecord(parsed['usage']) ? parsed['usage'] : {};
   return {
     ok: true,
     cli: 'agy',
     responseText: parsed['response'].trim(),
-    inputTokens: readNumber(usage, 'input_tokens'),
-    outputTokens: readNumber(usage, 'output_tokens'),
+    inputTokens,
+    outputTokens,
     costUsd: 0,
     durationMs:
       typeof parsed['duration_seconds'] === 'number'

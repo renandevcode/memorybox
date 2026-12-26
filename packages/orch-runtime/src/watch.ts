@@ -669,16 +669,36 @@ export function buildWatchSnapshot(
     }
   }
 
-  // Detect active quota cooldown resume time when waiting on capacity/quota
+  // Detect active cooldown resume time when waiting on capacity/quota, distinguishing real quota
+  // cooldowns from failure-driven cooldowns (INFRA_FAILURE / CLI_ERROR / etc.).
   const hasWaiting = cardEntries.some((c) => c.status === 'waiting');
+  const isWaitingQuotaState = cardEntries.some((c) => c.run_state === 'WAITING_QUOTA');
   let quotaResumeAt: string | null = null;
+  let failureCooldown: { readonly resumeAt: string; readonly errorKind: string } | null = null;
   if (hasWaiting) {
-    const futureResumes = repo
+    const activeCooldowns = repo
       .listProviderHealth()
-      .map((p) => p.resume_at)
-      .filter((iso): iso is string => iso !== null && Date.parse(iso) > nowMs)
-      .sort((a, b) => Date.parse(a) - Date.parse(b));
-    quotaResumeAt = futureResumes[0] ?? null;
+      .filter((p) => p.resume_at !== null && Date.parse(p.resume_at) > nowMs)
+      .sort((a, b) => Date.parse(a.resume_at!) - Date.parse(b.resume_at!));
+    const quotaCooldowns = activeCooldowns.filter(
+      (p) => p.last_error_kind === 'QUOTA_EXHAUSTED' || p.last_error_kind === 'RATE_LIMIT',
+    );
+    const nonQuotaCooldowns = activeCooldowns.filter(
+      (p) =>
+        p.last_error_kind !== null &&
+        p.last_error_kind !== 'QUOTA_EXHAUSTED' &&
+        p.last_error_kind !== 'RATE_LIMIT',
+    );
+    if (quotaCooldowns.length > 0) {
+      quotaResumeAt = quotaCooldowns[0]!.resume_at;
+    } else if (nonQuotaCooldowns.length > 0 && !isWaitingQuotaState) {
+      failureCooldown = {
+        resumeAt: nonQuotaCooldowns[0]!.resume_at!,
+        errorKind: nonQuotaCooldowns[0]!.last_error_kind!,
+      };
+    } else if (activeCooldowns.length > 0) {
+      quotaResumeAt = activeCooldowns[0]!.resume_at;
+    }
   }
 
   // Build the clear final action line
@@ -715,10 +735,20 @@ export function buildWatchSnapshot(
         : `cards ${blockedList} dependem`;
     actionLine = `Preciso de você: plano travado por dependência — ${depPhrase} de ${rootList} (pulado/encerrado). Retome ou aborte o plano.`;
   } else if (hasWaiting && !hasActivelyRunning) {
-    actionLine =
-      quotaResumeAt !== null
-        ? `Esperando cota até ${formatTimeHHMM(quotaResumeAt, options?.timeZone)}.`
-        : 'Esperando cota voltar para retomar automaticamente.';
+    if (failureCooldown !== null) {
+      const failCount =
+        activeCard !== null && activeCard.failed_attempts > 0
+          ? ` — ${activeCard.failed_attempts} falha(s) recente(s)`
+          : '';
+      actionLine = `Atenção: aguardando cooldown após falha (${failureCooldown.errorKind}) até ${formatTimeHHMM(failureCooldown.resumeAt, options?.timeZone)}${failCount}.`;
+    } else if (quotaResumeAt !== null) {
+      actionLine = `Esperando cota até ${formatTimeHHMM(quotaResumeAt, options?.timeZone)}.`;
+    } else if (activeCard?.retrying_after_failure) {
+      const errTag = activeCard.last_error_kind ? ` (${activeCard.last_error_kind})` : '';
+      actionLine = `Atenção: aguardando retomada após falha${errTag} — ${activeCard.failed_attempts} falha(s) recente(s).`;
+    } else {
+      actionLine = 'Esperando cota voltar para retomar automaticamente.';
+    }
   } else if (allFinished) {
     if (prUrl) {
       actionLine = `Concluído! PR pronto para revisão: ${redactText(prUrl).redacted}`;

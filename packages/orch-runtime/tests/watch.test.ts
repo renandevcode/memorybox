@@ -479,4 +479,97 @@ describe('Phase 2.2-C — deterministic watch snapshot & PT-BR templates', () =>
       handle.close();
     }
   });
+
+  it('distinguishes INFRA_FAILURE cooldown from quota exhaustion in WAITING_CAPACITY (never shows "Esperando cota")', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-watch-infra-cooldown-'));
+    tempDirs.push(dir);
+    const handle = openOrchestratorDb({ dbPath: path.join(dir, 'state.sqlite') });
+
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const lint = lintPlanSpec({
+        ...makeFiveCardPlan('plan-infra-cooldown'),
+        tasks: [makeFiveCardPlan().tasks[0]!],
+      });
+      const run = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks).runs[0]!;
+      const { lease } = repo.acquireLease({ runId: run.run_id, holderId: 'h1' });
+      const att = repo.createAttempt({
+        runId: run.run_id,
+        role: 'maker',
+        expectedFencingToken: lease.fencing_token,
+      });
+      const exec = repo.recordExecutionSpawned({
+        attemptId: att.attempt_id,
+        runId: run.run_id,
+        provider: 'agy',
+        model: 'gemini-4-neon-medium',
+        modelIdentity: {
+          adapter: 'agy',
+          model_provider: 'google',
+          model_id: 'gemini-4-neon-medium',
+          quota_pool_id: 'google:agy:gemini',
+          identity_verified: true,
+        },
+        billingMode: 'subscription',
+        pid: null,
+        pgid: null,
+        procStartTime: null,
+      });
+      repo.recordExecutionFinished({
+        executionId: exec.execution_id,
+        status: 'INFRA_FAILURE',
+        exitCode: 0,
+        signal: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: 6800,
+        stdoutPath: null,
+        stderrPath: null,
+        summary: 'agy JSON response field was empty',
+        outcome: 'INFRA_FAILURE',
+        repairCount: 0,
+        capacityWaitMs: 0,
+      });
+      repo.finishAttempt({
+        attemptId: att.attempt_id,
+        status: 'FAILED',
+        countedAgainstRepair: false,
+      });
+      repo.releaseLease(run.run_id, lease.fencing_token);
+      repo.markRunRecovering(run.run_id, 'maker_infra_failure');
+      repo.transitionTaskRun({
+        runId: run.run_id,
+        toState: 'RETRY_QUEUED',
+        eventType: 'attempt.maker_cli_error_failover',
+      });
+      repo.transitionTaskRun({
+        runId: run.run_id,
+        toState: 'WAITING_CAPACITY',
+        eventType: 'workers.waiting_capacity',
+        updates: { capacity_resume_state: 'RETRY_QUEUED' },
+      });
+
+      const resumeIso = '2026-12-24T07:35:00.000Z';
+      handle.db
+        .prepare(
+          `INSERT INTO provider_health (provider, status, consecutive_failures, last_error_kind, last_error_at, resume_at, updated_at)
+           VALUES ('quota-pool:google:agy:gemini', 'COOLDOWN', 4, 'INFRA_FAILURE', ?, ?, ?)`,
+        )
+        .run('2026-12-24T07:30:00.000Z', resumeIso, '2026-12-24T07:30:00.000Z');
+
+      const snap = buildWatchSnapshot(repo, {
+        planId: 'plan-infra-cooldown',
+        nowMs: Date.parse('2026-12-24T07:31:00.000Z'),
+        timeZone: 'UTC',
+      });
+      expect(snap.quota_resume_at).toBeNull();
+      expect(snap.action_line).toBe(
+        'Atenção: aguardando cooldown após falha (INFRA_FAILURE) até 07:35 — 1 falha(s) recente(s).',
+      );
+      expect(snap.action_line).not.toContain('Esperando cota');
+    } finally {
+      handle.close();
+    }
+  });
 });

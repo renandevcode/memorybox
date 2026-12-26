@@ -333,4 +333,93 @@ describe('checker_mode: exogenous vs opt-in same_provider_clean_session', () => 
       handle.close();
     }
   });
+
+  it('blocks in BLOCKED_ON_HUMAN after 3 identical Maker failures when the alternate Maker only has a cooling-down exogenous Checker (no WAITING_CAPACITY loop)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-no-failover-loop-'));
+    tempDirs.push(dir);
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home, { recursive: true });
+    const { repoPath, baseSha } = await initTempRepo(dir);
+
+    const lint = lintPlanSpec(makePlan(repoPath, baseSha, 'plan-failover-loop', 'exogenous'));
+    expect(lint.valid).toBe(true);
+
+    const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      repo.setProviderPolicy({
+        allowedProviders: ['google', 'anthropic'],
+        excludedProviders: ['openai'],
+        preferredOrder: ['google', 'anthropic'],
+      });
+      const imported = repo.importPlan(lint.plan!, lint.spec_hash!, lint.task_risks);
+      const run = imported.runs[0]!;
+
+      let agyCalls = 0;
+      const failingAgyMaker: MakerExecutor = {
+        ...makeFakeMaker('agy'),
+        modelIdentity: {
+          adapter: 'agy',
+          model_provider: 'google',
+          model_id: 'gemini-4-neon-medium',
+          quota_pool_id: 'google:agy:gemini',
+          identity_verified: true,
+        },
+        async execute() {
+          agyCalls += 1;
+          return {
+            outcome: 'INFRA_FAILURE',
+            provider: 'agy',
+            model: 'gemini-4-neon-medium',
+            billingMode: 'subscription',
+            exitCode: 0,
+            signal: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            durationMs: 10,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: 'agy JSON response field was empty',
+          };
+        },
+      };
+      const claudeMaker = makeFakeMaker('claude-code');
+      const agyChecker: CheckerExecutor = {
+        ...makeFakeChecker('agy'),
+        modelIdentity: {
+          adapter: 'agy',
+          model_provider: 'google',
+          model_id: 'gemini-4-neon-medium',
+          quota_pool_id: 'google:agy:gemini',
+          identity_verified: true,
+        },
+      };
+      const claudeChecker = makeFakeChecker('claude-code');
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: home,
+        maker: failingAgyMaker,
+        makers: [failingAgyMaker, claudeMaker],
+        checkerPool: { version: 1, checkers: [claudeChecker, agyChecker] },
+        transientBackoffMs: [1, 1, 5_000],
+        sleep: async () => undefined,
+      });
+
+      await runner.runAll({ planId: lint.plan!.plan_id });
+      const finalRun = repo.getTaskRun(run.run_id)!;
+      expect(agyCalls).toBe(3);
+      expect(finalRun.state).toBe('BLOCKED_ON_HUMAN');
+      expect(finalRun.blocked_reason).toContain('Repeated identical INFRA_FAILURE');
+      expect(repo.listEvents(run.run_id).map((e) => e.event_type)).toContain(
+        'attempt.repeated_cli_error_blocked',
+      );
+      expect(repo.listEvents(run.run_id).map((e) => e.event_type)).not.toContain(
+        'attempt.maker_cli_error_failover',
+      );
+    } finally {
+      handle.close();
+    }
+  });
 });

@@ -689,7 +689,11 @@ describe('@memorybox/orch-adapters', () => {
     };
 
     // 1. No token files in credentialHome -> immediate AUTH_ERROR without spawning bwrap/agy
-    const agyMaker = new PooledMakerAdapter({ adapter: 'agy', credentialHome });
+    const agyMaker = new PooledMakerAdapter({
+      adapter: 'agy',
+      credentialHome,
+      probeBwrap: () => ({ available: true, reason: null }),
+    });
     const missingTokenResult = await agyMaker.execute(baseCtx);
     expect(missingTokenResult.outcome).toBe('AUTH_ERROR');
     expect(missingTokenResult.summary).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login');
@@ -702,5 +706,129 @@ describe('@memorybox/orch-adapters', () => {
     const runtimeAuthFailure = await agyMaker.execute(baseCtx);
     expect(spawnCount).toBe(1);
     expect(runtimeAuthFailure.outcome).toBe('AUTH_ERROR');
+  });
+
+  it('passes --sandbox and --dangerously-skip-permissions for agy Maker and classifies denied_actions explicitly with preserved token counts', async () => {
+    // 1. Direct classifier checks for agy denied_actions vs empty response
+    const deniedStdout = JSON.stringify({
+      conversation_id: 'conv-1',
+      status: 'SUCCESS',
+      response: '',
+      duration_seconds: 4.1,
+      num_turns: 1,
+      usage: { input_tokens: 12795, output_tokens: 299 },
+      denied_actions: [{ action: 'command', display_name: 'Bash' }],
+    });
+    const deniedClassified = classifyCliOutput({
+      cli: 'agy',
+      exitCode: 0,
+      stdout: deniedStdout,
+      stderr:
+        'agy: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.',
+      trustedDiagnosticsOnly: true,
+    });
+    expect(deniedClassified.ok).toBe(false);
+    if (!deniedClassified.ok) {
+      expect(deniedClassified.errorKind).toBe('CLI_ERROR');
+      expect(deniedClassified.detail).toContain('Bash (command)');
+      expect(deniedClassified.detail).toContain('auto-denied');
+      expect(deniedClassified.inputTokens).toBe(12795);
+      expect(deniedClassified.outputTokens).toBe(299);
+    }
+
+    const emptyNoDenied = classifyCliOutput({
+      cli: 'agy',
+      exitCode: 0,
+      stdout: JSON.stringify({ status: 'SUCCESS', response: '', usage: {} }),
+      stderr: '',
+      trustedDiagnosticsOnly: true,
+    });
+    expect(emptyNoDenied.ok).toBe(false);
+    if (!emptyNoDenied.ok) {
+      expect(emptyNoDenied.errorKind).toBe('EMPTY_OUTPUT_ON_ZERO_EXIT');
+      expect(emptyNoDenied.detail).toBe('agy JSON response field was empty');
+    }
+
+    // 2. PooledMakerAdapter passes --sandbox + --dangerously-skip-permissions and propagates denied_actions + tokens
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-agy-maker-flags-'));
+    tempDirs.push(dir);
+    const credentialHome = path.join(dir, 'creds');
+    const tokenDir = path.join(credentialHome, '.gemini', 'antigravity-cli');
+    const worktreePath = path.join(dir, 'wt');
+    const emptyRoDir = path.join(dir, 'empty-ro');
+    await fs.mkdir(tokenDir, { recursive: true });
+    await fs.mkdir(worktreePath, { recursive: true });
+    await fs.writeFile(path.join(tokenDir, 'antigravity-oauth-token'), 'dummy', { mode: 0o600 });
+
+    let capturedArgv: readonly string[] = [];
+    const agyMaker = new PooledMakerAdapter({
+      adapter: 'agy',
+      credentialHome,
+      probeBwrap: () => ({ available: true, reason: null }),
+    });
+    const res = await agyMaker.execute({
+      plan: {
+        schema_version: 1,
+        plan_id: 'plan-agy-flags',
+        version: 1,
+        repo_path: path.join(dir, 'repo'),
+        base_ref: 'main',
+        base_sha: 'a'.repeat(40),
+        constraints: [],
+        authorized_effects: [],
+        tasks: [],
+      },
+      task: {
+        id: 't1',
+        title: 'Run tests in worktree',
+        objective: 'Check agy maker flags',
+        non_goals: [],
+        depends_on: [],
+        touches_paths: ['src/a.ts'],
+        forbidden_paths: [],
+        acceptance: [{ cmd: 'test', required: true }],
+        authorized_effects: [],
+        max_repair_attempts: 2,
+        max_wall_minutes: 5,
+        max_idle_minutes: 2,
+        max_model_calls: 6,
+      },
+      runId: 'run_agy_flags',
+      attemptId: 'att_agy_flags',
+      attemptNumber: 1,
+      worktreePath,
+      artifactDir: path.join(dir, 'art'),
+      emptyRoDir,
+      baseSha: 'a'.repeat(40),
+      previousGateFeedback: null,
+      previousDecisionFeedback: null,
+      wallTimeoutMs: 30_000,
+      idleTimeoutMs: 15_000,
+      supervisor: {
+        run: async (spec: { readonly argv: readonly string[] }) => {
+          capturedArgv = spec.argv;
+          return {
+            exitReason: 'EXITED' as const,
+            exitCode: 0,
+            signal: null,
+            durationMs: 4100,
+            stdoutPath: null,
+            stderrPath: null,
+            stdout: deniedStdout,
+            stderr: 'agy: no output produced — auto-denied',
+            stdoutRedacted: deniedStdout,
+            stderrRedacted: 'agy: no output produced — auto-denied',
+          };
+        },
+      } as never,
+      onSpawned: () => undefined,
+    });
+
+    expect(capturedArgv).toContain('--sandbox');
+    expect(capturedArgv).toContain('--dangerously-skip-permissions');
+    expect(res.outcome).toBe('CLI_ERROR');
+    expect(res.summary).toContain('Bash (command)');
+    expect(res.inputTokens).toBe(12795);
+    expect(res.outputTokens).toBe(299);
   });
 });

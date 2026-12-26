@@ -6,6 +6,7 @@ import {
   SandboxUnavailableError,
   buildExecutorSandboxCommand,
   probeBwrapAvailability,
+  type BwrapProbeResult,
   type MakerExecutor,
   type MakerInvocationContext,
   type MakerInvocationResult,
@@ -23,6 +24,8 @@ export interface PooledMakerOptions {
   readonly adapter: 'codex' | 'agy';
   readonly model?: string;
   readonly credentialHome?: string;
+  /** Injectable probe for deterministic unit testing of fail-closed sandbox enforcement. */
+  readonly probeBwrap?: (bwrapBinary?: string) => BwrapProbeResult;
 }
 
 export class PooledMakerAdapter implements MakerExecutor {
@@ -49,7 +52,7 @@ export class PooledMakerAdapter implements MakerExecutor {
   }
 
   async execute(ctx: MakerInvocationContext): Promise<MakerInvocationResult> {
-    const probe = probeBwrapAvailability();
+    const probe = (this.options.probeBwrap ?? probeBwrapAvailability)();
     if (!probe.available) throw new SandboxUnavailableError(probe.reason ?? 'Maker requires bwrap');
     const model = this.modelIdentity.model_id;
     const prompt = buildClaudeMakerPrompt(ctx);
@@ -113,6 +116,7 @@ export class PooledMakerAdapter implements MakerExecutor {
             model,
             '--mode',
             'accept-edits',
+            '--dangerously-skip-permissions',
             '--output-format',
             'json',
             '--print',
@@ -191,6 +195,8 @@ export class PooledMakerAdapter implements MakerExecutor {
       return {
         ...base,
         outcome,
+        inputTokens: classified.inputTokens ?? 0,
+        outputTokens: classified.outputTokens ?? 0,
         summary: classified.detail,
         retryAfterMs: classified.retryAfterMs,
       };

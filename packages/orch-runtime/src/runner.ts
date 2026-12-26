@@ -1960,11 +1960,25 @@ export class OrchestratorRunner {
           errorKind: makerResult.outcome,
           cooldownMs: failFastCooldownMs,
         });
-        const hasEligibleAlternateMaker = this.eligibleMakers(currentAfter).some(
-          (candidate) =>
-            candidate.modelIdentity.quota_pool_id !== maker.modelIdentity.quota_pool_id &&
-            !this.poolCoolingDown(candidate.modelIdentity.quota_pool_id),
-        );
+        const checkerMode = this.planCheckerMode(currentAfter.plan_id);
+        const hasEligibleAlternateMaker = this.eligibleMakers(currentAfter).some((candidate) => {
+          if (
+            candidate.modelIdentity.quota_pool_id === maker.modelIdentity.quota_pool_id ||
+            this.poolCoolingDown(candidate.modelIdentity.quota_pool_id)
+          ) {
+            return false;
+          }
+          if (this.allowDirectIntegration || this.checkerPool === undefined) {
+            return true;
+          }
+          const checkers = this.checkerCandidates(
+            this.prospectiveDiffAuthors(currentAfter, candidate),
+            checkerMode,
+          );
+          return checkers.some(
+            (checker) => !this.poolCoolingDown(checker.modelIdentity.quota_pool_id),
+          );
+        });
         if (hasEligibleAlternateMaker) {
           return this.repo.transitionTaskRun({
             runId,
