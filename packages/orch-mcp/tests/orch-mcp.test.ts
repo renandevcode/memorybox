@@ -6,7 +6,7 @@ import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { PlanSpec } from '@memorybox/contracts';
 import { openOrchestratorDb, OrchestratorRepository } from '@memorybox/orch-persistence';
 import {
@@ -56,8 +56,18 @@ function temp() {
   roots.push(dir);
   return dir;
 }
+let savedMemoryboxRole: string | undefined;
+beforeEach(() => {
+  savedMemoryboxRole = process.env.MEMORYBOX_ROLE;
+  delete process.env.MEMORYBOX_ROLE;
+});
 afterEach(() => {
   vi.unstubAllEnvs();
+  if (savedMemoryboxRole === undefined) {
+    delete process.env.MEMORYBOX_ROLE;
+  } else {
+    process.env.MEMORYBOX_ROLE = savedMemoryboxRole;
+  }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const tools = [
@@ -93,9 +103,19 @@ it('speaks MCP over stdio on both entrypoints and rejects executors before openi
     expect(blocked.stdout).toBe('');
     expect(existsSync(join(home, 'state.sqlite'))).toBe(false);
     const client = new Client({ name: 'test', version: '1' });
+    const nonExecutorEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && k !== 'MEMORYBOX_ROLE') {
+        nonExecutorEnv[k] = v;
+      }
+    }
     try {
       await client.connect(
-        new StdioClientTransport({ command: process.execPath, args: [...args, '--home', home] }),
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [...args, '--home', home],
+          env: nonExecutorEnv,
+        }),
       );
       expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(tools);
       expect((await client.callTool({ name: 'plan_status', arguments: {} })).isError).toBe(false);

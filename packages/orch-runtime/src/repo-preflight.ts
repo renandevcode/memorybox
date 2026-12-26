@@ -13,6 +13,7 @@ import {
 } from './git-worktree.js';
 import { resolveGateCatalogAtCommit } from './repo-stack.js';
 import { ProcessSupervisor } from './supervisor.js';
+import { ensureWorkspaceDependenciesBuilt } from './worktree-deps.js';
 
 export interface InitialCommitProposal {
   readonly hasGitignore: boolean;
@@ -421,32 +422,49 @@ export async function runBaselineGatePreflight(input: {
     safeGateEnv['PYTHONDONTWRITEBYTECODE'] = '1';
     safeGateEnv['GOCACHE'] = '/tmp/go-build-cache';
 
-    for (const check of commandChecks) {
-      const def = resolved.catalog[check.gateId]!;
-      if (def.kind !== 'command') continue;
-      const cmd = def.buildCommand(check.args);
-      const res = await supervisor.run({
-        executable: cmd.executable,
-        argv: cmd.argv,
-        cwd: tempWorktree,
-        env: safeGateEnv,
-        wallTimeoutMs: def.defaultTimeoutMs,
-        idleTimeoutMs: def.defaultTimeoutMs,
-      });
-      const passed = res.exitReason === 'EXITED' && res.exitCode === 0;
-      const combined = [res.stdoutRedacted, res.stderrRedacted]
-        .filter((s) => s.trim().length > 0)
-        .join('\n');
+    const workspaceBootstrap = await ensureWorkspaceDependenciesBuilt({
+      worktreePath: tempWorktree,
+      commandChecks,
+      supervisor,
+      env: safeGateEnv,
+    });
+    if (workspaceBootstrap.ran && !workspaceBootstrap.passed) {
       executedGates.push({
-        gateId: check.gateId,
-        passed,
-        exitCode: res.exitCode ?? 1,
-        outputRedacted: redactText(
-          combined ||
-            res.spawnError ||
-            `Baseline gate "${check.gateId}" exited ${String(res.exitCode)}`,
-        ).redacted.slice(0, 1500),
+        gateId: 'workspace_build',
+        passed: false,
+        exitCode: workspaceBootstrap.exitCode,
+        outputRedacted: workspaceBootstrap.outputRedacted,
       });
+    }
+
+    if (executedGates.length === 0) {
+      for (const check of commandChecks) {
+        const def = resolved.catalog[check.gateId]!;
+        if (def.kind !== 'command') continue;
+        const cmd = def.buildCommand(check.args);
+        const res = await supervisor.run({
+          executable: cmd.executable,
+          argv: cmd.argv,
+          cwd: tempWorktree,
+          env: safeGateEnv,
+          wallTimeoutMs: def.defaultTimeoutMs,
+          idleTimeoutMs: def.defaultTimeoutMs,
+        });
+        const passed = res.exitReason === 'EXITED' && res.exitCode === 0;
+        const combined = [res.stdoutRedacted, res.stderrRedacted]
+          .filter((s) => s.trim().length > 0)
+          .join('\n');
+        executedGates.push({
+          gateId: check.gateId,
+          passed,
+          exitCode: res.exitCode ?? 1,
+          outputRedacted: redactText(
+            combined ||
+              res.spawnError ||
+              `Baseline gate "${check.gateId}" exited ${String(res.exitCode)}`,
+          ).redacted.slice(0, 1500),
+        });
+      }
     }
   } finally {
     await removeDisposableWorktree(input.repoPath, tempWorktree).catch(() => undefined);

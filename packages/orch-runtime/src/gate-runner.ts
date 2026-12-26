@@ -23,6 +23,7 @@ import { redactText } from '@memorybox/redaction';
 import { collectWorktreeChanges, findModifiedGateConfigs } from './git-worktree.js';
 import { resolveGateCatalogAtCommit } from './repo-stack.js';
 import type { ProcessSupervisor } from './supervisor.js';
+import { ensureWorkspaceDependenciesBuilt } from './worktree-deps.js';
 
 export interface GateCheckOutcome {
   readonly gateId: string;
@@ -320,6 +321,98 @@ export async function runDeterministicGates(
   let primaryFailureFingerprint: ContentHash | null = null;
   const feedbackParts: string[] = [];
 
+  // Strip sensitive host tokens from gate env (SEC-004) while preserving MEMORYBOX_ROLE=executor.
+  const buildSafeGateEnv = (): Record<string, string> => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (
+        /TELEGRAM/i.test(k) ||
+        k === 'ORCH_EVENTS_TOKEN' ||
+        k === 'ORCH_CONTEXT_TOKEN' ||
+        k === 'ORCH_REVIEW_TOKEN' ||
+        k === 'MEMORYBOX_TOKEN' ||
+        k === 'MEMORYBOX_WRITE_TOKEN' ||
+        k === 'MEMORYBOX_ADMIN_TOKEN'
+      ) {
+        continue;
+      }
+      env[k] = v;
+    }
+    env['MEMORYBOX_ROLE'] = 'executor';
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    env['GOCACHE'] = '/tmp/go-build-cache';
+    return env;
+  };
+
+  const plannedCommandChecks = input.task.acceptance
+    .filter((check) => catalog[check.cmd]?.kind === 'command')
+    .map((check) => ({ gateId: check.cmd, args: check.args }));
+
+  if (plannedCommandChecks.length > 0) {
+    const wsBuildStartMs = Date.now();
+    const wsBuild = await ensureWorkspaceDependenciesBuilt({
+      worktreePath: input.worktreePath,
+      commandChecks: plannedCommandChecks,
+      supervisor: input.supervisor,
+      env: buildSafeGateEnv(),
+    });
+    if (wsBuild.ran && !wsBuild.passed) {
+      const wsDurationMs = Math.max(0, Date.now() - wsBuildStartMs);
+      const wsFp = computeFailureFingerprint(
+        'workspace_build',
+        wsBuild.exitCode,
+        wsBuild.outputRedacted,
+      );
+      input.repo.recordGateRun({
+        runId: input.runId,
+        attemptId: input.attemptId,
+        executionId: input.makerExecutionId,
+        gateId: 'workspace_build',
+        status: 'failed',
+        exitCode: wsBuild.exitCode,
+        durationMs: wsDurationMs,
+        configSha: input.baseSha,
+        failureFingerprint: wsFp,
+        outputRedacted: wsBuild.outputRedacted,
+        outboxEnvelope: buildGateOutboxEnvelope({
+          repo: input.repo,
+          sourceId,
+          runId: input.runId,
+          fencingToken: input.fencingToken,
+          gateId: 'workspace_build',
+          executionId: input.makerExecutionId,
+          status: 'failed',
+          exitCode: wsBuild.exitCode,
+          durationMs: wsDurationMs,
+          baseSha: input.baseSha,
+          failureFingerprint: wsFp,
+          summary: wsBuild.outputRedacted.slice(0, 500),
+        }),
+      });
+      return {
+        passed: false,
+        scopeGuard,
+        changes: collected.changes,
+        diffHash: collected.diffHash,
+        diffRedacted: collected.diffRedacted,
+        checks: [
+          {
+            gateId: 'workspace_build',
+            required: true,
+            status: 'failed',
+            exitCode: wsBuild.exitCode,
+            durationMs: wsDurationMs,
+            failureFingerprint: wsFp,
+            outputRedacted: wsBuild.outputRedacted,
+          },
+        ],
+        primaryFailureFingerprint: wsFp,
+        redactedFeedback: `[workspace_build] ${wsBuild.outputRedacted}`,
+      };
+    }
+  }
+
   for (let i = 0; i < input.task.acceptance.length; i += 1) {
     const check = input.task.acceptance[i]!;
     const def = catalog[check.cmd];
@@ -410,26 +503,7 @@ export async function runDeterministicGates(
       const gateArtifactDir = path.join(input.artifactDir, `gate-${i}-${check.cmd}`);
       let gateExecId: string | null = null;
 
-      // Strip sensitive host tokens from gate env as well (SEC-004).
-      const safeGateEnv: Record<string, string> = {};
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v === undefined) continue;
-        if (
-          /TELEGRAM/i.test(k) ||
-          k === 'ORCH_EVENTS_TOKEN' ||
-          k === 'ORCH_CONTEXT_TOKEN' ||
-          k === 'ORCH_REVIEW_TOKEN' ||
-          k === 'MEMORYBOX_TOKEN' ||
-          k === 'MEMORYBOX_WRITE_TOKEN' ||
-          k === 'MEMORYBOX_ADMIN_TOKEN'
-        ) {
-          continue;
-        }
-        safeGateEnv[k] = v;
-      }
-      safeGateEnv['MEMORYBOX_ROLE'] = 'executor';
-      safeGateEnv['PYTHONDONTWRITEBYTECODE'] = '1';
-      safeGateEnv['GOCACHE'] = '/tmp/go-build-cache';
+      const safeGateEnv = buildSafeGateEnv();
 
       const supervised = await input.supervisor.run({
         executable: cmd.executable,

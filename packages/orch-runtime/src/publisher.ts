@@ -34,6 +34,7 @@ import { resolveGateCatalogAtCommit } from './repo-stack.js';
 import { resolveSandboxEmptyDir } from './sandbox.js';
 import type { CheckerExecutor } from './runner.js';
 import type { ProcessSupervisor } from './supervisor.js';
+import { ensureWorkspaceDependenciesBuilt } from './worktree-deps.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -297,6 +298,52 @@ async function runConsolidatedDeterministicGates(input: {
   const failedGates: string[] = [];
   const feedbackLines: string[] = [];
 
+  const buildSafeGateEnv = (): Record<string, string> => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (
+        /TELEGRAM/i.test(k) ||
+        k === 'ORCH_EVENTS_TOKEN' ||
+        k === 'ORCH_CONTEXT_TOKEN' ||
+        k === 'ORCH_REVIEW_TOKEN' ||
+        k === 'MEMORYBOX_TOKEN' ||
+        k === 'MEMORYBOX_WRITE_TOKEN' ||
+        k === 'MEMORYBOX_ADMIN_TOKEN'
+      ) {
+        continue;
+      }
+      env[k] = v;
+    }
+    env['CI'] = '1';
+    env['MEMORYBOX_ROLE'] = 'executor';
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    env['GOCACHE'] = '/tmp/go-build-cache';
+    return env;
+  };
+
+  const plannedCommandChecks = uniqueChecks
+    .filter((check) => effectiveCatalog[check.cmd]?.kind === 'command')
+    .map((check) => ({ gateId: check.cmd, args: check.args }));
+
+  if (plannedCommandChecks.length > 0) {
+    const wsBuild = await ensureWorkspaceDependenciesBuilt({
+      worktreePath: input.worktreePath,
+      commandChecks: plannedCommandChecks,
+      supervisor: input.supervisor,
+      env: buildSafeGateEnv(),
+    });
+    if (wsBuild.ran && !wsBuild.passed) {
+      return {
+        passed: false,
+        failedGates: ['workspace_build'],
+        summaryRedacted: redactText(
+          `Consolidated final gates failed (workspace_build, exit=${String(wsBuild.exitCode)}): ${wsBuild.outputRedacted}`,
+        ).redacted.slice(0, 1200),
+      };
+    }
+  }
+
   for (const check of uniqueChecks) {
     const def = effectiveCatalog[check.cmd];
     if (def === undefined) {
@@ -332,26 +379,7 @@ async function runConsolidatedDeterministicGates(input: {
     }
 
     const cmd = def.buildCommand(check.args);
-    const safeGateEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v === undefined) continue;
-      if (
-        /TELEGRAM/i.test(k) ||
-        k === 'ORCH_EVENTS_TOKEN' ||
-        k === 'ORCH_CONTEXT_TOKEN' ||
-        k === 'ORCH_REVIEW_TOKEN' ||
-        k === 'MEMORYBOX_TOKEN' ||
-        k === 'MEMORYBOX_WRITE_TOKEN' ||
-        k === 'MEMORYBOX_ADMIN_TOKEN'
-      ) {
-        continue;
-      }
-      safeGateEnv[k] = v;
-    }
-    safeGateEnv['CI'] = '1';
-    safeGateEnv['MEMORYBOX_ROLE'] = 'executor';
-    safeGateEnv['PYTHONDONTWRITEBYTECODE'] = '1';
-    safeGateEnv['GOCACHE'] = '/tmp/go-build-cache';
+    const safeGateEnv = buildSafeGateEnv();
 
     const res = await input.supervisor.run({
       executable: cmd.executable,

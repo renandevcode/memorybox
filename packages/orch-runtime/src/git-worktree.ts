@@ -17,6 +17,12 @@ import {
   type WorktreeFileChange,
 } from '@memorybox/orch-core';
 import { redactText } from '@memorybox/redaction';
+import {
+  cleanupHydratedWorktreeNodeModules,
+  hydrateWorktreeNodeModules,
+  isPathWithinHydratedNodeModules,
+  readHydratedNodeModulesPathsSync,
+} from './worktree-deps.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -161,11 +167,13 @@ export async function ensureDisposableWorktree(input: EnsureWorktreeInput): Prom
   await fs.mkdir(path.dirname(resolvedWorktree), { recursive: true, mode: 0o700 });
 
   if (await pathExists(path.join(resolvedWorktree, '.git'))) {
+    await cleanupHydratedWorktreeNodeModules(resolvedWorktree);
     const resetRes = await runGit(resolvedWorktree, ['reset', '--hard', baseSha], {
       allowFailure: true,
     });
     if (resetRes.exitCode === 0) {
       await runGit(resolvedWorktree, ['clean', '-fd']);
+      await hydrateWorktreeNodeModules(resolvedRepo, resolvedWorktree);
       return;
     }
     // Existing worktree is stale or detached from its gitdir; remove and recreate cleanly
@@ -177,6 +185,7 @@ export async function ensureDisposableWorktree(input: EnsureWorktreeInput): Prom
   }
 
   await runGit(resolvedRepo, ['worktree', 'add', '--detach', '--force', resolvedWorktree, baseSha]);
+  await hydrateWorktreeNodeModules(resolvedRepo, resolvedWorktree);
 }
 
 export async function removeDisposableWorktree(
@@ -187,6 +196,7 @@ export async function removeDisposableWorktree(
     throw new Error('Refusing to remove interactive repository checkout');
   }
   if (await pathExists(worktreePath)) {
+    await cleanupHydratedWorktreeNodeModules(worktreePath);
     await runGit(repoPath, ['worktree', 'remove', '--force', worktreePath], {
       allowFailure: true,
     });
@@ -258,12 +268,19 @@ export async function preserveWorktreeArtifacts(input: {
     return null;
   }
 
+  const hydratedPaths = readHydratedNodeModulesPathsSync(worktreePath);
   const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall', '-M']);
   if (statusRes.stdout.length === 0) {
     return null;
   }
 
-  const statusEntries = parsePorcelainV1Z(statusRes.stdout);
+  const statusEntries = parsePorcelainV1Z(statusRes.stdout).filter(
+    (entry) =>
+      !(entry.status === '??' && isPathWithinHydratedNodeModules(entry.path, hydratedPaths)),
+  );
+  if (statusEntries.length === 0) {
+    return null;
+  }
   const renames = statusEntries.filter((e) => e.status.includes('R') || e.status.includes('C'));
 
   const stagedRes = await runGit(worktreePath, ['diff', '--cached', '--binary']);
@@ -292,7 +309,9 @@ export async function preserveWorktreeArtifacts(input: {
     );
   }
 
-  const untrackedList = untrackedRes.stdout.split('\0').filter((entry) => entry.length > 0);
+  const untrackedList = untrackedRes.stdout
+    .split('\0')
+    .filter((entry) => entry.length > 0 && !isPathWithinHydratedNodeModules(entry, hydratedPaths));
   const preservedUntracked: Array<{ readonly path: string; readonly sha256: string }> = [];
 
   if (untrackedList.length > 0) {
@@ -349,8 +368,12 @@ export async function collectWorktreeChanges(
   baseSha: string,
 ): Promise<CollectedWorktreeChanges> {
   // Inspect without staging or invoking external diff/text conversion programs.
+  const hydratedPaths = readHydratedNodeModulesPathsSync(worktreePath);
   const statusRes = await runGit(worktreePath, ['status', '--porcelain=v1', '-z', '-uall', '-M']);
-  const entries = parsePorcelainV1Z(statusRes.stdout);
+  const entries = parsePorcelainV1Z(statusRes.stdout).filter(
+    (entry) =>
+      !(entry.status === '??' && isPathWithinHydratedNodeModules(entry.path, hydratedPaths)),
+  );
 
   const changes: WorktreeFileChange[] = [];
   const seen = new Set<string>();
@@ -492,7 +515,20 @@ export async function createCandidateCommit(input: {
   readonly expectedHead: string;
   readonly message: string;
 }): Promise<string> {
-  await runGit(input.worktreePath, ['-c', 'core.hooksPath=/dev/null', 'add', '-A']);
+  const hydratedPaths = readHydratedNodeModulesPathsSync(input.worktreePath);
+  const addArgs =
+    hydratedPaths.length > 0
+      ? [
+          '-c',
+          'core.hooksPath=/dev/null',
+          'add',
+          '-A',
+          '--',
+          '.',
+          ...hydratedPaths.map((p) => `:(exclude)${p}`),
+        ]
+      : ['-c', 'core.hooksPath=/dev/null', 'add', '-A'];
+  await runGit(input.worktreePath, addArgs);
   const treeRes = await runGit(input.worktreePath, [
     '-c',
     'core.hooksPath=/dev/null',

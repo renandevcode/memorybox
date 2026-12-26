@@ -1,5 +1,9 @@
 import { resolveWorktreesRoot } from './git-worktree.js';
 import { EXECUTOR_SKILL_DIR } from './skill-packs.js';
+import {
+  EPHEMERAL_NODE_MODULES_CACHE_DIRS,
+  discoverRepoNodeModulesTargets,
+} from './worktree-deps.js';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -352,10 +356,10 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
     sensitiveMaskDirs.add(resolvedRuntime);
   }
 
-  const candidateGitDir =
-    codexRuntime !== undefined
-      ? resolveVerifiedWorktreeGitDir(codexRuntime.reviewSource)
-      : undefined;
+  const effectiveWorktreeSource =
+    codexRuntime?.reviewSource ?? agyRuntime?.reviewSource ?? config.worktreeDir;
+  const verifiedWorktreeGitDir = resolveVerifiedWorktreeGitDir(effectiveWorktreeSource);
+  const candidateGitDir = codexRuntime !== undefined ? verifiedWorktreeGitDir : undefined;
   const worktreeGitDir =
     candidateGitDir !== undefined &&
     ![...sensitiveMaskDirs].some(
@@ -505,6 +509,51 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   }
 
   for (const root of hiddenWorktreeRoots) args.push('--remount-ro', root);
+
+  // Mount parent repository `node_modules` (root + pnpm/npm workspace packages) read-only into
+  // the worktree mount point so executors can run `tsc`/`vitest`/`pnpm` while the parent repo
+  // remains masked and any write into `node_modules` fails with EROFS at the kernel level.
+  if (
+    verifiedWorktreeGitDir !== undefined &&
+    ![...sensitiveMaskDirs].some((mask) => isSameOrSubpath(mask, verifiedWorktreeGitDir.repoRoot))
+  ) {
+    const effectiveWorktreeDest =
+      codexRuntime !== undefined || agyRuntime !== undefined
+        ? CHECKER_REVIEW_DIR
+        : config.worktreeDir;
+    const nodeModulesTargets = discoverRepoNodeModulesTargets(
+      verifiedWorktreeGitDir.repoRoot,
+      effectiveWorktreeSource,
+    );
+    for (const target of nodeModulesTargets) {
+      if ([...sensitiveMaskDirs].some((mask) => isSameOrSubpath(mask, target.sourceDir))) {
+        continue;
+      }
+      let targetIsDir = false;
+      try {
+        targetIsDir = fs.lstatSync(target.targetDir).isDirectory();
+      } catch {
+        targetIsDir = false;
+      }
+      if (!targetIsDir) {
+        continue;
+      }
+      const sandboxTarget = path.join(effectiveWorktreeDest, target.relPath);
+      args.push('--ro-bind', target.sourceDir, sandboxTarget);
+      if (target.relPath === 'node_modules') {
+        for (const cacheDir of EPHEMERAL_NODE_MODULES_CACHE_DIRS) {
+          const hostCacheDir = path.join(target.sourceDir, cacheDir);
+          try {
+            if (fs.lstatSync(hostCacheDir).isDirectory()) {
+              args.push('--tmpfs', path.join(sandboxTarget, cacheDir));
+            }
+          } catch {
+            // Optional cache directory does not exist in host node_modules
+          }
+        }
+      }
+    }
+  }
 
   if (config.skillGuidanceDir !== undefined) {
     args.push('--ro-bind', config.skillGuidanceDir, EXECUTOR_SKILL_DIR);

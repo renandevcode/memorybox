@@ -30,6 +30,24 @@ export {
 } from './supervisor.js';
 
 export {
+  EPHEMERAL_NODE_MODULES_CACHE_DIRS,
+  HYDRATED_NODE_MODULES_MANIFEST_FILE,
+  cleanupHydratedWorktreeNodeModules,
+  discoverRepoNodeModulesTargets,
+  ensureWorkspaceDependenciesBuilt,
+  expandWorkspacePackageDirs,
+  hydrateWorktreeNodeModules,
+  isPathWithinHydratedNodeModules,
+  parsePnpmWorkspaceYamlPackages,
+  readHydratedNodeModulesPathsSync,
+  readWorkspacePackagePatterns,
+  resolveWorktreeAdminGitDirSync,
+  type EnsureWorkspaceBuildInput,
+  type EnsureWorkspaceBuildResult,
+  type HydratedNodeModulesTarget,
+} from './worktree-deps.js';
+
+export {
   GitCommandError,
   RepositoryUnavailableError,
   ZERO_GIT_OID,

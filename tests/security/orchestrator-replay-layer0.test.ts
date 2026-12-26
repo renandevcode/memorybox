@@ -12,11 +12,15 @@ import {
   OrchestratorRunner,
   ProcessSupervisor,
   buildExecutorSandboxCommand,
+  collectWorktreeChanges,
   detectRepoStack,
   ensureDisposableWorktree,
   probeBwrapAvailability,
+  removeDisposableWorktree,
   resolveRefSha,
+  resolveSandboxEmptyDir,
   resolveWorktreesRoot,
+  runBaselineGatePreflight,
   runDeterministicGates,
   runGit,
   type CheckerExecutor,
@@ -1072,4 +1076,271 @@ exit 0
       handle.close();
     }
   }, 25_000);
+
+  // -------------------------------------------------------------------------
+  // Scenario B2.9 — Node/TypeScript/pnpm monorepo worktree hydration + read-only bwrap node_modules
+  // -------------------------------------------------------------------------
+  describeSandbox('real bwrap Node/TypeScript/pnpm read-only node_modules hydration (B2.9)', () => {
+    it('B2.9: hydrates root + workspace node_modules cleanly, enforces EROFS inside bwrap while running real tsc + vitest, keeps git status/scope_guard clean, and bootstraps workspace dist in baseline preflight', async () => {
+      const root = await fs.mkdtemp(path.join('/var/tmp', 'orch-l0-b29-'));
+      tempDirs.push(root);
+
+      const { repoPath, baseSha } = await initTempRepo(root, {
+        '.gitignore': 'node_modules/\ndist/\n*.tsbuildinfo\n',
+        'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+        'package.json': JSON.stringify(
+          {
+            name: 'demo-monorepo',
+            private: true,
+            type: 'module',
+            scripts: {
+              build: 'pnpm -r build',
+              typecheck: 'pnpm -r typecheck',
+              test: 'vitest run',
+            },
+          },
+          null,
+          2,
+        ),
+        'packages/lib/package.json': JSON.stringify(
+          {
+            name: '@demo/lib',
+            version: '0.1.0',
+            private: true,
+            type: 'module',
+            main: './dist/index.js',
+            types: './dist/index.d.ts',
+            exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+            scripts: {
+              build: 'tsc -p tsconfig.json',
+              typecheck: 'tsc -p tsconfig.json --noEmit',
+            },
+          },
+          null,
+          2,
+        ),
+        'packages/lib/tsconfig.json': JSON.stringify(
+          {
+            compilerOptions: {
+              composite: true,
+              target: 'ES2023',
+              module: 'NodeNext',
+              moduleResolution: 'NodeNext',
+              strict: true,
+              declaration: true,
+              rootDir: 'src',
+              outDir: 'dist',
+              skipLibCheck: true,
+            },
+            include: ['src'],
+          },
+          null,
+          2,
+        ),
+        'packages/lib/src/index.ts':
+          'export function add(a: number, b: number): number {\n  return a + b;\n}\n',
+        'packages/app/package.json': JSON.stringify(
+          {
+            name: '@demo/app',
+            version: '0.1.0',
+            private: true,
+            type: 'module',
+            main: './dist/index.js',
+            types: './dist/index.d.ts',
+            dependencies: { '@demo/lib': 'workspace:*' },
+            scripts: {
+              build: 'tsc -p tsconfig.json',
+              typecheck: 'tsc -p tsconfig.json --noEmit',
+            },
+          },
+          null,
+          2,
+        ),
+        'packages/app/tsconfig.json': JSON.stringify(
+          {
+            compilerOptions: {
+              composite: true,
+              target: 'ES2023',
+              module: 'NodeNext',
+              moduleResolution: 'NodeNext',
+              strict: true,
+              declaration: true,
+              rootDir: 'src',
+              outDir: 'dist',
+              skipLibCheck: true,
+            },
+            references: [{ path: '../lib' }],
+            include: ['src'],
+          },
+          null,
+          2,
+        ),
+        'packages/app/src/index.ts':
+          "import { add } from '@demo/lib';\nexport function doubleSum(a: number, b: number): number {\n  return add(a, b) * 2;\n}\n",
+        'packages/app/tests/app.test.ts':
+          "import { expect, it } from 'vitest';\nimport { doubleSum } from '../src/index.js';\nit('computes doubleSum via workspace package', () => {\n  expect(doubleSum(2, 3)).toBe(10);\n});\n",
+      });
+
+      // Populate parent repo's untracked node_modules (root + workspace package) reusing this
+      // monorepo's locally installed typescript + vitest without any network access.
+      const hostRepoNodeModules = path.resolve(process.cwd(), 'node_modules');
+      const repoRootNm = path.join(repoPath, 'node_modules');
+      await fs.mkdir(path.join(repoRootNm, '.bin'), { recursive: true });
+      await fs.mkdir(path.join(repoRootNm, '.vite-temp'), { recursive: true });
+      await fs.mkdir(path.join(repoRootNm, '.vite'), { recursive: true });
+      await fs.symlink(path.join(hostRepoNodeModules, '.pnpm'), path.join(repoRootNm, '.pnpm'));
+      await fs.symlink(
+        path.join(hostRepoNodeModules, 'typescript'),
+        path.join(repoRootNm, 'typescript'),
+      );
+      await fs.symlink(path.join(hostRepoNodeModules, 'vitest'), path.join(repoRootNm, 'vitest'));
+      for (const binName of ['tsc', 'vitest']) {
+        const srcBin = path.join(hostRepoNodeModules, '.bin', binName);
+        const dstBin = path.join(repoRootNm, '.bin', binName);
+        await fs.copyFile(srcBin, dstBin);
+        await fs.chmod(dstBin, 0o755);
+      }
+
+      const repoAppNmScope = path.join(repoPath, 'packages', 'app', 'node_modules', '@demo');
+      await fs.mkdir(repoAppNmScope, { recursive: true });
+      await fs.symlink('../../../lib', path.join(repoAppNmScope, 'lib'));
+
+      const orchHome = path.join(root, '.orchestrator');
+      await fs.mkdir(orchHome, { recursive: true });
+      const worktreePath = path.join(resolveWorktreesRoot(orchHome), 'run-b29');
+      const emptyRoDir = resolveSandboxEmptyDir(orchHome);
+
+      try {
+        await ensureDisposableWorktree({ repoPath, worktreePath, baseSha });
+
+        // 1. Hydrated worktree has clean git status & zero dirty files for scope_guard
+        expect((await runGit(worktreePath, ['status', '--porcelain'])).stdout.trim()).toBe('');
+        const initialChanges = await collectWorktreeChanges(worktreePath, baseSha);
+        expect(initialChanges.changes).toEqual([]);
+
+        // 2. Inside real bwrap with parent repo masked:
+        //    - Writes into root node_modules and packages/app/node_modules fail with EROFS
+        //    - Parent repo remains masked (ENOENT)
+        //    - Real tsc + vitest succeed using the worktree's own workspace packages
+        const probeScript = `
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const repoPath = process.argv[1];
+const wt = process.cwd();
+function tryWrite(target) {
+  try {
+    fs.writeFileSync(target, 'pwned');
+    return { blocked: false, code: null };
+  } catch (err) {
+    return { blocked: true, code: err.code || 'ERR' };
+  }
+}
+const rootWrite = tryWrite(path.join(wt, 'node_modules', 'pwned.txt'));
+const wsWrite = tryWrite(path.join(wt, 'packages', 'app', 'node_modules', 'pwned.txt'));
+let parentVisible = true;
+try {
+  fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8');
+} catch (err) {
+  parentVisible = err.code !== 'ENOENT';
+}
+const tscLib = spawnSync(path.join(wt, 'node_modules', '.bin', 'tsc'), ['-p', 'packages/lib/tsconfig.json'], { encoding: 'utf8' });
+const tscApp = spawnSync(path.join(wt, 'node_modules', '.bin', 'tsc'), ['-p', 'packages/app/tsconfig.json'], { encoding: 'utf8' });
+const vitest = spawnSync(path.join(wt, 'node_modules', '.bin', 'vitest'), ['run'], { encoding: 'utf8' });
+process.stdout.write(JSON.stringify({
+  rootWrite,
+  wsWrite,
+  parentVisible,
+  tscLibExit: tscLib.status,
+  tscAppExit: tscApp.status,
+  vitestExit: vitest.status,
+  tscLibErr: (tscLib.stdout + tscLib.stderr).slice(0, 400),
+  tscAppErr: (tscApp.stdout + tscApp.stderr).slice(0, 400),
+  vitestErr: (vitest.stdout + vitest.stderr).slice(0, 400),
+}));
+`;
+        const sandbox = buildExecutorSandboxCommand({
+          worktreeDir: worktreePath,
+          emptyRoDir,
+          maskDirs: [repoPath, orchHome],
+          networkDisabled: true,
+          command: [process.execPath, '-e', probeScript, repoPath],
+        });
+        const supervisor = new ProcessSupervisor();
+        const res = await supervisor.run({
+          ...sandbox,
+          wallTimeoutMs: 60_000,
+          idleTimeoutMs: 60_000,
+        });
+        expect(res.exitCode).toBe(0);
+        const report = JSON.parse(res.stdoutRedacted.trim()) as {
+          readonly rootWrite: { readonly blocked: boolean; readonly code: string | null };
+          readonly wsWrite: { readonly blocked: boolean; readonly code: string | null };
+          readonly parentVisible: boolean;
+          readonly tscLibExit: number | null;
+          readonly tscAppExit: number | null;
+          readonly vitestExit: number | null;
+        };
+        expect(report.rootWrite).toEqual({ blocked: true, code: 'EROFS' });
+        expect(report.wsWrite).toEqual({ blocked: true, code: 'EROFS' });
+        expect(report.parentVisible).toBe(false);
+        expect(report.tscLibExit).toBe(0);
+        expect(report.tscAppExit).toBe(0);
+        expect(report.vitestExit).toBe(0);
+
+        // Zero mutations on parent repo's node_modules
+        await expect(fs.access(path.join(repoRootNm, 'pwned.txt'))).rejects.toThrow();
+        await expect(
+          fs.access(path.join(repoPath, 'packages', 'app', 'node_modules', 'pwned.txt')),
+        ).rejects.toThrow();
+
+        // 3. Baseline preflight on fresh worktree (missing packages/*/dist) bootstraps workspace
+        //    build automatically before filtered build/typecheck + test.
+        const plan: PlanSpec = {
+          schema_version: 1,
+          plan_id: 'plan-l0-b29',
+          version: 1,
+          repo_path: repoPath,
+          base_ref: 'main',
+          base_sha: baseSha,
+          constraints: [],
+          authorized_effects: [],
+          tasks: [
+            {
+              id: 'c1',
+              title: 'Edit app',
+              objective: 'Verify baseline preflight on pnpm monorepo',
+              non_goals: [],
+              depends_on: [],
+              touches_paths: ['packages/app/src'],
+              forbidden_paths: [],
+              acceptance: [
+                { cmd: 'build', args: { filter: '@demo/app' }, required: true },
+                { cmd: 'typecheck', args: { filter: '@demo/app' }, required: true },
+                { cmd: 'test', required: true },
+              ],
+              authorized_effects: [],
+              max_repair_attempts: 1,
+              max_wall_minutes: 5,
+              max_idle_minutes: 2,
+              max_model_calls: 3,
+            },
+          ],
+        };
+        const baseline = await runBaselineGatePreflight({
+          repoPath,
+          baseSha,
+          plan,
+        });
+        expect(baseline.ok).toBe(true);
+        expect(baseline.executedGates.map((g) => [g.gateId, g.passed])).toEqual([
+          ['build', true],
+          ['typecheck', true],
+          ['test', true],
+        ]);
+      } finally {
+        await removeDisposableWorktree(repoPath, worktreePath).catch(() => undefined);
+      }
+    }, 60_000);
+  });
 });
