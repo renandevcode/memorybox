@@ -444,3 +444,23 @@ export function validateAcceptanceCheckAgainstCatalog(
 
   return issues;
 }
+
+/**
+ * Detects false-green zero-test executions from Python `unittest` (`Ran 0 tests in 0.000s`
+ * exits 0 in Python stdlib) so an empty/broken test suite never passes a required `test` gate.
+ */
+export function detectZeroTestsExecuted(
+  gateId: string,
+  executable: string,
+  argv: readonly string[],
+  output: string,
+): string | null {
+  if (gateId !== 'test') return null;
+  const binName = executable.split(/[\\/]/).pop() ?? executable;
+  const isPythonUnittest = /^python(?:\d+(?:\.\d+)*)?$/i.test(binName) && argv.includes('unittest');
+  if (!isPythonUnittest) return null;
+  if (/^\s*Ran\s+0\s+tests?\s+in\b/m.test(output)) {
+    return 'Python unittest collected 0 tests (Ran 0 tests) — refusing false-green test gate';
+  }
+  return null;
+}

@@ -13,9 +13,11 @@ import {
 } from '../../packages/orch-persistence/src/index.js';
 import {
   OrchestratorRunner,
+  ensureDisposableWorktree,
   isProcessAlive,
   recoverOrchestratorState,
   resolveRefSha,
+  resolveWorktreesRoot,
   runGit,
 } from '../../packages/orch-runtime/src/index.js';
 import { FakeAdapter } from '../../packages/orch-adapters/src/index.js';
@@ -625,6 +627,93 @@ describe('P1A Mandatory Recovery & Scope Guard Suite (pnpm test:recovery)', () =
       ).toThrow(StaleFencingTokenError);
     } finally {
       handle.close();
+    }
+  }, 30_000);
+
+  it('reconciles a kill -9 crashed run cleanly (pruning its worktree on APPROVED) while leaving a sibling BLOCKED_ON_HUMAN run and its worktree completely intact', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-rec-preserve-blocked-'));
+    tempDirs.push(dir);
+    const { repoPath, baseSha } = await initTempRepo(dir);
+    const orchHome = path.join(dir, 'orch-home');
+    const dbPath = path.join(orchHome, 'state.sqlite');
+
+    const handle = openOrchestratorDb({ dbPath });
+    let blockedRunId: string;
+    let blockedWorktreePath: string;
+    let crashedRunId: string;
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const blockedPlan = makeSimplePlan(repoPath, baseSha, { planId: 'plan-awaiting-approval' });
+      const lintBlocked = lintPlanSpec(blockedPlan);
+      const blockedRun = repo.importPlan(
+        lintBlocked.plan!,
+        lintBlocked.spec_hash!,
+        lintBlocked.task_risks,
+      ).runs[0]!;
+      blockedRunId = blockedRun.run_id;
+      blockedWorktreePath = path.join(resolveWorktreesRoot(orchHome), blockedRunId);
+      await ensureDisposableWorktree({
+        repoPath,
+        worktreePath: blockedWorktreePath,
+        baseSha,
+      });
+      await fs.writeFile(
+        path.join(blockedWorktreePath, 'src', 'app.ts'),
+        'export const version = "pending-human-approval";\n',
+        'utf8',
+      );
+      repo.transitionTaskRun({
+        runId: blockedRunId,
+        toState: 'BLOCKED_ON_HUMAN',
+        eventType: 'decision.opened',
+        updates: {
+          worktree_path: blockedWorktreePath,
+          blocked_reason: 'Awaiting human approval in Telegram',
+        },
+      });
+
+      const crashedPlan = makeSimplePlan(repoPath, baseSha, { planId: 'plan-crash-post-ref' });
+      const lintCrash = lintPlanSpec(crashedPlan);
+      crashedRunId = repo.importPlan(lintCrash.plan!, lintCrash.spec_hash!, lintCrash.task_risks)
+        .runs[0]!.run_id;
+    } finally {
+      handle.close();
+    }
+
+    const { signalPayload } = await spawnAndKill9({
+      mode: 'kill-integrating-after-ref',
+      dbPath,
+      orchHome,
+      planId: 'plan-crash-post-ref',
+    });
+    const [, committedCandidateSha] = signalPayload.split(':');
+
+    const handleAfter = openOrchestratorDb({ dbPath });
+    try {
+      const repo = new OrchestratorRepository(handleAfter.db);
+      const report = await recoverOrchestratorState({ repo, orchestratorHome: orchHome });
+      const crashedRec = report.recoveredRuns.find((r) => r.runId === crashedRunId);
+      expect(crashedRec).toMatchObject({
+        finalState: 'APPROVED',
+        reconciledIntentOutcome: 'COMMITTED',
+      });
+      const crashedRun = repo.getTaskRun(crashedRunId)!;
+      expect(crashedRun.state).toBe('APPROVED');
+      expect(crashedRun.integrated_commit).toBe(committedCandidateSha);
+      expect(crashedRun.worktree_path).not.toBeNull();
+      // Approved crashed run's disposable worktree must be pruned cleanly
+      await expect(fs.access(crashedRun.worktree_path!)).rejects.toThrow();
+
+      // Sibling BLOCKED_ON_HUMAN run awaiting approval MUST NOT be touched or deleted!
+      expect(report.recoveredRuns.some((r) => r.runId === blockedRunId)).toBe(false);
+      const blockedAfter = repo.getTaskRun(blockedRunId)!;
+      expect(blockedAfter.state).toBe('BLOCKED_ON_HUMAN');
+      expect(blockedAfter.worktree_path).toBe(blockedWorktreePath);
+      expect(await fs.readFile(path.join(blockedWorktreePath, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = "pending-human-approval";\n',
+      );
+    } finally {
+      handleAfter.close();
     }
   }, 30_000);
 });

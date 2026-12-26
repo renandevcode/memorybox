@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { ModelIdentity } from '@memorybox/orch-core';
 import {
   EXECUTOR_SKILL_DIR,
@@ -212,6 +213,13 @@ export class ClaudeMakerAdapter implements MakerAdapter {
         : {}),
     });
 
+    const relWorktree = path.relative(
+      path.resolve(ctx.plan.repo_path),
+      path.resolve(ctx.worktreePath),
+    );
+    const worktreeInsideRepo =
+      relWorktree === '' || (!relWorktree.startsWith('..') && !path.isAbsolute(relWorktree));
+
     return buildExecutorSandboxCommand({
       worktreeDir: ctx.worktreePath,
       skillGuidanceDir: ctx.skillGuidanceDir,
@@ -219,7 +227,12 @@ export class ClaudeMakerAdapter implements MakerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
-      maskDirs: [...(this.maskDirs ?? []), ...(ctx.orchestratorHome ? [ctx.orchestratorHome] : [])],
+      claudeRuntime: true,
+      maskDirs: [
+        ...(this.maskDirs ?? []),
+        ...(!worktreeInsideRepo ? [ctx.plan.repo_path] : []),
+        ...(ctx.orchestratorHome ? [ctx.orchestratorHome] : []),
+      ],
       hideDirs: this.hideDirs,
       command: [this.claudeBinary, ...claudeArgv],
     });

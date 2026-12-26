@@ -10,6 +10,7 @@ import type {
 import {
   DEFAULT_GATE_CATALOG,
   computeFailureFingerprint,
+  detectZeroTestsExecuted,
   evaluateScopeGuard,
   generateUlid,
   normalizeRepoRelativePath,
@@ -467,7 +468,19 @@ export async function runDeterministicGates(
             `Gate "${check.cmd}" exited with ${String(supervised.exitCode)}`);
 
       if (supervised.exitReason === 'EXITED' && supervised.exitCode === 0) {
-        status = 'passed';
+        const zeroTestsReason = detectZeroTestsExecuted(
+          check.cmd,
+          cmd.executable,
+          cmd.argv,
+          outputRedacted,
+        );
+        if (zeroTestsReason !== null) {
+          status = 'failed';
+          exitCode = 5;
+          outputRedacted = `${outputRedacted}\n${zeroTestsReason}`;
+        } else {
+          status = 'passed';
+        }
       } else if (
         supervised.exitReason === 'SPAWN_ERROR' ||
         supervised.exitReason === 'TIMEOUT_WALL' ||

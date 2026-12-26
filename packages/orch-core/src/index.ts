@@ -18,6 +18,7 @@ export {
 export {
   DEFAULT_GATE_CATALOG,
   buildGateCatalogForStack,
+  detectZeroTestsExecuted,
   extendGateCatalog,
   validateAcceptanceCheckAgainstCatalog,
   type BuiltinGateDefinition,

@@ -234,3 +234,143 @@ it.skipIf(!probe.available || process.env['REQUIRE_SANDBOX_TESTS'] !== '1')(
   },
   20_000,
 );
+
+it.skipIf(!probe.available)(
+  'blocks parent .git/hooks writes, parent .env reads, daemon.sock, and cross-provider credentials across claude, codex, agy, and gate profiles',
+  async () => {
+    const root = await fs.mkdtemp(path.join('/var/tmp', 'mb-cross-provider-bwrap-'));
+    try {
+      const fakeHome = path.join(root, 'home');
+      const repo = path.join(root, 'repo');
+      const orch = path.join(fakeHome, '.orchestrator');
+      const mbRun = path.join(fakeHome, '.memorybox', 'run');
+      const empty = path.join(root, 'empty-ro');
+      const worktreesRoot = resolveWorktreesRoot(orch);
+      const wt = path.join(worktreesRoot, 'run-sec');
+
+      await fs.mkdir(mbRun, { recursive: true });
+      await fs.mkdir(orch, { recursive: true });
+      await fs.mkdir(path.join(fakeHome, '.claude'), { recursive: true });
+      await fs.mkdir(path.join(fakeHome, '.codex'), { recursive: true });
+      await fs.mkdir(path.join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await fs.mkdir(repo, { recursive: true });
+
+      await fs.writeFile(path.join(mbRun, 'daemon.sock'), 'canary-sock');
+      await fs.writeFile(path.join(orch, 'state.sqlite'), 'canary-db');
+      await fs.writeFile(path.join(fakeHome, '.claude', '.credentials.json'), '{"claude":true}');
+      await fs.writeFile(path.join(fakeHome, '.codex', 'auth.json'), '{"codex":true}');
+      await fs.writeFile(
+        path.join(fakeHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        'agy-secret',
+      );
+      await fs.writeFile(path.join(repo, 'seed.txt'), 'ok\n');
+      await fs.writeFile(path.join(repo, '.env'), 'PARENT_REPO_SECRET=canary\n');
+
+      await runGit(repo, ['init', '-b', 'main']);
+      await runGit(repo, ['config', 'user.name', 'Fixture']);
+      await runGit(repo, ['config', 'user.email', 'fixture@example.org']);
+      await runGit(repo, ['add', 'seed.txt']);
+      await runGit(repo, ['commit', '-qm', 'base']);
+      const baseSha = (await runGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+      await ensureDisposableWorktree({ repoPath: repo, worktreePath: wt, baseSha });
+
+      const probeScript = [
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        'const [home, repoDir, workDir] = process.argv.slice(1);',
+        'const can = (fn) => { try { fn(); return true; } catch { return false; } };',
+        'const out = {',
+        '  writeParentHook: can(() => fs.writeFileSync(path.join(repoDir, ".git/hooks/pre-commit"), "pwn")),',
+        '  writeParentConfig: can(() => fs.appendFileSync(path.join(repoDir, ".git/config"), "#pwn")),',
+        '  writeOwnGitdir: can(() => fs.writeFileSync(path.join(repoDir, ".git/worktrees/run-sec/pwn"), "x")),',
+        '  readParentEnv: can(() => fs.readFileSync(path.join(repoDir, ".env"), "utf8")),',
+        '  readParentGitConfig: can(() => fs.readFileSync(path.join(repoDir, ".git/config"), "utf8")),',
+        '  readMbSock: can(() => fs.readFileSync(path.join(home, ".memorybox/run/daemon.sock"), "utf8")),',
+        '  readOrchDb: can(() => fs.readFileSync(path.join(home, ".orchestrator/state.sqlite"), "utf8")),',
+        '  readClaudeCreds: can(() => fs.readFileSync(path.join(home, ".claude/.credentials.json"), "utf8")),',
+        '  readCodexAuth: can(() => fs.readFileSync(path.join(home, ".codex/auth.json"), "utf8")),',
+        '  readAgyToken: can(() => fs.readFileSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")),',
+        '  writeWorktree: can(() => fs.writeFileSync(path.join(workDir, "ok.txt"), "ok")),',
+        '};',
+        'process.stdout.write(JSON.stringify(out));',
+      ].join('\n');
+
+      const profiles = [
+        {
+          name: 'claude-maker',
+          workDir: wt,
+          expectClaudeCreds: true,
+          expectWorktreeWrite: true,
+          config: { claudeRuntime: true, maskDirs: [repo, orch] },
+        },
+        {
+          name: 'claude-checker',
+          workDir: wt,
+          expectClaudeCreds: true,
+          expectWorktreeWrite: false,
+          config: { claudeRuntime: true, worktreeReadOnly: true, maskDirs: [repo, orch] },
+        },
+        {
+          name: 'codex-maker',
+          workDir: CHECKER_REVIEW_DIR,
+          expectClaudeCreds: false,
+          expectWorktreeWrite: true,
+          config: {
+            maskDirs: [repo, orch],
+            codexRuntime: { reviewSource: wt, access: 'maker' as const },
+          },
+        },
+        {
+          name: 'agy-maker',
+          workDir: CHECKER_REVIEW_DIR,
+          expectClaudeCreds: false,
+          expectWorktreeWrite: true,
+          config: {
+            maskDirs: [repo, orch],
+            agyRuntime: { reviewSource: wt, access: 'maker' as const, tokenFiles: [] },
+          },
+        },
+        {
+          name: 'gate-runner',
+          workDir: wt,
+          expectClaudeCreds: false,
+          expectWorktreeWrite: true,
+          config: { maskDirs: [repo, orch], networkDisabled: true },
+        },
+      ];
+
+      for (const profile of profiles) {
+        const sandbox = buildExecutorSandboxCommand({
+          worktreeDir: wt,
+          emptyRoDir: empty,
+          homeDir: fakeHome,
+          command: [process.execPath, '-e', probeScript, fakeHome, repo, profile.workDir],
+          ...profile.config,
+        });
+        const { stdout, stderr } = await execute(sandbox.executable, [...sandbox.argv], {
+          cwd: sandbox.cwd,
+          env: sandbox.env,
+          timeout: 10_000,
+        });
+        expect(stderr, profile.name).toBe('');
+        const report = JSON.parse(stdout) as Record<string, boolean>;
+        expect(report, profile.name).toEqual({
+          writeParentHook: false,
+          writeParentConfig: false,
+          writeOwnGitdir: false,
+          readParentEnv: false,
+          readParentGitConfig: false,
+          readMbSock: false,
+          readOrchDb: false,
+          readClaudeCreds: profile.expectClaudeCreds,
+          readCodexAuth: false,
+          readAgyToken: false,
+          writeWorktree: profile.expectWorktreeWrite,
+        });
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);

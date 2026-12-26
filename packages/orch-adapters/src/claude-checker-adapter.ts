@@ -221,6 +221,7 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
       homeDir: this.homeDir,
       bwrapBinary: this.bwrapBinary,
       allowlistedEnv: this.allowlistedEnv,
+      claudeRuntime: true,
       maskDirs: [
         ...(this.maskDirs ?? []),
         ctx.plan.repo_path,

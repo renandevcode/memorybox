@@ -94,6 +94,12 @@ export interface ExecutorSandboxConfig {
     readonly access?: 'maker';
     readonly credentialsFile?: string;
   };
+  /**
+   * When `true` (used by `ClaudeMakerAdapter` / `ClaudeCheckerAdapter`), keeps `~/.claude`
+   * readable for Claude Code OAuth while still masking all other provider credential directories
+   * (`~/.codex`, `~/.gemini`, `~/.config/antigravity`, `~/.cache/antigravity`).
+   */
+  readonly claudeRuntime?: boolean;
   readonly worktreeDir: string;
   readonly command: readonly string[];
   readonly emptyRoDir: string;
@@ -310,17 +316,23 @@ export function buildExecutorSandboxCommand(config: ExecutorSandboxConfig): Sand
   for (const directory of config.hideDirs ?? []) args.push('--tmpfs', directory);
   const maskDirs = new Set((config.maskDirs ?? []).map((directory) => path.resolve(directory)));
   const sensitiveMaskDirs = new Set<string>();
+  const CROSS_PROVIDER_DIRS = [
+    '.codex',
+    '.claude',
+    '.gemini',
+    '.config/antigravity',
+    '.cache/antigravity',
+  ] as const;
   for (const home of new Set([effectiveHome, realHome])) {
-    const sensitiveNames = ['.memorybox', '.orchestrator'];
-    if (codexRuntime !== undefined) sensitiveNames.push('.codex');
-    if (agyRuntime)
-      sensitiveNames.push(
-        '.codex',
-        '.claude',
-        '.gemini',
-        '.config/antigravity',
-        '.cache/antigravity',
-      );
+    const sensitiveNames: string[] = ['.memorybox', '.orchestrator'];
+    if (config.claudeRuntime === true && codexRuntime === undefined && agyRuntime === undefined) {
+      // Claude CLI needs ~/.claude for OAuth credentials; mask every other provider directory.
+      sensitiveNames.push('.codex', '.gemini', '.config/antigravity', '.cache/antigravity');
+    } else {
+      // Codex (isolated auth.json in tmpfs), agy (isolated token copy in tmpfs), and
+      // generic/gate sandboxes never need host provider credential directories.
+      sensitiveNames.push(...CROSS_PROVIDER_DIRS);
+    }
     for (const name of sensitiveNames) {
       const directory = path.resolve(path.join(home, name));
       if (pathExistsSync(directory)) {

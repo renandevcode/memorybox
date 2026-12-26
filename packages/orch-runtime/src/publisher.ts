@@ -6,6 +6,7 @@ import type { AcceptanceCheck, CheckerVerdict, PlanSpec } from '@memorybox/contr
 import {
   buildPlanBranchName,
   buildPlanBranchRef,
+  detectZeroTestsExecuted,
   extractHandoffMemoryCandidates,
   generateUlid,
   normalizeRepoRelativePath,
@@ -360,14 +361,21 @@ async function runConsolidatedDeterministicGates(input: {
       idleTimeoutMs: def.defaultTimeoutMs,
       artifactDir: path.join(input.artifactDir, check.cmd),
     });
-    if (res.exitReason !== 'EXITED' || res.exitCode !== 0) {
+    const combinedOutput = [res.stdoutRedacted, res.stderrRedacted]
+      .filter((s) => s.trim().length > 0)
+      .join('\n');
+    const zeroTestsReason =
+      res.exitReason === 'EXITED' && res.exitCode === 0
+        ? detectZeroTestsExecuted(check.cmd, cmd.executable, cmd.argv, combinedOutput)
+        : null;
+    if (res.exitReason !== 'EXITED' || res.exitCode !== 0 || zeroTestsReason !== null) {
       failedGates.push(check.cmd);
-      const excerpt = [res.stdoutRedacted, res.stderrRedacted]
+      const excerpt = [combinedOutput, zeroTestsReason ?? '']
         .filter((s) => s.trim().length > 0)
         .join('\n')
         .slice(0, 600);
       feedbackLines.push(
-        `[${check.cmd}] failed (${res.exitReason}, exit=${String(res.exitCode)}): ${excerpt}`,
+        `[${check.cmd}] failed (${res.exitReason}, exit=${String(zeroTestsReason !== null ? 5 : res.exitCode)}): ${excerpt}`,
       );
     }
   }
