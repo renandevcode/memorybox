@@ -24,9 +24,9 @@ import {
 } from '@memorybox/orch-runtime';
 import { HttpTelegramBotApiClient, TelegramHitlBot } from '@memorybox/orch-telegram';
 import { redactText } from '@memorybox/redaction';
-import { createOrchMcpServer } from './server.js';
+import { createOrchMcpServer, type OrchDoctorExecutor } from './server.js';
 
-export { createOrchMcpServer };
+export { createOrchMcpServer, type OrchDoctorExecutor };
 export {
   checkBlackboardSpec,
   compilePlanMarkdown,

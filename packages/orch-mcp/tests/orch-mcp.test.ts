@@ -71,6 +71,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const tools = [
+  'orch_doctor',
   'plan_draft',
   'plan_status',
   'plan_submit',
@@ -1300,6 +1301,191 @@ it('run_cancel via MCP terminates active child processes, reconciles run state, 
     } catch {
       // Already terminated
     }
+    await client.close();
+    handle.close();
+  }
+});
+
+it('exposes read-only orch_doctor tool with repo_path preflight, CLI text formatting, and secret redaction', async () => {
+  const root = temp();
+  const orchHome = join(root, '.orchestrator');
+  await mkdir(orchHome, { recursive: true });
+  const handle = openOrchestratorDb({ dbPath: join(orchHome, 'state.sqlite') });
+  const repo = new OrchestratorRepository(handle.db);
+  const service = new PlanSubmissionService({ repo, orchestratorHome: orchHome });
+
+  const secretGithub = 'ghp_1234567890abcdef1234567890abcdef1234';
+  const secretOpenAi = 'sk-proj-abcdefghijklmnopqrstuvwxyz1234567890';
+  const receivedCalls: Array<{ orchestratorHome?: string; socketPath?: string }> = [];
+  let includeSecretInReport = false;
+
+  const { client, call } = await connectPlanner(
+    service,
+    repo,
+    undefined,
+    orchHome,
+    async (options) => {
+      receivedCalls.push({
+        orchestratorHome: options.orchestratorHome,
+        socketPath: options.socketPath,
+      });
+      return {
+        ok: true,
+        checked_at: '2026-12-26T18:00:00.000Z',
+        user: 'tester',
+        effective_path: includeSecretInReport
+          ? `/usr/bin:Authorization: Bearer ${secretOpenAi}`
+          : '/usr/bin',
+        checks: [
+          {
+            id: 'bwrap',
+            status: 'pass',
+            message: includeSecretInReport
+              ? `bwrap ok token=${secretGithub}`
+              : 'bwrap disponível e funcional',
+            ...(includeSecretInReport
+              ? { remediation: `export OPENAI_API_KEY=${secretOpenAi}` }
+              : {}),
+          },
+        ],
+        summary: includeSecretInReport
+          ? `orch doctor OK (${secretGithub})`
+          : 'orch doctor OK (1/1 sondas verdes)',
+      };
+    },
+  );
+
+  try {
+    // 1. Read-only contract metadata in tools/list
+    const listed = await client.listTools();
+    const doctorTool = listed.tools.find((t) => t.name === 'orch_doctor');
+    expect(doctorTool).toBeDefined();
+    expect(doctorTool?.annotations).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    });
+
+    // 2. Basic execution forwards orchestratorHome and socket_path, includes formatted CLI text
+    const basic = await call<{
+      ok: boolean;
+      summary: string;
+      checks: Array<{ id: string; status: string; message: string }>;
+      text?: string;
+    }>('orch_doctor', { socket_path: '/tmp/custom-memorybox.sock' });
+    expect(basic.ok).toBe(true);
+    expect(basic.checks).toHaveLength(1);
+    expect(basic.text).toContain('orch doctor OK (1/1 sondas verdes)');
+    expect(basic.text).toContain('[OK] bwrap: bwrap disponível e funcional');
+    expect(receivedCalls[0]).toEqual({
+      orchestratorHome: orchHome,
+      socketPath: '/tmp/custom-memorybox.sock',
+    });
+
+    // 3. include_text: false omits formatted text
+    const noText = await call<{ ok: boolean; text?: string }>('orch_doctor', {
+      include_text: false,
+    });
+    expect(noText.ok).toBe(true);
+    expect(noText.text).toBeUndefined();
+
+    // 4. repo_path: clean Git repo -> repo_head pass + repo_clean pass
+    const cleanRepo = join(root, 'clean-repo');
+    await mkdir(cleanRepo, { recursive: true });
+    await writeFile(join(cleanRepo, 'README.md'), '# Clean\n', 'utf8');
+    await runGit(cleanRepo, ['init', '-b', 'main']);
+    await runGit(cleanRepo, ['add', '-A']);
+    await runGit(cleanRepo, [
+      '-c',
+      'user.name=Tester',
+      '-c',
+      'user.email=test@example.test',
+      'commit',
+      '-m',
+      'init',
+    ]);
+    const headBefore = (await runGit(cleanRepo, ['rev-parse', 'HEAD'])).stdout.trim();
+
+    const cleanReport = await call<{
+      ok: boolean;
+      checks: Array<{ id: string; status: string; message: string }>;
+      text?: string;
+    }>('orch_doctor', { repo_path: cleanRepo });
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.checks.find((c) => c.id === 'repo_head')?.status).toBe('pass');
+    expect(cleanReport.checks.find((c) => c.id === 'repo_clean')?.status).toBe('pass');
+    expect(cleanReport.text).toContain('[OK] repo_head:');
+    expect(cleanReport.text).toContain('[OK] repo_clean:');
+
+    // 5. repo_path: dirty Git repo -> repo_clean warn (still ok: true)
+    await writeFile(join(cleanRepo, 'README.md'), '# Dirty\n', 'utf8');
+    const dirtyReport = await call<{
+      ok: boolean;
+      checks: Array<{ id: string; status: string; message: string }>;
+      text?: string;
+    }>('orch_doctor', { repo_path: cleanRepo });
+    expect(dirtyReport.ok).toBe(true);
+    expect(dirtyReport.checks.find((c) => c.id === 'repo_clean')?.status).toBe('warn');
+    expect(dirtyReport.text).toContain('[AVISO] repo_clean:');
+
+    // 6. repo_path: unborn Git repo (no HEAD) -> repo_head fail (ok: false, no commit created)
+    const unbornRepo = join(root, 'unborn-repo');
+    await mkdir(unbornRepo, { recursive: true });
+    await writeFile(join(unbornRepo, 'file.txt'), 'hello\n', 'utf8');
+    await runGit(unbornRepo, ['init', '-b', 'main']);
+    const unbornResponse = await client.callTool({
+      name: 'orch_doctor',
+      arguments: { repo_path: unbornRepo },
+    });
+    expect(unbornResponse.isError).toBe(false);
+    const unbornContent = unbornResponse.content;
+    if (!Array.isArray(unbornContent) || unbornContent[0]?.type !== 'text') {
+      throw new Error('Expected text content from orch_doctor');
+    }
+    const unbornReport = JSON.parse(unbornContent[0].text) as {
+      ok: boolean;
+      checks: Array<{ id: string; status: string }>;
+      text?: string;
+    };
+    expect(unbornReport.ok).toBe(false);
+    expect(unbornReport.checks.find((c) => c.id === 'repo_head')?.status).toBe('fail');
+    expect(unbornReport.text).toContain('[FALHA] repo_head:');
+    expect((await runGit(unbornRepo, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true })).exitCode).not.toBe(0);
+
+    // 7. repo_path: non-git directory -> repo_git fail
+    const nonGitDir = join(root, 'not-a-repo');
+    await mkdir(nonGitDir, { recursive: true });
+    const nonGitReport = await call<{
+      ok: boolean;
+      checks: Array<{ id: string; status: string }>;
+    }>('orch_doctor', { repo_path: nonGitDir });
+    expect(nonGitReport.ok).toBe(false);
+    expect(nonGitReport.checks.find((c) => c.id === 'repo_git')?.status).toBe('fail');
+
+    // 8. Secret redaction: raw secrets never appear in structured payload or CLI text
+    includeSecretInReport = true;
+    const redactedResponse = await client.callTool({
+      name: 'orch_doctor',
+      arguments: {},
+    });
+    const rawSerialized = JSON.stringify(redactedResponse);
+    expect(rawSerialized).not.toContain(secretGithub);
+    expect(rawSerialized).not.toContain(secretOpenAi);
+
+    // 9. Strict Zod schema rejects unknown fields and redacts secrets in validation errors
+    const invalidResponse = await client.callTool({
+      name: 'orch_doctor',
+      arguments: { [secretGithub]: true },
+    });
+    expect(invalidResponse.isError).toBe(true);
+    expect(JSON.stringify(invalidResponse)).not.toContain(secretGithub);
+
+    // 10. Read-only contract: no SQLite rows or Git commits mutated
+    expect((await runGit(cleanRepo, ['rev-parse', 'HEAD'])).stdout.trim()).toBe(headBefore);
+    expect(repo.listPlans()).toHaveLength(0);
+    expect(repo.listTaskRuns()).toHaveLength(0);
+    expect(repo.listPlanApprovalChallenges()).toHaveLength(0);
+  } finally {
     await client.close();
     handle.close();
   }

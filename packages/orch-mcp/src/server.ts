@@ -4,12 +4,19 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
   buildWatchSnapshot,
+  formatDoctorReportCli,
+  inspectRepoPreflight,
   readConfiguredCheckerProviders,
   recoverOrchestratorState,
   removeDisposableWorktree,
+  runOrchDoctor,
   terminateProcessGroup,
   type CouncilService,
+  type DoctorCheckResult,
+  type DoctorReport,
   type PlanSubmissionService,
+  type RepoPreflightReport,
+  type RunOrchDoctorOptions,
 } from '@memorybox/orch-runtime';
 import {
   resolveDefaultOrchestratorHome,
@@ -28,6 +35,7 @@ import {
 } from './blackboard.js';
 import { redactText } from '@memorybox/redaction';
 import {
+  OrchDoctorInputSchema,
   PlanDraftInputSchema,
   PlanStatusInputSchema,
   PlanSubmitInputSchema,
@@ -61,18 +69,89 @@ function result(value: unknown, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: safeJson(value) }], isError };
 }
 
+export type OrchDoctorExecutor = (
+  options: RunOrchDoctorOptions,
+) => Promise<DoctorReport> | DoctorReport;
+
+function buildDoctorReportWithRepoPreflight(
+  baseReport: DoctorReport,
+  repoPreflight: RepoPreflightReport | undefined,
+): DoctorReport {
+  const checks: DoctorCheckResult[] = [...baseReport.checks];
+  if (repoPreflight !== undefined) {
+    if (!repoPreflight.exists || !repoPreflight.isGitRepo) {
+      checks.push({
+        id: 'repo_git',
+        status: 'fail',
+        message: `Repositório Git inacessível em ${repoPreflight.repoPath}.`,
+        remediation: 'Inicialize um repositório Git válido antes de planejar tarefas.',
+      });
+    } else {
+      checks.push(
+        repoPreflight.hasHead
+          ? {
+              id: 'repo_head',
+              status: 'pass',
+              message: `HEAD presente em ${repoPreflight.repoPath} (${repoPreflight.headSha?.slice(0, 10)}).`,
+            }
+          : {
+              id: 'repo_head',
+              status: 'fail',
+              message: `Repositório sem commit inicial (HEAD ausente) em ${repoPreflight.repoPath}.`,
+              remediation:
+                repoPreflight.initialCommitProposal?.safeToCommit === false
+                  ? `Remova segredos detectados (${repoPreflight.initialCommitProposal.secretSummary ?? 'secrets'}) e crie o commit inicial.`
+                  : 'Crie um commit inicial seguro (ou use plan_draft com create_initial_commit: true).',
+            },
+      );
+      if (repoPreflight.hasHead) {
+        checks.push(
+          repoPreflight.isDirty
+            ? {
+                id: 'repo_clean',
+                status: 'warn',
+                message: `Alterações não commitadas detectadas (${repoPreflight.uncommittedChanges.length} arquivo(s)): ${redactText(repoPreflight.uncommittedChanges.slice(0, 5).join(', ')).redacted}`,
+                remediation:
+                  'Faça commit ou revise as alterações locais antes de aprovar o plano.',
+              }
+            : {
+                id: 'repo_clean',
+                status: 'pass',
+                message: 'Árvore de trabalho limpa (zero alterações não commitadas).',
+              },
+        );
+      }
+    }
+  }
+  const failed = checks.filter((check) => check.status === 'fail');
+  const warned = checks.filter((check) => check.status === 'warn');
+  return {
+    ...baseReport,
+    ok: failed.length === 0,
+    checks,
+    summary:
+      failed.length === 0
+        ? warned.length === 0
+          ? `orch doctor OK (${checks.length}/${checks.length} sondas verdes)`
+          : `orch doctor OK com ${warned.length} aviso(s) (${checks.length - warned.length} verdes)`
+        : `orch doctor FALHOU (${failed.length} erro(s): ${failed.map((check) => check.id).join(', ')})`,
+  };
+}
+
 export function createOrchMcpServer({
   service,
   repo,
   council,
   councilSnapshot,
   orchestratorHome,
+  doctorExecutor,
 }: {
   readonly service: PlanSubmissionService;
   readonly repo?: OrchestratorRepository;
   readonly council?: CouncilService;
   readonly councilSnapshot?: (brief: unknown) => Promise<unknown>;
   readonly orchestratorHome?: string;
+  readonly doctorExecutor?: OrchDoctorExecutor;
 }): McpServer {
   if (process.env.MEMORYBOX_ROLE === 'executor') throw new Error('Executor cannot start orch-mcp');
   const server = new OrchMcpServer({ name: 'orch-mcp', version: '0.1.0' });
@@ -275,6 +354,39 @@ export function createOrchMcpServer({
       return result({
         ...snapshot,
         summary: input.short ? snapshot.short_line : snapshot.text,
+      });
+    },
+  );
+  server.registerTool(
+    'orch_doctor',
+    {
+      description:
+        'Run read-only Orchestrator environment diagnostics (binaries, sandbox, credentials, Memory Box socket, and optional repository preflight). Never mutates state or exposes secrets.',
+      inputSchema: OrchDoctorInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input) => {
+      const effectiveHome = orchestratorHome ?? resolveDefaultOrchestratorHome();
+      const executeDoctor = doctorExecutor ?? runOrchDoctor;
+      const baseReport = await executeDoctor({
+        orchestratorHome: effectiveHome,
+        socketPath: input.socket_path,
+      });
+      const repoPreflight =
+        input.repo_path !== undefined
+          ? await inspectRepoPreflight(path.resolve(input.repo_path))
+          : undefined;
+      const fullReport = buildDoctorReportWithRepoPreflight(baseReport, repoPreflight);
+      return result({
+        ...fullReport,
+        ...(input.include_text !== false
+          ? { text: redactText(formatDoctorReportCli(fullReport)).redacted }
+          : {}),
       });
     },
   );

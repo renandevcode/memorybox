@@ -125,6 +125,14 @@ export const RunWatchStatusInputSchema = z
     short: z.boolean().optional(),
   })
   .strict();
+
+export const OrchDoctorInputSchema = z
+  .object({
+    repo_path: id.optional(),
+    socket_path: id.optional(),
+    include_text: z.boolean().optional(),
+  })
+  .strict();
 export const ProviderPolicyInputSchema = z
   .object({
     allowed_providers: z.array(id).default([]),

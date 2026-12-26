@@ -2,15 +2,22 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CouncilService, PlanSubmissionService } from '@memorybox/orch-runtime';
 import type { OrchestratorRepository } from '@memorybox/orch-persistence';
-import { createOrchMcpServer } from '../src/index.js';
+import { createOrchMcpServer, type OrchDoctorExecutor } from '../src/index.js';
 
 export async function connectPlanner(
   service: PlanSubmissionService,
   repo?: OrchestratorRepository,
   council?: CouncilService,
   orchestratorHome?: string,
+  doctorExecutor?: OrchDoctorExecutor,
 ) {
-  const server = createOrchMcpServer({ service, repo, council, orchestratorHome });
+  const server = createOrchMcpServer({
+    service,
+    repo,
+    council,
+    orchestratorHome,
+    doctorExecutor,
+  });
   const client = new Client({ name: 'planner-test', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
