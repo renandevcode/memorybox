@@ -84,6 +84,9 @@ import {
   type WorkCheckpointOutput,
   type WorkLinkInput,
   type WorkLinkOutput,
+  McpContextCompileOutputSchema,
+  type McpContextCompileInput,
+  type McpContextCompileOutput,
 } from '@memorybox/core';
 import { z } from 'zod';
 import type { ZodType, ZodTypeDef } from 'zod';
@@ -394,10 +397,27 @@ export async function callDaemonHandoff(
   );
 }
 
+/** MCP-shaped `context_compile`: the same ContextCompileEngine path agents use. */
+export async function callDaemonContextCompile(
+  socketPath: string,
+  token: string,
+  params: McpContextCompileInput,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<McpContextCompileOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'context_compile',
+    params,
+    McpContextCompileOutputSchema,
+    timeoutMs,
+  );
+}
+
 export const CliSessionCaptureOutputSchema = z.object({
   queued: z.boolean(),
   job_id: z.string().nullable(),
-  reason: z.enum(['queued', 'trivial', 'queue_full']),
+  reason: z.enum(['queued', 'trivial', 'queue_full', 'already_captured']),
 });
 export type CliSessionCaptureOutput = z.infer<typeof CliSessionCaptureOutputSchema>;
 

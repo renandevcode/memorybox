@@ -167,6 +167,11 @@ export class MemoryBoxDaemon {
   }
 
   /** Test/shutdown helper: resolves when no background embedding pass is in flight. */
+  /** Resolves when the silent-capture worker has no pending or running pass (tests, shutdown). */
+  public async whenCaptureIdle(): Promise<void> {
+    await this.sessionCapture?.whenIdle();
+  }
+
   public async whenEmbeddingIndexIdle(): Promise<void> {
     await this.embeddingIndexer?.whenIdle();
   }

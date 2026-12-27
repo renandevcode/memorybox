@@ -182,6 +182,7 @@ export {
   callDaemonCliNotifySend,
   callDaemonCliSummary,
   callDaemonContextBootstrap,
+  callDaemonContextCompile,
   callDaemonHandoff,
   callDaemonHealth,
   callDaemonLintRepo,

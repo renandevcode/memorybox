@@ -19,8 +19,12 @@ export interface SessionCaptureWorkerOptions {
   readonly maxProposalsPerJob?: number;
   readonly maxPendingPerToken?: number;
   readonly retryBackoffMs?: number;
+  /** Finished (done/failed) jobs older than this are purged during a worker pass. Default 7 days. */
+  readonly retentionMs?: number;
   readonly onError?: (message: string) => void;
 }
+
+export const CAPTURE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface SessionCaptureJobInput {
   readonly token_id: string;
@@ -103,8 +107,15 @@ export class SessionCaptureWorker {
     return this.running;
   }
 
+  /** Idempotency: a transcript this token already queued (pending or done) is not queued again. */
+  public isAlreadyCaptured(tokenId: string, sourceHash: string): boolean {
+    const res = this.options.storage.hasCaptureJobForHash(tokenId, sourceHash);
+    return res.ok && res.value;
+  }
+
   private async drain(): Promise<void> {
     const { storage } = this.options;
+    this.purgeExpired();
     for (;;) {
       const claimed = storage.claimDueCaptureJob(this.options.nowIso());
       if (!claimed.ok) {
@@ -113,6 +124,15 @@ export class SessionCaptureWorker {
       }
       if (claimed.value === null) return;
       await this.process(claimed.value);
+    }
+  }
+
+  private purgeExpired(): void {
+    const retentionMs = this.options.retentionMs ?? CAPTURE_RETENTION_MS;
+    const cutoff = new Date(Date.parse(this.options.nowIso()) - retentionMs).toISOString();
+    const purged = this.options.storage.purgeFinishedCaptureJobs(cutoff);
+    if (!purged.ok) {
+      this.options.onError?.(`capture retention purge failed: ${purged.error.message}`);
     }
   }
 

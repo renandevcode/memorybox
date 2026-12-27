@@ -23,7 +23,7 @@ export const CliSessionCaptureInputSchema = z.object({
 export interface CliSessionCaptureOutput {
   readonly queued: boolean;
   readonly job_id: string | null;
-  readonly reason: 'queued' | 'trivial' | 'queue_full';
+  readonly reason: 'queued' | 'trivial' | 'queue_full' | 'already_captured';
 }
 
 /**
@@ -68,6 +68,9 @@ export function handleCliSessionCapture(
   }
 
   const sourceHash = createHash('sha256').update(redacted, 'utf8').digest('hex');
+  if (worker.isAlreadyCaptured(session.token_id, sourceHash)) {
+    return ok({ queued: false, job_id: null, reason: 'already_captured' });
+  }
   const enqueued = worker.enqueue({
     token_id: session.token_id,
     client_kind: session.client_kind,

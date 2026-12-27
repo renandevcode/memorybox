@@ -448,10 +448,11 @@ describe('silent capture pipeline (daemon integration)', () => {
       projectId: PROJECT_ID,
       limit: 100,
     });
-    await router.dispatch(session, 'cli_session_capture', {
+    const again = await router.dispatch(session, 'cli_session_capture', {
       repo_path: PROJECT_PATH,
       transcript_text: text,
     });
+    expect(again.ok && again.value).toMatchObject({ queued: false, reason: 'already_captured' });
     await worker.whenIdle();
     const after2 = storage.listCaptureDedupCandidates({
       tenantId: null,
@@ -528,6 +529,45 @@ describe('silent capture pipeline (daemon integration)', () => {
     );
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.message).toContain('restricted');
+    storage.close();
+  });
+
+  it('retention runs inside the worker cycle: finished jobs past 7 days are purged, recent ones kept', async () => {
+    const storage = openStorage();
+    const session = makeSession();
+    const text = transcript([DECISION_LINE]);
+    const hash = 'b'.repeat(64);
+    const t0 = '2026-12-01T10:00:00.000Z';
+    const first = makeWorker(storage, new HeuristicCandidateExtractor(), { nowIso: () => t0 });
+    first.enqueue({
+      token_id: session.token_id,
+      client_kind: 'cli',
+      user_id: 'renan',
+      tenant_id: null,
+      project_id: PROJECT_ID,
+      text_redacted: text,
+      source_hash: hash,
+      captured_at: t0,
+    });
+    await first.whenIdle();
+    expect(storage.hasCaptureJobForHash(session.token_id, hash)).toEqual({ ok: true, value: true });
+
+    const oneDayLater = makeWorker(storage, new HeuristicCandidateExtractor(), {
+      nowIso: () => '2026-12-02T10:00:00.000Z',
+    });
+    oneDayLater.schedule();
+    await oneDayLater.whenIdle();
+    expect(storage.hasCaptureJobForHash(session.token_id, hash)).toEqual({ ok: true, value: true });
+
+    const eightDaysLater = makeWorker(storage, new HeuristicCandidateExtractor(), {
+      nowIso: () => '2026-12-09T10:00:00.000Z',
+    });
+    eightDaysLater.schedule();
+    await eightDaysLater.whenIdle();
+    expect(storage.hasCaptureJobForHash(session.token_id, hash)).toEqual({
+      ok: true,
+      value: false,
+    });
     storage.close();
   });
 });

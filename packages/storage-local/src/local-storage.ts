@@ -209,6 +209,14 @@ export class LocalStorage implements LeaseStateRepository {
     return this.db.failCaptureJob(job, message, nextAttemptIso, maxAttempts, nowIso);
   }
 
+  public purgeFinishedCaptureJobs(cutoffIso: string): Result<number, StorageError> {
+    return this.db.purgeFinishedCaptureJobs(cutoffIso);
+  }
+
+  public hasCaptureJobForHash(tokenId: string, sourceHash: string): Result<boolean, StorageError> {
+    return this.db.hasCaptureJobForHash(tokenId, sourceHash);
+  }
+
   public listCaptureDedupCandidates(input: {
     readonly tenantId: string | null;
     readonly projectId: string;

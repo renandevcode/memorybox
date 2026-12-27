@@ -2697,9 +2697,10 @@ export class LocalDatabase {
 
   public completeCaptureJob(id: string, nowIso: string): Result<void, StorageError> {
     try {
+      // Terminal: the raw (already redacted) transcript is dropped; source_hash stays for idempotency.
       this.db
         .prepare(
-          "UPDATE capture_queue SET status = 'done', last_error = NULL, updated_at = ? WHERE id = ?",
+          "UPDATE capture_queue SET status = 'done', text_redacted = '', last_error = NULL, updated_at = ? WHERE id = ?",
         )
         .run(nowIso, id);
       return ok(undefined);
@@ -2718,14 +2719,43 @@ export class LocalDatabase {
   ): Result<void, StorageError> {
     try {
       const status = job.attempts >= maxAttempts ? 'failed' : 'pending';
+      // Terminal failures drop the raw text too; retryable ones keep it for the next attempt.
       this.db
         .prepare(
-          'UPDATE capture_queue SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?',
+          `UPDATE capture_queue SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ?,
+             text_redacted = CASE WHEN ? = 'failed' THEN '' ELSE text_redacted END
+           WHERE id = ?`,
         )
-        .run(status, message.slice(0, 500), nextAttemptIso, nowIso, job.id);
+        .run(status, message.slice(0, 500), nextAttemptIso, nowIso, status, job.id);
       return ok(undefined);
     } catch (cause) {
       return err(new StorageError('SQLITE_ERROR', 'Failed to record capture failure', { cause }));
+    }
+  }
+
+  /** Deletes finished (done/failed) jobs whose completion is older than the cutoff. Returns the count. */
+  public purgeFinishedCaptureJobs(cutoffIso: string): Result<number, StorageError> {
+    try {
+      const info = this.db
+        .prepare("DELETE FROM capture_queue WHERE status IN ('done', 'failed') AND updated_at < ?")
+        .run(cutoffIso);
+      return ok(info.changes);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to purge capture jobs', { cause }));
+    }
+  }
+
+  /** True when this token already produced a pending or done job for the same redacted transcript. */
+  public hasCaptureJobForHash(tokenId: string, sourceHash: string): Result<boolean, StorageError> {
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT 1 AS hit FROM capture_queue WHERE token_id = ? AND source_hash = ? AND status IN ('pending', 'done') LIMIT 1",
+        )
+        .get(tokenId, sourceHash) as { hit: number } | undefined;
+      return ok(row !== undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to check capture job', { cause }));
     }
   }
 
