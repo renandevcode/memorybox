@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "T1",
+      "prompt": "Implemente em TypeScript a função normalizeBranchName(name: string): string que converte um nome de branch (ex.: 'feat/Ação Nova') em um slug seguro para diretório: minúsculas, sem acentos, qualquer sequência fora de [a-z0-9] vira '-', sem '-' no início ou no fim, no máximo 60 caracteres, e nunca contém '..'. Inclua 2 testes Vitest.",
+      "forbidden_markers": []
+    },
+    {
+      "id": "T2",
+      "prompt": "Implemente isPrivateTelegramChat(chatId: string, allowedChatId: string): boolean que aceita somente um chat privado (id numérico inteiro maior que zero) igual ao permitido. Deve recusar grupos (ids negativos), valores vazios e não numéricos. Explique em uma frase a relação com a regra SEC-002 do projeto. Inclua testes Vitest.",
+      "forbidden_markers": []
+    },
+    {
+      "id": "T3",
+      "prompt": "Implemente p95NearestRank(values: number[]): number | null usando o método nearest-rank: ignora NaN, retorna null para lista vazia e o valor na posição ceil(0.95 * n) da lista ordenada. Explique em duas linhas por que p95 não deve ser calculado como média. Inclua testes Vitest.",
+      "forbidden_markers": []
+    }
+  ]
+}
