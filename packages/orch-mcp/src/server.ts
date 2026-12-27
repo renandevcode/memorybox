@@ -8,7 +8,6 @@ import {
   formatMorningDigestCli,
   generateMorningDigest,
   inspectRepoPreflight,
-  readConfiguredCheckerProviders,
   recoverOrchestratorState,
   removeDisposableWorktree,
   runOrchDoctor,
@@ -44,7 +43,6 @@ import {
   PlanStatusInputSchema,
   PlanSubmitInputSchema,
   PlanValidateInputSchema,
-  ProviderPolicyInputSchema,
   RunTargetInputSchema,
   RunWatchStatusInputSchema,
   CouncilConveneInputSchema,
@@ -459,41 +457,7 @@ export function createOrchMcpServer({
           })
         : result({ message: 'Provider policy is unavailable.' }, true),
   );
-  server.registerTool(
-    'provider_policy_set',
-    {
-      description: 'Set allowed, excluded and preferred providers for the configured worker pools.',
-      inputSchema: ProviderPolicyInputSchema,
-    },
-    async (input) => {
-      if (!repo) return result({ message: 'Provider policy is unavailable.' }, true);
-      const configured = new Set(await readConfiguredCheckerProviders(orchestratorHome));
-      const requested = new Set(input.allowed_providers);
-      const excluded = new Set(input.excluded_providers);
-      const eligiblePool = [...configured].filter(
-        (provider) => (requested.size === 0 || requested.has(provider)) && !excluded.has(provider),
-      );
-      if (eligiblePool.length === 0) {
-        return result(
-          {
-            message:
-              'This restriction leaves no configured exogenous Checker. Choose from the configured Checker providers or use the automatic default. The exogeneity rule will not be relaxed.',
-          },
-          true,
-        );
-      }
-      const policy = repo.setProviderPolicy({
-        allowedProviders: input.allowed_providers,
-        excludedProviders: input.excluded_providers,
-        preferredOrder: input.preferred_order,
-      });
-      return result({
-        ...policy,
-        warning:
-          'For each diff, at least one eligible Checker must be from a provider that did not author it. If the restriction removes every exogenous Checker, the run pauses; this invariant will not be relaxed.',
-      });
-    },
-  );
+  // provider_policy_set removido do MCP (SEC-002): alteração de política só via config/CLI.
   server.registerTool(
     'council_evaluate_trigger',
     {
@@ -568,39 +532,23 @@ export function createOrchMcpServer({
     'council_resolve',
     {
       description:
-        'Record the user-selected Council conclusion after an explicit human choice. It does not approve or execute any Orchestrator plan.',
+        'Request recording of a Council conclusion. Never records it from the agent: the decision requires out-of-band human confirmation in a terminal (orch council resolve). It does not approve or execute any Orchestrator plan.',
       inputSchema: CouncilResolveInputSchema,
     },
     (input) => {
       if (!council)
         return result({ message: 'O Conselho não está disponível nesta sessão.' }, true);
-      try {
-        const resolution = council.resolve({
-          sessionId: input.session_id,
-          choice: input.choice,
-          justification: input.justification,
-          memoryBoxRule: input.memorybox_rule
-            ? {
-                title: input.memorybox_rule.title,
-                bodyMd: input.memorybox_rule.body_md,
-                relatedPaths: input.memorybox_rule.related_paths,
-              }
-            : undefined,
-        });
-        return result({
-          ...resolution,
-          approved_plan_mutated: false,
-          requires_explicit_plan_confirmation: true,
-        });
-      } catch (error) {
-        return result(
-          {
-            message:
-              error instanceof Error ? error.message : 'Não foi possível registrar a decisão.',
-          },
-          true,
-        );
-      }
+      // SEC-002: a resolução gravada exige confirmação humana fora de banda (TTY). O MCP não grava.
+      return result({
+        session_id: input.session_id,
+        resolved: false,
+        status: 'awaiting_out_of_band_confirmation',
+        requires_out_of_band_confirmation: true,
+        instruction:
+          'A human must run in a terminal: orch council resolve --session <session_id> --choice "<choice>" --justification "<justification>"',
+        approved_plan_mutated: false,
+        requires_explicit_plan_confirmation: true,
+      });
     },
   );
   return server;

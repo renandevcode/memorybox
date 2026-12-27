@@ -78,7 +78,6 @@ const tools = [
   'plan_submit',
   'plan_validate',
   'provider_policy_get',
-  'provider_policy_set',
   'run_cancel',
   'run_resume',
   'run_watch_status',
@@ -389,25 +388,15 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
       new CouncilService(repo, councilModels),
     );
     try {
+      // SEC-002: provider_policy_set não existe mais no MCP; a política é definida só pela config/CLI.
+      repo.setProviderPolicy({
+        allowedProviders: ['openai'],
+        excludedProviders: [],
+        preferredOrder: ['openai'],
+      });
       expect(
-        await call('provider_policy_set', {
-          allowed_providers: ['openai'],
-          excluded_providers: [],
-          preferred_order: ['openai'],
-        }),
-      ).toMatchObject({ allowed_providers: ['openai'] });
-      expect(
-        (
-          await client.callTool({
-            name: 'provider_policy_set',
-            arguments: {
-              allowed_providers: ['anthropic'],
-              excluded_providers: [],
-              preferred_order: [],
-            },
-          })
-        ).isError,
-      ).toBe(true);
+        (await client.listTools()).tools.some((tool) => tool.name === 'provider_policy_set'),
+      ).toBe(false);
       expect(await call('provider_policy_get', {})).toMatchObject({
         allowed_providers: ['openai'],
       });
@@ -441,19 +430,31 @@ it('sets provider policy without relaxing exogeneity and compiles blackboard pla
       });
       expect(councilRun.state).toBe('SYNTHESIZED');
       expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('SYNTHESIZED');
+      // SEC-002: o MCP NÃO grava a resolução; exige confirmação humana fora de banda.
       expect(
         await call('council_resolve', {
           explicit_user_choice: true,
           session_id: councilRun.session_id,
           choice: 'Use the additive migration.',
           justification: 'The rollback test covers the principal risk.',
-          memorybox_rule: {
-            title: 'Prefer additive schema changes',
-            body_md: 'Use additive migrations and preserve rollback paths.',
-            related_paths: ['packages/storage/migrations'],
-          },
         }),
-      ).toMatchObject({ session_id: councilRun.session_id, choice: 'Use the additive migration.' });
+      ).toMatchObject({
+        resolved: false,
+        status: 'awaiting_out_of_band_confirmation',
+        approved_plan_mutated: false,
+      });
+      expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('SYNTHESIZED');
+      // Simula a confirmação humana fora de banda (caminho do CLI `orch council resolve`).
+      new CouncilService(repo, []).resolve({
+        sessionId: councilRun.session_id,
+        choice: 'Use the additive migration.',
+        justification: 'The rollback test covers the principal risk.',
+        memoryBoxRule: {
+          title: 'Prefer additive schema changes',
+          bodyMd: 'Use additive migrations and preserve rollback paths.',
+          relatedPaths: ['packages/storage/migrations'],
+        },
+      });
       expect(repo.getCouncilSession(councilRun.session_id)?.state).toBe('RESOLVED');
       expect(repo.getCouncilResolution(councilRun.session_id)?.choice).toBe(
         'Use the additive migration.',
