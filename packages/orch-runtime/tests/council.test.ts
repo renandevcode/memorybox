@@ -50,7 +50,7 @@ function setup(models: readonly CouncilModel[], reserved = false) {
   return {
     repo: new OrchestratorRepository(handle.db),
     close: () => handle.close(),
-    service: new CouncilService(new OrchestratorRepository(handle.db), models, () => reserved),
+    service: new CouncilService(new OrchestratorRepository(handle.db), models, () => reserved, 0),
   };
 }
 const policy = { allowedProviders: [], excludedProviders: [], preferredOrder: [] };
@@ -86,6 +86,32 @@ describe('Council orchestration', () => {
       expect(stored.reviews).toHaveLength(4);
     } finally {
       fixture.close();
+    }
+  });
+
+  it('waits a bounded time for a Checker reservation to clear, then proceeds (no starvation, no preemption)', async () => {
+    const root = path.join(os.tmpdir(), `council-wait-${Math.random().toString(16).slice(2)}`);
+    roots.push(root);
+    const handle = openOrchestratorDb({ dbPath: path.join(root, 'state.sqlite') });
+    let polls = 0;
+    const calls: number[] = [];
+    const service = new CouncilService(
+      new OrchestratorRepository(handle.db),
+      [model('openai', review('A'), review('A'), calls)],
+      () => {
+        polls += 1;
+        return polls <= 3;
+      },
+      5_000,
+      async () => undefined,
+    );
+    try {
+      const result = await service.convene({ brief, contextSnapshot: {}, ...policy });
+      expect(polls).toBeGreaterThan(3);
+      expect(result.state).not.toBe('WAITING_CAPACITY');
+      expect(calls.length).toBeGreaterThan(0);
+    } finally {
+      handle.close();
     }
   });
 
