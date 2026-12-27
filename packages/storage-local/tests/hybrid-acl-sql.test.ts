@@ -238,3 +238,47 @@ describe('SEC-009 ACL enforced in SQL for compile listing (listActiveItemsForCom
     expect(empty.ok && empty.value).toEqual([]);
   });
 });
+
+describe('row validation memo (mapRowToMemoryItem)', () => {
+  it('returns equal items for repeated reads, with independent copies that never alias the cache', async () => {
+    const db = await openTempDb();
+    const item = makeItem({
+      token: 'memoriaxyz',
+      related_paths: ['packages/a.ts'],
+      audience: ['orchestrator'],
+    });
+    expect(db.upsertMemoryItem(item).ok).toBe(true);
+    const access = { scopes: ['project'] as const, tenantId: null };
+
+    const first = db.getMemoryItemById(item.id, access);
+    expect(first.ok).toBe(true);
+    if (!first.ok || first.value === null) return;
+    // Mutate the first copy aggressively; the next read must be unaffected.
+    first.value.related_paths.push('mutated.ts');
+    first.value.provenance.author_id = 'mutated';
+    first.value.audience?.push('mutated');
+
+    const second = db.getMemoryItemById(item.id, access);
+    expect(second.ok).toBe(true);
+    if (!second.ok || second.value === null) return;
+    expect(second.value.related_paths).toEqual(['packages/a.ts']);
+    expect(second.value.provenance.author_id).toBe('renan');
+    expect(second.value.audience).toEqual(['orchestrator']);
+    expect(second.value).not.toBe(first.value);
+  });
+
+  it('reflects a changed row immediately (cache key covers every mapped column)', async () => {
+    const db = await openTempDb();
+    const item = makeItem({ token: 'mudancaxyz' });
+    expect(db.upsertMemoryItem(item).ok).toBe(true);
+    const access = { scopes: ['project'] as const, tenantId: null };
+
+    const before = db.getMemoryItemById(item.id, access);
+    expect(before.ok && before.value?.title).toBe(item.title);
+
+    const changed = { ...item, title: 'Titulo novo sem cache velho', version: item.version + 1 };
+    expect(db.upsertMemoryItem(changed).ok).toBe(true);
+    const after = db.getMemoryItemById(item.id, access);
+    expect(after.ok && after.value?.title).toBe('Titulo novo sem cache velho');
+  });
+});

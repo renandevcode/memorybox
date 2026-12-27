@@ -635,7 +635,81 @@ function parseJsonColumn(raw: string, column: string): Result<unknown, StorageEr
   }
 }
 
+/**
+ * Memo of Zod-validated MemoryItems keyed by every raw column `mapRowToMemoryItem` reads.
+ * The validated output is a pure function of those columns, so an identical row always yields
+ * the identical output. Only successful validations are cached (failures re-run and fail closed),
+ * and callers always receive a fresh copy (the cached object is never exposed).
+ */
+const VALIDATED_ITEM_CACHE_MAX = 4096;
+const validatedItemCache = new Map<string, MemoryItem>();
+
+function validatedItemCacheKey(row: MemoryItemRow): string {
+  // Length-prefixed encoding: unambiguous for any text, and `null` has its own token.
+  const fields = [
+    row.id,
+    row.tenant_id,
+    row.project_id,
+    row.scope,
+    row.epistemic_type,
+    row.lifecycle,
+    row.origin,
+    row.title,
+    row.summary,
+    row.body_md,
+    row.valid_from,
+    row.valid_to,
+    row.replaces_id,
+    row.authority,
+    row.anchor,
+    row.audience_json,
+    row.related_paths_json,
+    row.commit_sha,
+    row.provenance_json,
+    row.version,
+    row.content_hash,
+    row.updated_at,
+  ];
+  let key = '';
+  for (const field of fields) {
+    if (field === null || field === undefined) {
+      key += 'n';
+    } else {
+      const text = String(field);
+      key += `${String(text.length)}:${text}`;
+    }
+  }
+  return key;
+}
+
+/** Copies every nested container of a MemoryItem (all nested values are flat strings/arrays). */
+function cloneMemoryItem(item: MemoryItem): MemoryItem {
+  return {
+    ...item,
+    related_paths: [...item.related_paths],
+    provenance: { ...item.provenance },
+    ...(item.audience !== undefined ? { audience: [...item.audience] } : {}),
+  };
+}
+
 function mapRowToMemoryItem(row: MemoryItemRow): Result<MemoryItem, StorageError> {
+  const key = validatedItemCacheKey(row);
+  const cached = validatedItemCache.get(key);
+  if (cached !== undefined) {
+    return ok(cloneMemoryItem(cached));
+  }
+  const mapped = mapRowToMemoryItemUncached(row);
+  if (mapped.ok) {
+    if (validatedItemCache.size >= VALIDATED_ITEM_CACHE_MAX) {
+      validatedItemCache.clear();
+    }
+    validatedItemCache.set(key, cloneMemoryItem(mapped.value));
+    return ok(cloneMemoryItem(mapped.value));
+  }
+  return mapped;
+}
+
+function mapRowToMemoryItemUncached(row: MemoryItemRow): Result<MemoryItem, StorageError> {
   const relatedPaths = parseJsonColumn(row.related_paths_json, 'related_paths_json');
   if (!relatedPaths.ok) {
     return relatedPaths;
