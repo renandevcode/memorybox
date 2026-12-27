@@ -107,6 +107,7 @@ import {
 } from './skill-packs.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
+import { buildCheckpointRecordedEnvelope, isCheckpointEligible } from './checkpoint-outbox.js';
 import { prospectiveDiffAuthorsFor, sanitizeModelIdentity } from './prospective-authors.js';
 
 export type MakerOutcomeKind =
@@ -430,6 +431,34 @@ export class OrchestratorRunner {
   private readonly emptyRoDirOverride?: string;
   private readonly holderId: string;
   private readonly sourceId: string;
+
+  /**
+   * F3.2: builds a `checkpoint.recorded` envelope for an atomic outbox write in the same
+   * transaction as the TaskRun transition. Returns undefined (no emission) unless the plan has a
+   * WorkItem and the explicit processing policy allows external transmission.
+   */
+  private checkpointOutbox(input: {
+    readonly runId: string;
+    readonly fencingToken: number | undefined;
+    readonly workItemId: string | undefined;
+    readonly toState: string;
+  }): OutboxEventEnvelope | undefined {
+    if (input.workItemId === undefined) return undefined;
+    if (!isCheckpointEligible({ policy: this.processingPolicy, classification: 'project' })) {
+      return undefined;
+    }
+    return buildCheckpointRecordedEnvelope({
+      sourceId: this.sourceId,
+      runId: input.runId,
+      workItemId: input.workItemId,
+      checkpointId: generateUlid(),
+      seq: this.repo.peekNextStreamSeq(`run:${input.runId}`),
+      ...(input.fencingToken !== undefined ? { fencingToken: input.fencingToken } : {}),
+      occurredAt: new Date().toISOString(),
+      summary: `Run entrou em ${input.toState}; retomar pelo estado persistido.`,
+      nextSteps: [],
+    });
+  }
   private readonly allowEmptyDiff: boolean;
   private readonly allowDirectIntegration: boolean;
   private readonly decisionTtlMs: number;
@@ -933,6 +962,12 @@ export class OrchestratorRunner {
       this.repo.transitionTaskRun({
         runId: run.run_id,
         toState: 'WAITING_CAPACITY',
+        outboxEnvelope: this.checkpointOutbox({
+          runId: run.run_id,
+          fencingToken: undefined,
+          workItemId: run.work_item_id ?? undefined,
+          toState: 'WAITING_CAPACITY',
+        }),
         eventType: 'workers.waiting_capacity',
         updates: {
           capacity_resume_state: run.state === 'QUEUED' ? 'QUEUED' : 'RETRY_QUEUED',
@@ -1970,6 +2005,12 @@ export class OrchestratorRunner {
           return this.repo.transitionTaskRun({
             runId,
             toState: 'RETRY_QUEUED',
+            outboxEnvelope: this.checkpointOutbox({
+              runId,
+              fencingToken: undefined,
+              workItemId: plan.work_item_id,
+              toState: 'RETRY_QUEUED',
+            }),
             eventType: 'attempt.maker_cli_error_failover',
             eventPayload: {
               attempt_id: attempt.attempt_id,
@@ -2015,6 +2056,12 @@ export class OrchestratorRunner {
       return this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: undefined,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         eventType: 'attempt.infra_requeued',
         eventPayload: {
           attempt_id: attempt.attempt_id,
@@ -2475,6 +2522,12 @@ export class OrchestratorRunner {
       return this.repo.transitionTaskRun({
         runId,
         toState: 'WAITING_QUOTA',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'WAITING_QUOTA',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'checker.waiting_quota',
         eventPayload: {
@@ -2752,6 +2805,12 @@ export class OrchestratorRunner {
       const requeued = this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'checker.rejected_retry_queued',
         eventPayload: {
@@ -2928,6 +2987,12 @@ export class OrchestratorRunner {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'WAITING_CAPACITY',
+          outboxEnvelope: this.checkpointOutbox({
+            runId,
+            fencingToken: undefined,
+            workItemId: plan.work_item_id,
+            toState: 'WAITING_CAPACITY',
+          }),
           eventType: 'checker.waiting_capacity',
           updates: { capacity_resume_state: currentState },
         });
@@ -3245,6 +3310,12 @@ export class OrchestratorRunner {
       const requeued = this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'gate.failed_retry_queued',
         eventPayload: {
@@ -3430,6 +3501,12 @@ export class OrchestratorRunner {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'WAITING_CAPACITY',
+          outboxEnvelope: this.checkpointOutbox({
+            runId,
+            fencingToken: fencingToken,
+            workItemId: plan.work_item_id,
+            toState: 'WAITING_CAPACITY',
+          }),
           expectedFencingToken: fencingToken,
           eventType: 'checker.waiting_capacity',
           updates: {
