@@ -1,0 +1,88 @@
+import type { Scope } from '@memorybox/core';
+
+/**
+ * Pure helpers for hybrid (structural + FTS5/BM25) candidate selection in `context.compile()`.
+ * No I/O, no clocks, no randomness: identical inputs always yield identical outputs.
+ */
+
+export interface LexicalHit {
+  readonly id: string;
+  readonly score: number;
+}
+
+/** Maximum number of FTS5 hits hydrated per compile (bounds latency and briefing noise). */
+export const LEXICAL_CANDIDATE_LIMIT = 20;
+
+/**
+ * Maps each hit id to its 0-based rank in the order returned by storage (already BM25-sorted).
+ * Duplicated ids keep their first (best) rank. Hits with non-finite scores are ignored.
+ */
+export function lexicalRankMap(hits: readonly LexicalHit[]): ReadonlyMap<string, number> {
+  const ranks = new Map<string, number>();
+  for (const hit of hits) {
+    if (!Number.isFinite(hit.score) || ranks.has(hit.id)) {
+      continue;
+    }
+    ranks.set(hit.id, ranks.size);
+  }
+  return ranks;
+}
+
+/**
+ * Merges structural candidates with lexical-only candidates, deduplicating by id.
+ * Structural entries win on duplicates and keep their original relative order; lexical entries
+ * whose id is already structural are dropped (the same item must never be briefed twice).
+ */
+export function mergeCandidatesById<T extends { readonly id: string }>(
+  structural: readonly T[],
+  lexical: readonly T[],
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const entry of structural) {
+    if (!seen.has(entry.id)) {
+      seen.add(entry.id);
+      merged.push(entry);
+    }
+  }
+  for (const entry of lexical) {
+    if (!seen.has(entry.id)) {
+      seen.add(entry.id);
+      merged.push(entry);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Ids to hydrate from storage: lexical hit ids in rank order, deduplicated, capped at `limit`.
+ */
+export function selectLexicalHydrationIds(
+  hits: readonly LexicalHit[],
+  limit: number = LEXICAL_CANDIDATE_LIMIT,
+): string[] {
+  return [...lexicalRankMap(hits).keys()].slice(0, Math.max(0, limit));
+}
+
+/**
+ * Sort key for lexical relevance: a hit beats a non-hit; among hits, lower rank wins.
+ */
+export function compareLexicalRank(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a - b;
+}
+
+/**
+ * Layering precedence `org > project > personal` (lower rank = higher precedence).
+ */
+export const SCOPE_PRECEDENCE: Readonly<Record<Scope, number>> = {
+  org: 1,
+  project: 2,
+  personal: 3,
+};
+
+export function scopePrecedenceRank(scope: Scope): number {
+  return SCOPE_PRECEDENCE[scope];
+}

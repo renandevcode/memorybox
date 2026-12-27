@@ -36,9 +36,26 @@ import type { SessionRecord } from '../auth/token-store.js';
 import { formatAutonomousBriefingCard, formatCompactBriefingCard } from '../context-compiler.js';
 import { DaemonError } from '../errors.js';
 import { estimateMarkdownTokens, truncateText } from '../token-budget.js';
+import {
+  LEXICAL_CANDIDATE_LIMIT,
+  compareLexicalRank,
+  lexicalRankMap,
+  mergeCandidatesById,
+  scopePrecedenceRank,
+  selectLexicalHydrationIds,
+} from './hybrid-candidates.js';
 
 const EXTERNAL_CLOUD_PROVIDERS = new Set(['claude-code', 'codex', 'antigravity']);
 const RESTRICTED_AUDIENCE_TAGS = new Set(['restricted', 'personal-only', 'private', 'human-only']);
+
+/**
+ * Optional, non-contractual inputs for `compile()`. Kept outside `PrepareContextRequest` so the
+ * published `@memorybox/contracts` schema is not changed.
+ */
+export interface ContextCompileExtras {
+  /** Free-text query for FTS5/BM25 lexical candidates. Absent or blank = no lexical source. */
+  readonly query?: string;
+}
 
 const AUTHORITY_PRIORITY: Readonly<Record<Authority, number>> = {
   policy: 1,
@@ -227,6 +244,7 @@ export class ContextCompileEngine {
   public compile(
     session: SessionRecord,
     request: PrepareContextRequest,
+    extras?: ContextCompileExtras,
   ): Result<PrepareContextResponse, DaemonError> {
     const startedMs = this.clockMs();
     const nowDate = this.now();
@@ -365,18 +383,21 @@ export class ContextCompileEngine {
       }
     }
 
+    // SEC-009 ACL, enforced in SQL for every candidate source (structural and lexical).
+    const aclFilter = {
+      scopes: effectiveScopes,
+      tenantId: effectiveTenantId,
+      projectId: repoId,
+      allowedProjectIds: session.allowed_project_ids,
+      includeGlobalPersonal: isInteractive && effectiveScopes.includes('personal'),
+      excludeAudienceTags: isInteractive ? undefined : [...RESTRICTED_AUDIENCE_TAGS],
+      asOf: nowIso,
+    } as const;
+
     // Load active, temporally valid MemoryItems (SQL ACL enforced)
     const activeItemsRes =
       effectiveScopes.length > 0
-        ? this.storage.listActiveItemsForCompile({
-            scopes: effectiveScopes,
-            tenantId: effectiveTenantId,
-            projectId: repoId,
-            allowedProjectIds: session.allowed_project_ids,
-            includeGlobalPersonal: isInteractive && effectiveScopes.includes('personal'),
-            asOf: nowIso,
-            limit: 500,
-          })
+        ? this.storage.listActiveItemsForCompile({ ...aclFilter, limit: 500 })
         : ok<MemoryItem[]>([]);
 
     if (!activeItemsRes.ok) {
@@ -488,30 +509,109 @@ export class ContextCompileEngine {
       }
     }
 
-    // Deterministic selection order (B0-B):
-    // (1) authorization & validity -> (2) applicability/affinity -> (3) authority/epistemic -> (4) token budget
+    // -------------------------------------------------------------------------
+    // Phase 2b (HYBRID LEXICAL CANDIDATES — only when a non-blank query is supplied):
+    // FTS5/BM25 hits are a second candidate source. They are hydrated through the same SQL ACL
+    // (`listActiveItemsForCompile` with `ids`), so they can never widen the structural ACL.
+    // Absent/blank query => no lexical work and no degradation (deterministic, unchanged output).
+    // Checker briefings never use lexical candidates (SEC-006 isolation).
+    // -------------------------------------------------------------------------
+    const lexicalQuery = extras?.query?.trim() ?? '';
+    let lexicalRanks: ReadonlyMap<string, number> = new Map<string, number>();
+    let lexicalItems: MemoryItem[] = [];
+    if (
+      lexicalQuery.length > 0 &&
+      !isChecker &&
+      !blockedBeforeEnrichment &&
+      effectiveScopes.length > 0
+    ) {
+      if (elapsedMs() >= deadlineMs) {
+        deadlineExceeded = true;
+        degradations.add('DEADLINE_EXCEEDED');
+        warnings.push('Deadline reached before lexical (FTS5) candidates; omitted');
+      } else {
+        const hitsRes = this.storage.searchWithScores({
+          query: lexicalQuery,
+          scopes: effectiveScopes,
+          tenantId: effectiveTenantId,
+          projectId: repoId,
+          includeOrgScope: true,
+          includeGlobalPersonal: aclFilter.includeGlobalPersonal,
+          allowedProjectIds: session.allowed_project_ids,
+          excludeAudienceTags: aclFilter.excludeAudienceTags,
+          asOf: nowIso,
+          limit: LEXICAL_CANDIDATE_LIMIT,
+        });
+        if (!hitsRes.ok) {
+          degradations.add('INDEX_STALE');
+          warnings.push(
+            `FTS5 lexical search unavailable (${hitsRes.error.code}); compiled from structural candidates only`,
+          );
+        } else {
+          const hits = hitsRes.value.map((entry) => ({ id: entry.card.id, score: entry.score }));
+          lexicalRanks = lexicalRankMap(hits);
+          // Hits already loaded by the structural query (same SQL ACL) need no second hydration.
+          const structuralIds = new Set(activeItemsRes.value.map((item) => item.id));
+          const hydrationIds = selectLexicalHydrationIds(hits, LEXICAL_CANDIDATE_LIMIT).filter(
+            (id) => !structuralIds.has(id),
+          );
+          if (hydrationIds.length > 0) {
+            const hydrated = this.storage.listActiveItemsForCompile({
+              ...aclFilter,
+              ids: hydrationIds,
+              limit: hydrationIds.length,
+            });
+            if (hydrated.ok) {
+              lexicalItems = hydrated.value;
+            } else {
+              degradations.add('INDEX_STALE');
+              warnings.push(
+                `Lexical candidate hydration failed (${hydrated.error.code}); compiled from structural candidates only`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Deterministic selection order (B0-B), extended for hybrid retrieval:
+    // (1) authorization & validity -> (2) applicability/affinity -> (3) scope precedence
+    // (org > project > personal) -> (4) authority/epistemic -> (5) lexical relevance -> (6) recency -> (7) token budget
     interface ScoredItem {
       readonly item: MemoryItem;
       readonly affinity: number;
+      readonly scopeRank: number;
       readonly authorityRank: number;
       readonly epistemicRank: number;
+      readonly lexicalRank: number | null;
     }
 
-    const authorizedItems = activeItemsRes.value.filter((item) => isItemAllowedForRole(item, role));
+    const authorizedStructural = activeItemsRes.value.filter((item) =>
+      isItemAllowedForRole(item, role),
+    );
+    const authorizedLexical = lexicalItems.filter((item) => isItemAllowedForRole(item, role));
+    // Revision reflects the structural knowledge set only, so it stays query-independent.
+    const authorizedItems = authorizedStructural;
+    const candidatePool = mergeCandidatesById(authorizedStructural, authorizedLexical);
+
     const scoredItems: ScoredItem[] = [];
-    for (const item of authorizedItems) {
+    for (const item of candidatePool) {
       const affinity = scoreMemoryItemAffinity(
         item,
         moduleResolution,
         request.repository.touches_paths,
         codeGraphHints,
       );
-      if (affinity > 0) {
+      const lexicalRank = lexicalRanks.get(item.id) ?? null;
+      // Structural candidates need affinity > 0 (unchanged). Lexical-only hits are admitted with affinity 0.
+      if (affinity > 0 || lexicalRank !== null) {
         scoredItems.push({
           item,
           affinity,
+          scopeRank: scopePrecedenceRank(item.scope),
           authorityRank: AUTHORITY_PRIORITY[effectiveAuthority(item)],
           epistemicRank: EPISTEMIC_PRIORITY[item.epistemic_type],
+          lexicalRank,
         });
       }
     }
@@ -520,11 +620,18 @@ export class ContextCompileEngine {
       if (a.affinity !== b.affinity) {
         return b.affinity - a.affinity;
       }
+      if (a.scopeRank !== b.scopeRank) {
+        return a.scopeRank - b.scopeRank;
+      }
       if (a.authorityRank !== b.authorityRank) {
         return a.authorityRank - b.authorityRank;
       }
       if (a.epistemicRank !== b.epistemicRank) {
         return a.epistemicRank - b.epistemicRank;
+      }
+      const lexicalOrder = compareLexicalRank(a.lexicalRank, b.lexicalRank);
+      if (lexicalOrder !== 0) {
+        return lexicalOrder;
       }
       if (a.item.updated_at !== b.item.updated_at) {
         return b.item.updated_at.localeCompare(a.item.updated_at);
@@ -532,11 +639,15 @@ export class ContextCompileEngine {
       return b.item.id.localeCompare(a.item.id);
     });
 
-    const mandatoryItems = scoredItems.filter((entry) => isMandatoryItem(entry.item));
+    // Lexical-only hits (affinity 0) are never mandatory: they must not create fail-closed
+    // MANDATORY_POLICY_MISSING states just because a query matched them.
+    const isMandatoryCandidate = (entry: ScoredItem): boolean =>
+      entry.affinity > 0 && isMandatoryItem(entry.item);
+    const mandatoryItems = scoredItems.filter((entry) => isMandatoryCandidate(entry));
     const applicablePolicyItems = mandatoryItems.filter(
       (entry) => effectiveAuthority(entry.item) === 'policy',
     );
-    const optionalItems = scoredItems.filter((entry) => !isMandatoryItem(entry.item));
+    const optionalItems = scoredItems.filter((entry) => !isMandatoryCandidate(entry));
 
     const knowledgeRevision = computeRevisionHash('know', authorizedItems);
     const policyRevision = computeRevisionHash(
@@ -887,6 +998,7 @@ export function handleContextCompile(
   ctx: ContextCompileHandlerContext,
   session: SessionRecord,
   params: unknown,
+  extras?: ContextCompileExtras,
 ): Result<PrepareContextResponse, DaemonError> {
   const capCheck = assertHasCapability(session, 'context:compile');
   if (!capCheck.ok) {
@@ -922,5 +1034,5 @@ export function handleContextCompile(
     clockMs: ctx.clockMs,
   });
 
-  return engine.compile(session, parsed.data);
+  return engine.compile(session, parsed.data, extras);
 }
