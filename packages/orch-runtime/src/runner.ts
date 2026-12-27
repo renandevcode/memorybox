@@ -107,23 +107,7 @@ import {
 } from './skill-packs.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
-
-function sanitizeModelIdentity(identity: ModelIdentity): ModelIdentity {
-  const modelProvider = redactText(identity.model_provider).redacted;
-  const modelId = redactText(identity.model_id).redacted;
-  const quotaPoolId = redactText(identity.quota_pool_id).redacted;
-  return {
-    adapter: identity.adapter,
-    model_provider: modelProvider,
-    model_id: modelId,
-    quota_pool_id: quotaPoolId,
-    identity_verified:
-      identity.identity_verified &&
-      modelProvider === identity.model_provider &&
-      modelId === identity.model_id &&
-      quotaPoolId === identity.quota_pool_id,
-  };
-}
+import { prospectiveDiffAuthorsFor, sanitizeModelIdentity } from './prospective-authors.js';
 
 export type MakerOutcomeKind =
   | 'COMPLETED'
@@ -1025,10 +1009,11 @@ export class OrchestratorRunner {
   }
 
   private prospectiveDiffAuthors(run: TaskRunRecord, maker: MakerExecutor): (string | null)[] {
-    const authors = this.repo.listDiffAuthors(run.run_id);
-    if (run.pending_review_hash !== null) return [...authors];
-    const makerIdentity = sanitizeModelIdentity(maker.modelIdentity);
-    return [...authors, makerIdentity.identity_verified ? makerIdentity.model_provider : null];
+    return prospectiveDiffAuthorsFor({
+      authors: this.repo.listDiffAuthors(run.run_id),
+      pendingReviewHash: run.pending_review_hash,
+      makerIdentity: maker.modelIdentity,
+    });
   }
 
   /**
