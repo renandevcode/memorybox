@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { z } = createRequire(path.join(ROOT, 'packages/contracts/package.json'))('zod');
+export { z };
 
 export const LABELS = ['A', 'B', 'C', 'D'];
 
