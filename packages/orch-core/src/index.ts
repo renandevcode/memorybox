@@ -118,6 +118,7 @@ export {
   type ReviewPolicyDecision,
   type ValidateExogenousCheckerInput,
 } from './review-policy.js';
+export * from './auto-unlock-policy.js';
 
 export {
   hasSelfOrDowngradeViolation,
