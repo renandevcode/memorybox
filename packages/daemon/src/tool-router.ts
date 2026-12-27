@@ -308,7 +308,17 @@ export class ToolRouter {
       return tgHitlCheck;
     }
 
-    const route = this.routeTable()[method];
+    // Guarda explícita (hardening): método fora da tabela, inclusive chaves de protótipo
+    // (ex.: "toString"), responde erro seguro em vez de lançar TypeError.
+    const table = this.routeTable();
+    if (!Object.hasOwn(table, method)) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Unknown daemon method', {
+          details: { method: String(method) },
+        }),
+      );
+    }
+    const route = table[method];
     if (route.serialized) {
       return this.writeMutex.runExclusive(async () => route.run(session, params));
     }

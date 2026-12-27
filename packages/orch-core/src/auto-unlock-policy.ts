@@ -89,3 +89,61 @@ export function triageAutoUnlockForCheckerResult(
     estimatedConsultCostUsd: AUTO_UNLOCK_COST_CAP_USD,
   });
 }
+
+/** Limite rígido do payload enviado à consulta exógena (caracteres do diff + gates). */
+export const CONSULT_MAX_PAYLOAD_CHARS = 24_000;
+/** Sobrecarga fixa do prompt da consulta (instruções), em caracteres. */
+export const CONSULT_PROMPT_OVERHEAD_CHARS = 4_000;
+/** Teto de saída assumido na estimativa (tokens). */
+export const CONSULT_MAX_OUTPUT_TOKENS = 1_024;
+/** Conversão conservadora caracteres -> tokens (menos caracteres por token = estimativa maior). */
+export const CONSULT_CHARS_PER_TOKEN = 3;
+
+export type ConsultPreflightDecision =
+  | { readonly action: 'PROCEED'; readonly estimateUsd: number }
+  | {
+      readonly action: 'SKIP';
+      readonly reason:
+        | 'CONSULT_COST_ABOVE_CAP'
+        | 'PAYLOAD_TOO_LARGE'
+        | 'ESTIMATE_UNAVAILABLE'
+        | 'PRECHECK_COST_ABOVE_CAP';
+      readonly estimateUsd?: number;
+    };
+
+/**
+ * Pré-check conservador ANTES da chamada da consulta (fail-closed).
+ * - Custo da revisão original acima do teto: não consulta.
+ * - Payload acima do limite rígido: não consulta (sem diff parcial).
+ * - Sem tokens medidos na revisão original: a taxa é desconhecida, então não consulta.
+ * - Estimativa = (tokens de entrada estimados + teto de saída) x taxa medida (custo/tokens).
+ *   A taxa é combinada (entrada e saída juntas), limitação registrada no relatório.
+ */
+export function evaluateConsultPreflight(input: {
+  readonly capUsd: number;
+  readonly firstCheckerCostUsd: number;
+  readonly firstCheckerTokens: number;
+  readonly payloadChars: number;
+}): ConsultPreflightDecision {
+  if (!Number.isFinite(input.firstCheckerCostUsd) || input.firstCheckerCostUsd < 0) {
+    return { action: 'SKIP', reason: 'ESTIMATE_UNAVAILABLE' };
+  }
+  if (input.firstCheckerCostUsd > input.capUsd) {
+    return { action: 'SKIP', reason: 'CONSULT_COST_ABOVE_CAP' };
+  }
+  if (input.payloadChars > CONSULT_MAX_PAYLOAD_CHARS) {
+    return { action: 'SKIP', reason: 'PAYLOAD_TOO_LARGE' };
+  }
+  if (!Number.isFinite(input.firstCheckerTokens) || input.firstCheckerTokens <= 0) {
+    return { action: 'SKIP', reason: 'ESTIMATE_UNAVAILABLE' };
+  }
+  const ratePerToken = input.firstCheckerCostUsd / input.firstCheckerTokens;
+  const inputTokens = Math.ceil(
+    (input.payloadChars + CONSULT_PROMPT_OVERHEAD_CHARS) / CONSULT_CHARS_PER_TOKEN,
+  );
+  const estimateUsd = (inputTokens + CONSULT_MAX_OUTPUT_TOKENS) * ratePerToken;
+  if (estimateUsd > input.capUsd) {
+    return { action: 'SKIP', reason: 'PRECHECK_COST_ABOVE_CAP', estimateUsd };
+  }
+  return { action: 'PROCEED', estimateUsd };
+}
