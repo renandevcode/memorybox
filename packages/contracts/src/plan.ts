@@ -197,6 +197,18 @@ export const CheckerEvidenceSchema = z
   });
 export type CheckerEvidence = z.infer<typeof CheckerEvidenceSchema>;
 
+/**
+ * Categoria da ambiguidade apontada pelo Checker (auto-destrave, F3.4).
+ * Ausente/inválida = fail-closed: nunca aciona auto-destrave.
+ */
+export const AmbiguityCategorySchema = z.enum([
+  'technical_implementation',
+  'product',
+  'public_contract',
+  'security',
+]);
+export type AmbiguityCategory = z.infer<typeof AmbiguityCategorySchema>;
+
 export const CheckerResultSchema = z
   .object({
     verdict: CheckerVerdictSchema,
@@ -205,6 +217,7 @@ export const CheckerResultSchema = z
     evidence: z.array(CheckerEvidenceSchema).default([]),
     concerns: z.array(z.string().min(1)).default([]),
     unavailable_reason: z.string().min(1).optional(),
+    ambiguity_category: AmbiguityCategorySchema.optional(),
   })
   .superRefine((result, ctx) => {
     if (result.verdict === 'REJECTED_WITH_EVIDENCE' && result.evidence.length === 0) {

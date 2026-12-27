@@ -5,7 +5,7 @@ describe('auto-unlock policy (F3.4)', () => {
   it('allows exactly one technical exogenous consult within the USD 0.25 cap', () => {
     expect(
       decideAutoUnlock({
-        category: 'technical',
+        category: 'technical_implementation',
         exogenousConsultsUsed: 0,
         estimatedConsultCostUsd: 0.1,
       }),
@@ -16,7 +16,7 @@ describe('auto-unlock policy (F3.4)', () => {
   it('escalates to HOLD after the single consult is spent', () => {
     expect(
       decideAutoUnlock({
-        category: 'technical',
+        category: 'technical_implementation',
         exogenousConsultsUsed: 1,
         estimatedConsultCostUsd: 0.1,
       }),
@@ -26,14 +26,14 @@ describe('auto-unlock policy (F3.4)', () => {
   it('holds when the estimated cost is above the cap, unknown, or non-finite', () => {
     expect(
       decideAutoUnlock({
-        category: 'technical',
+        category: 'technical_implementation',
         exogenousConsultsUsed: 0,
         estimatedConsultCostUsd: 0.26,
       }),
     ).toEqual({ action: 'HOLD_FOR_HUMAN', reason: 'CONSULT_COST_ABOVE_CAP' });
     expect(
       decideAutoUnlock({
-        category: 'technical',
+        category: 'technical_implementation',
         exogenousConsultsUsed: 0,
         estimatedConsultCostUsd: Number.NaN,
       }),
@@ -51,7 +51,7 @@ describe('auto-unlock policy (F3.4)', () => {
   it('never consults when any SEC-* rule is referenced, even for a technical doubt', () => {
     expect(
       decideAutoUnlock({
-        category: 'technical',
+        category: 'technical_implementation',
         referencedRuleIds: ['SEC-005'],
         exogenousConsultsUsed: 0,
         estimatedConsultCostUsd: 0,

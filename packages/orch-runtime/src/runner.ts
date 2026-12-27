@@ -46,6 +46,7 @@ import {
   type ModelIdentity,
   type TaskBudgets,
   type WorktreeFileChange,
+  triageAutoUnlockForCheckerResult,
 } from '@memorybox/orch-core';
 import type {
   AttemptRecord,
@@ -2694,6 +2695,7 @@ export class OrchestratorRunner {
           reason: decision.reason,
           detail: decision.detail,
           concerns: checkerResult.concerns,
+          auto_unlock: triageAutoUnlockForCheckerResult(checkerResult),
         },
         updates: {
           blocked_reason: redactText(decision.detail).redacted,
