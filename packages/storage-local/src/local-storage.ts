@@ -104,6 +104,7 @@ export interface ReindexReport {
 export class LocalStorage implements LeaseStateRepository {
   public readonly vault: PersonalVault;
   public readonly db: LocalDatabase;
+  private activeItemListener: (() => void) | null = null;
 
   private constructor(vault: PersonalVault, db: LocalDatabase) {
     this.vault = vault;
@@ -154,6 +155,7 @@ export class LocalStorage implements LeaseStateRepository {
     if (!indexed.ok) {
       return indexed;
     }
+    this.notifyIfActive(written.value.item);
 
     return written;
   }
@@ -162,7 +164,29 @@ export class LocalStorage implements LeaseStateRepository {
     item: MemoryItem,
     filePath: string | null = null,
   ): Result<void, StorageError> {
-    return this.db.upsertMemoryItem(item, filePath);
+    const result = this.db.upsertMemoryItem(item, filePath);
+    if (result.ok) {
+      this.notifyIfActive(item);
+    }
+    return result;
+  }
+
+  /**
+   * Registers the single listener told when an `active` item is written (saved or promoted).
+   * The listener must only schedule work: it runs synchronously inside the write path.
+   */
+  public onActiveItemWritten(listener: (() => void) | null): void {
+    this.activeItemListener = listener;
+  }
+
+  private notifyIfActive(item: MemoryItem): void {
+    if (item.lifecycle === 'active' && this.activeItemListener !== null) {
+      this.activeItemListener();
+    }
+  }
+
+  public deleteMemoryItemEmbeddings(modelId: string): Result<number, StorageError> {
+    return this.db.deleteMemoryItemEmbeddings(modelId);
   }
 
   public getById(id: string, access: ReadAccessFilter): Result<MemoryItem | null, StorageError> {

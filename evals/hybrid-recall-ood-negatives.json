@@ -1,0 +1,126 @@
+{
+  "name": "memorybox-hybrid-recall-ood-negatives-v0",
+  "description": "Out-of-domain negatives: none of these topics exist in the eval corpus; any returned item is a clean_negative failure.",
+  "queries": [
+    {
+      "id": "OD01",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "receita de bolo de cenoura com cobertura de chocolate",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD02",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "previsão do tempo para amanhã em Florianópolis",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD03",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "história da Revolução Francesa e a queda da Bastilha",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD04",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "tutorial de pintura em aquarela para iniciantes",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD05",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "melhor vinho tinto para acompanhar churrasco",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD06",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "sintomas de gripe e quando procurar um médico",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD07",
+      "stratum": "negative_out_of_domain",
+      "lang": "pt",
+      "repo_key": "repo_memorybox",
+      "query": "cotação do dólar fechou em alta hoje",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD08",
+      "stratum": "negative_out_of_domain",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "how to bake sourdough bread at home",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD09",
+      "stratum": "negative_out_of_domain",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "best hiking trails in Patagonia for beginners",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD10",
+      "stratum": "negative_out_of_domain",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "symphony orchestra seating arrangement history",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD11",
+      "stratum": "negative_out_of_domain",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "dog grooming tips for long-haired breeds",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    },
+    {
+      "id": "OD12",
+      "stratum": "negative_out_of_domain",
+      "lang": "en",
+      "repo_key": "repo_memorybox",
+      "query": "Mars rover landing site selection in 2021",
+      "relevant_keys": [],
+      "expect_empty": true,
+      "forbidden_keys": []
+    }
+  ]
+}

@@ -189,3 +189,8 @@ export class LocalEmbedder implements QueryEmbedder {
     }
   }
 }
+
+/** An embedder that can also embed stored passages (indexing). LocalEmbedder implements both. */
+export interface EmbeddingProvider extends QueryEmbedder {
+  embedPassage(text: string): Promise<Float32Array>;
+}

@@ -24,6 +24,7 @@
     "eval:consolidated": "node scripts/eval-consolidated-memory.mjs",
     "eval:compile-latency": "node scripts/eval-compile-latency.mjs",
     "embeddings:setup": "node scripts/embeddings-setup.mjs",
+    "embeddings:reindex": "node scripts/embeddings-reindex.mjs",
     "eval:blind-jury": "node scripts/eval-blind-jury.mjs",
     "eval:blind-jury:run": "node scripts/eval-blind-jury-run.mjs",
     "smoke:live": "node scripts/smoke-live-handoff.mjs"

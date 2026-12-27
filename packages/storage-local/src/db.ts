@@ -2616,6 +2616,20 @@ export class LocalDatabase {
     }
   }
 
+  /** Removes every embedding stored for `modelId` (forced reindex). */
+  public deleteMemoryItemEmbeddings(modelId: string): Result<number, StorageError> {
+    try {
+      return ok(
+        this.db.prepare('DELETE FROM memory_item_embeddings WHERE model_id = ?').run(modelId)
+          .changes,
+      );
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to delete memory item embeddings', { cause }),
+      );
+    }
+  }
+
   /**
    * Vector similarity over ONLY the rows admitted by the compile ACL (SEC-009): the visibility
    * predicate is the same SQL used by `listActiveItemsForCompile`, applied before any cosine is

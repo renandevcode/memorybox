@@ -176,7 +176,7 @@ describe('offline runtime behaviour', () => {
     await expect(embedder.embedQuery('x')).rejects.toMatchObject({ code: 'DIMENSION_MISMATCH' });
   });
 
-  it('pins the E5 query prefix and uses the default manifest model id', () => {
+  it('uses the default manifest model id and dimensionality', () => {
     const embedder = new LocalEmbedder({ modelsDir: tempDir() });
     expect(embedder.modelId).toContain(EMBEDDING_MODEL_REVISION.slice(0, 8));
     expect(embedder.dims).toBe(384);

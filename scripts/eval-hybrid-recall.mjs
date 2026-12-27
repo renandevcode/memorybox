@@ -21,6 +21,7 @@ import { parseArgs } from 'node:util';
 
 const USAGE = `Usage: node scripts/eval-hybrid-recall.mjs [options]
   --dataset <path>     Dataset JSON (default: evals/bm25-recall-pt-en.json)
+  --extra-queries <p>  Extra out-of-domain negatives appended to the queries (default: evals/hybrid-recall-ood-negatives.json)
   --min-cosine <x>     Vector admission threshold (default: EMBEDDING_MIN_COSINE from the daemon)
   --models-dir <dir>   Models root (default: ~/.memorybox/models)
   --json               Print the full report as JSON
@@ -421,6 +422,7 @@ async function main() {
       args: process.argv.slice(2),
       options: {
         dataset: { type: 'string' },
+        'extra-queries': { type: 'string' },
         'min-cosine': { type: 'string' },
         'models-dir': { type: 'string' },
         json: { type: 'boolean', default: false },
@@ -467,6 +469,11 @@ async function main() {
     ? path.resolve(parsed.values.dataset)
     : resolveDefaultDatasetPath();
   const dataset = JSON.parse(await fs.readFile(datasetPath, 'utf8'));
+  const extraPath = parsed.values['extra-queries']
+    ? path.resolve(parsed.values['extra-queries'])
+    : path.join(path.dirname(datasetPath), 'hybrid-recall-ood-negatives.json');
+  const extra = JSON.parse(await fs.readFile(extraPath, 'utf8'));
+  dataset.queries = [...dataset.queries, ...extra.queries];
   const modelsDir = parsed.values['models-dir']
     ? path.resolve(parsed.values['models-dir'])
     : path.join(os.homedir(), '.memorybox', 'models');

@@ -92,11 +92,13 @@ export const RRF_K = 60;
 /** Max vector hits admitted per compile (before fusion). */
 export const VECTOR_CANDIDATE_LIMIT = 20;
 /**
- * Minimum cosine similarity for a vector hit to be admitted. Chosen on the 40-query recall set
- * (scripts/eval-hybrid-recall.mjs) as the value that keeps clean-negative queries empty; it is
- * fitted on that same set, and at this value PT<->EN recall is below target (see the report).
+ * Minimum cosine similarity for a vector hit to be admitted (paraphrase-multilingual-MiniLM-L12-v2).
+ * Calibrated ONLY on out-of-domain negatives (evals/hybrid-recall-ood-negatives.json): their highest
+ * top-1 cosine is 0.261, so 0.30 rejects all of them with margin. The lowest cosine of any relevant
+ * in-domain item in the recall set is 0.356, so no relevant hit is cut by this value (verification,
+ * not a fit). In-domain near-miss negatives are reported separately, not used for calibration.
  */
-export const EMBEDDING_MIN_COSINE = 0.88;
+export const EMBEDDING_MIN_COSINE = 0.3;
 
 export interface FusedRank {
   readonly id: string;

@@ -1,18 +1,19 @@
 /**
- * Pinned local embedding model (Etapa 1b). Single source of truth for:
+ * Pinned local embedding model (Etapa 1b, paraphrase-multilingual-MiniLM-L12-v2 INT8). Single source of truth for:
  *  - the upstream revision (`resolve/<revision>/...` URLs are immutable);
  *  - every artifact's exact size and SHA-256 (verified before any load: fail-closed on mismatch);
- *  - the E5 input prefixes and output dimensionality.
+ *  - the input prefixes (none for this model) and output dimensionality.
  *
  * Changing any value here is a model change: it invalidates stored embeddings (model_id changes).
  */
-export const EMBEDDING_MODEL_REPO = 'Xenova/multilingual-e5-small';
-export const EMBEDDING_MODEL_REVISION = '761b726dd34fb83930e26aab4e9ac3899aa1fa78';
+export const EMBEDDING_MODEL_REPO = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
+export const EMBEDDING_MODEL_REVISION = '2c4055b12046f11709e9df2c122e59ffbdc2f900';
 /** Stored in `memory_item_embeddings.model_id`. Includes repo, revision and quantization. */
 export const EMBEDDING_MODEL_ID = `${EMBEDDING_MODEL_REPO}@${EMBEDDING_MODEL_REVISION.slice(0, 8)}:q8`;
 export const EMBEDDING_DIMS = 384;
-export const EMBEDDING_QUERY_PREFIX = 'query: ';
-export const EMBEDDING_PASSAGE_PREFIX = 'passage: ';
+/** paraphrase-multilingual models take raw text (no E5-style prefixes). */
+export const EMBEDDING_QUERY_PREFIX = '';
+export const EMBEDDING_PASSAGE_PREFIX = '';
 /** Transformers.js dtype that maps to `onnx/model_quantized.onnx` (INT8). */
 export const EMBEDDING_DTYPE = 'q8';
 
@@ -25,28 +26,28 @@ export interface PinnedModelFile {
 export const EMBEDDING_MODEL_FILES: readonly PinnedModelFile[] = [
   {
     path: 'config.json',
-    sizeBytes: 658,
-    sha256: 'cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1',
+    sizeBytes: 673,
+    sha256: '05b570bff786faa5c4604152aa16f19f77ed6dfc31e47dd0f3dd987078693ac7',
   },
   {
     path: 'tokenizer.json',
-    sizeBytes: 17082730,
-    sha256: '0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39',
+    sizeBytes: 17082913,
+    sha256: 'b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441',
   },
   {
     path: 'tokenizer_config.json',
-    sizeBytes: 443,
-    sha256: 'a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b',
+    sizeBytes: 496,
+    sha256: '3f5961b9ac86288cccdb97f32fb848d6187c78e1603958c53f3ea1f296b7d8a2',
   },
   {
     path: 'special_tokens_map.json',
-    sizeBytes: 167,
-    sha256: 'd05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7',
+    sizeBytes: 280,
+    sha256: '06e405a36dfe4b9604f484f6a1e619af1a7f7d09e34a8555eb0b77b66318067f',
   },
   {
     path: 'onnx/model_quantized.onnx',
-    sizeBytes: 118308185,
-    sha256: 'f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193',
+    sizeBytes: 118308126,
+    sha256: '66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc',
   },
 ];
 
