@@ -37,10 +37,12 @@ import { formatAutonomousBriefingCard, formatCompactBriefingCard } from '../cont
 import { DaemonError } from '../errors.js';
 import { estimateMarkdownTokens, truncateText } from '../token-budget.js';
 import {
+  EMBEDDING_MIN_COSINE,
   LEXICAL_CANDIDATE_LIMIT,
+  VECTOR_CANDIDATE_LIMIT,
   compareLexicalRank,
-  lexicalRankMap,
   mergeCandidatesById,
+  reciprocalRankFusion,
   scopePrecedenceRank,
   selectLexicalHydrationIds,
 } from './hybrid-candidates.js';
@@ -55,6 +57,10 @@ const RESTRICTED_AUDIENCE_TAGS = new Set(['restricted', 'personal-only', 'privat
 export interface ContextCompileExtras {
   /** Free-text query for FTS5/BM25 lexical candidates. Absent or blank = no lexical source. */
   readonly query?: string;
+  /** Pre-computed query embedding (L2-normalized) and the model that produced it (Etapa 1b). */
+  readonly queryEmbedding?: { readonly modelId: string; readonly vector: Float32Array };
+  /** Set when the local model could not be used; surfaced as a warning, never as a failure. */
+  readonly embeddingUnavailableReason?: string;
 }
 
 const AUTHORITY_PRIORITY: Readonly<Record<Authority, number>> = {
@@ -517,6 +523,8 @@ export class ContextCompileEngine {
     // Checker briefings never use lexical candidates (SEC-006 isolation).
     // -------------------------------------------------------------------------
     const lexicalQuery = extras?.query?.trim() ?? '';
+    // `lexicalRanks` holds the fused retrieval rank (0-based) of each candidate: BM25 alone,
+    // or RRF(BM25, vector) when a query embedding is available. Hits are never mandatory.
     let lexicalRanks: ReadonlyMap<string, number> = new Map<string, number>();
     let lexicalItems: MemoryItem[] = [];
     if (
@@ -548,13 +556,45 @@ export class ContextCompileEngine {
             `FTS5 lexical search unavailable (${hitsRes.error.code}); compiled from structural candidates only`,
           );
         } else {
-          const hits = hitsRes.value.map((entry) => ({ id: entry.card.id, score: entry.score }));
-          lexicalRanks = lexicalRankMap(hits);
+          const lexicalOrder = selectLexicalHydrationIds(
+            hitsRes.value.map((entry) => ({ id: entry.card.id, score: entry.score })),
+            LEXICAL_CANDIDATE_LIMIT,
+          );
+
+          // Vector retrieval (Etapa 1b): ACL is applied in SQL inside searchEmbeddingsForCompile,
+          // before any cosine is computed. Only the query embedding is computed at request time.
+          let vectorOrder: string[] = [];
+          if (extras?.queryEmbedding !== undefined) {
+            const vectorRes = this.storage.searchEmbeddingsForCompile({
+              ...aclFilter,
+              modelId: extras.queryEmbedding.modelId,
+              queryVector: extras.queryEmbedding.vector,
+              minCosine: EMBEDDING_MIN_COSINE,
+              limit: VECTOR_CANDIDATE_LIMIT,
+            });
+            if (vectorRes.ok) {
+              vectorOrder = vectorRes.value.map((entry) => entry.id);
+            } else {
+              degradations.add('INDEX_STALE');
+              warnings.push(
+                `Vector search unavailable (${vectorRes.error.code}); compiled with FTS5/BM25 only`,
+              );
+            }
+          } else if (extras?.embeddingUnavailableReason !== undefined) {
+            warnings.push(
+              `EMBEDDINGS_UNAVAILABLE: ${extras.embeddingUnavailableReason}; compiled with FTS5/BM25 only`,
+            );
+          }
+
+          const fused = reciprocalRankFusion(
+            vectorOrder.length > 0 ? [lexicalOrder, vectorOrder] : [lexicalOrder],
+          );
+          const fusedIds = fused.map((entry) => entry.id);
+          lexicalRanks = new Map(fusedIds.map((id, index) => [id, index]));
+
           // Hits already loaded by the structural query (same SQL ACL) need no second hydration.
           const structuralIds = new Set(activeItemsRes.value.map((item) => item.id));
-          const hydrationIds = selectLexicalHydrationIds(hits, LEXICAL_CANDIDATE_LIMIT).filter(
-            (id) => !structuralIds.has(id),
-          );
+          const hydrationIds = fusedIds.filter((id) => !structuralIds.has(id));
           if (hydrationIds.length > 0) {
             const hydrated = this.storage.listActiveItemsForCompile({
               ...aclFilter,

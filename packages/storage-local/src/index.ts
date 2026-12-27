@@ -28,6 +28,7 @@ export {
   type SearchableDocumentFields,
 } from './fts-query.js';
 export { LOCAL_SCHEMA_DDL } from './schema.js';
+export { cosineSimilarity, float32FromBlob, float32ToBlob } from './embeddings.js';
 export {
   V2ContextStore,
   type AppendWorkCheckpointInput,
@@ -45,6 +46,10 @@ export {
   LocalDatabase,
   MAX_SEARCH_LIMIT,
   type ActiveItemsForCompileFilter,
+  type CompileEmbeddingSearchInput,
+  type EmbeddingCandidate,
+  type EmbeddingUpsertInput,
+  type ScoredItemId,
   type ActiveItemsForLintFilter,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,

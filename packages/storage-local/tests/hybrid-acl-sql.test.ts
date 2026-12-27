@@ -282,3 +282,187 @@ describe('row validation memo (mapRowToMemoryItem)', () => {
     expect(after.ok && after.value?.title).toBe('Titulo novo sem cache velho');
   });
 });
+
+describe('vector search (memory_item_embeddings) — SQL ACL before cosine', () => {
+  const DIMS = 384;
+  const unit = (axis: number): Float32Array => {
+    const v = new Float32Array(DIMS);
+    v[axis] = 1;
+    return v;
+  };
+
+  it('a forbidden item with similarity 1.0 never leaks (ACL is applied in SQL, not post-filtered)', async () => {
+    const db = await openTempDb();
+    const query = unit(0);
+    const allowed = makeItem({
+      token: 'vetorok',
+      project_id: 'repo_acl',
+      updated_at: '2026-12-20T12:00:00.000Z',
+    });
+    const otherProject = makeItem({ token: 'vetorok', project_id: 'repo_other' });
+    const superseded = makeItem({
+      token: 'vetorok',
+      project_id: 'repo_acl',
+      lifecycle: 'superseded',
+    });
+    const restricted = makeItem({
+      token: 'vetorok',
+      project_id: 'repo_acl',
+      audience: ['Restricted'],
+    });
+    for (const item of [allowed, otherProject, superseded, restricted]) {
+      expect(db.upsertMemoryItem(item).ok).toBe(true);
+    }
+    expect(
+      db.upsertMemoryItemEmbeddings(
+        [allowed, otherProject, superseded, restricted].map((item) => ({
+          item_id: item.id,
+          model_id: 'test-model',
+          content_hash: item.content_hash,
+          vector: query,
+          updated_at: AS_OF,
+        })),
+      ).ok,
+    ).toBe(true);
+
+    const res = db.searchEmbeddingsForCompile({
+      scopes: ['project', 'org'],
+      tenantId: null,
+      projectId: 'repo_acl',
+      allowedProjectIds: ['repo_acl'],
+      includeGlobalPersonal: false,
+      excludeAudienceTags: ['restricted'],
+      asOf: AS_OF,
+      modelId: 'test-model',
+      queryVector: query,
+      minCosine: 0.5,
+      limit: 20,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value.map((entry) => entry.id)).toEqual([allowed.id]);
+    expect(res.value[0]?.score).toBeCloseTo(1, 5);
+  });
+
+  it('empty allowedProjectIds yields no vector hits for project items', async () => {
+    const db = await openTempDb();
+    const item = makeItem({ token: 'vetorvazio', project_id: 'repo_acl' });
+    expect(db.upsertMemoryItem(item).ok).toBe(true);
+    expect(
+      db.upsertMemoryItemEmbeddings([
+        {
+          item_id: item.id,
+          model_id: 'test-model',
+          content_hash: item.content_hash,
+          vector: unit(1),
+          updated_at: AS_OF,
+        },
+      ]).ok,
+    ).toBe(true);
+    const res = db.searchEmbeddingsForCompile({
+      scopes: ['project'],
+      tenantId: null,
+      projectId: 'repo_acl',
+      allowedProjectIds: [],
+      includeGlobalPersonal: false,
+      asOf: AS_OF,
+      modelId: 'test-model',
+      queryVector: unit(1),
+      minCosine: 0.5,
+      limit: 20,
+    });
+    expect(res.ok && res.value.length).toBe(0);
+  });
+
+  it('applies minCosine, ranks by score desc, and ignores other models', async () => {
+    const db = await openTempDb();
+    const near = makeItem({ token: 'limiarperto', project_id: 'repo_acl' });
+    const far = makeItem({ token: 'limiarlonge', project_id: 'repo_acl' });
+    const otherModel = makeItem({ token: 'limiarmodelo', project_id: 'repo_acl' });
+    for (const item of [near, far, otherModel]) {
+      expect(db.upsertMemoryItem(item).ok).toBe(true);
+    }
+    const nearVec = new Float32Array(DIMS);
+    nearVec[0] = 0.9;
+    nearVec[1] = 0.1;
+    const farVec = new Float32Array(DIMS);
+    farVec[0] = 0.5;
+    farVec[1] = 0.866;
+    expect(
+      db.upsertMemoryItemEmbeddings([
+        {
+          item_id: near.id,
+          model_id: 'test-model',
+          content_hash: near.content_hash,
+          vector: nearVec,
+          updated_at: AS_OF,
+        },
+        {
+          item_id: far.id,
+          model_id: 'test-model',
+          content_hash: far.content_hash,
+          vector: farVec,
+          updated_at: AS_OF,
+        },
+        {
+          item_id: otherModel.id,
+          model_id: 'other-model',
+          content_hash: otherModel.content_hash,
+          vector: unit(0),
+          updated_at: AS_OF,
+        },
+      ]).ok,
+    ).toBe(true);
+    const res = db.searchEmbeddingsForCompile({
+      scopes: ['project'],
+      tenantId: null,
+      projectId: 'repo_acl',
+      allowedProjectIds: ['repo_acl'],
+      includeGlobalPersonal: false,
+      asOf: AS_OF,
+      modelId: 'test-model',
+      queryVector: unit(0),
+      minCosine: 0.88,
+      limit: 20,
+    });
+    expect(res.ok && res.value.map((entry) => entry.id)).toEqual([near.id]);
+  });
+
+  it('lists only active items missing an embedding or whose content_hash changed', async () => {
+    const db = await openTempDb();
+    const active = makeItem({ token: 'incrementalum', project_id: 'repo_acl' });
+    const inactive = makeItem({
+      token: 'incrementaldois',
+      project_id: 'repo_acl',
+      lifecycle: 'superseded',
+    });
+    expect(db.upsertMemoryItem(active).ok).toBe(true);
+    expect(db.upsertMemoryItem(inactive).ok).toBe(true);
+
+    const before = db.listEmbeddingCandidates('test-model', 50);
+    expect(before.ok && before.value.map((c) => c.id)).toEqual([active.id]);
+
+    expect(
+      db.upsertMemoryItemEmbeddings([
+        {
+          item_id: active.id,
+          model_id: 'test-model',
+          content_hash: active.content_hash,
+          vector: unit(2),
+          updated_at: AS_OF,
+        },
+      ]).ok,
+    ).toBe(true);
+    const settled = db.listEmbeddingCandidates('test-model', 50);
+    expect(settled.ok && settled.value.length).toBe(0);
+
+    const edited = makeItem({
+      id: active.id,
+      token: 'incrementalum-editado',
+      project_id: 'repo_acl',
+    });
+    expect(db.upsertMemoryItem(edited).ok).toBe(true);
+    const stale = db.listEmbeddingCandidates('test-model', 50);
+    expect(stale.ok && stale.value.map((c) => c.id)).toEqual([active.id]);
+  });
+});

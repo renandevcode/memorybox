@@ -22,6 +22,10 @@ import {
 import {
   LocalDatabase,
   type ActiveItemsForCompileFilter,
+  type CompileEmbeddingSearchInput,
+  type EmbeddingCandidate,
+  type EmbeddingUpsertInput,
+  type ScoredItemId,
   type ActiveItemsForLintFilter,
   type ApproveMemoryItemInput,
   type ApproveMemoryItemResult,
@@ -318,6 +322,25 @@ export class LocalStorage implements LeaseStateRepository {
     filter: ActiveItemsForLintFilter,
   ): Result<MemoryItem[], StorageError> {
     return this.db.listActiveItemsForLint(filter);
+  }
+
+  public listEmbeddingCandidates(
+    modelId: string,
+    limit: number,
+  ): Result<EmbeddingCandidate[], StorageError> {
+    return this.db.listEmbeddingCandidates(modelId, limit);
+  }
+
+  public upsertMemoryItemEmbeddings(
+    rows: readonly EmbeddingUpsertInput[],
+  ): Result<number, StorageError> {
+    return this.db.upsertMemoryItemEmbeddings(rows);
+  }
+
+  public searchEmbeddingsForCompile(
+    input: CompileEmbeddingSearchInput,
+  ): Result<ScoredItemId[], StorageError> {
+    return this.db.searchEmbeddingsForCompile(input);
   }
 
   public listActiveItemsForCompile(

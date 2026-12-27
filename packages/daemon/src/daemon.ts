@@ -17,6 +17,7 @@ import { DaemonError } from './errors.js';
 import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
 import { SyncClient, type SyncFetchFn } from './sync/index.js';
 import { LocalTelemetryService, TELEMETRY_CONFIG_FILENAME } from './telemetry/index.js';
+import type { QueryEmbedder } from './v2/embeddings/local-embedder.js';
 import { ToolRouter } from './tool-router.js';
 import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
 
@@ -57,6 +58,11 @@ export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
 export interface MemoryBoxDaemonOptions {
   readonly vaultDir: string;
   readonly dbPath: string;
+  /**
+   * Local query embedder (Etapa 1b). Injected by the process entrypoint (`bin.ts`), never created
+   * here: library/test construction stays free of model loading. Absent => FTS5/BM25 only.
+   */
+  readonly queryEmbedder?: QueryEmbedder | null;
   readonly codeDbPath?: string | null;
   readonly repoPaths?: Readonly<Record<string, string>>;
   readonly continuityOnly?: boolean;
@@ -189,6 +195,7 @@ export class MemoryBoxDaemon {
     this.telemetryService = telemetryService;
 
     this.toolRouter = new ToolRouter({
+      queryEmbedder: this.options.queryEmbedder ?? undefined,
       skillPackCache: new SkillPackCache(path.dirname(path.resolve(this.options.dbPath)), nowFn),
       storage: storageResult.value,
       codeIndex: this.codeIndex,
