@@ -95,7 +95,16 @@ export interface MemorySearchQuery {
   readonly scopes: readonly Scope[];
   readonly tenantId?: string | null;
   readonly projectId?: string | null;
+  /**
+   * When `projectId` is set: also admit `org`-scoped items regardless of `project_id`
+   * (mirrors `listActiveItemsForCompile`). Ignored when `projectId` is absent.
+   */
+  readonly includeOrgScope?: boolean;
   readonly includeGlobalPersonal?: boolean;
+  /** SEC-009: restrict to projects in this list; `null`/absent = unrestricted, `[]` = only project-less items. */
+  readonly allowedProjectIds?: readonly string[] | null;
+  /** SEC-009: items whose `audience` contains any of these tags (case-insensitive) are excluded in SQL. */
+  readonly excludeAudienceTags?: readonly string[];
   readonly epistemicTypes?: readonly EpistemicType[];
   readonly limit?: number;
   readonly asOf?: string;
@@ -179,6 +188,10 @@ export interface ActiveItemsForCompileFilter {
   readonly projectId?: string | null;
   readonly allowedProjectIds?: readonly string[] | null;
   readonly includeGlobalPersonal?: boolean;
+  /** Hydrates only these item ids (still subject to every ACL clause). Empty array = no rows. */
+  readonly ids?: readonly string[];
+  /** SEC-009: items whose `audience` contains any of these tags (case-insensitive) are excluded in SQL. */
+  readonly excludeAudienceTags?: readonly string[];
   readonly asOf: string;
   readonly limit?: number;
 }
@@ -575,6 +588,43 @@ function buildScopeTenantWhereClause(
   return clauses.length === 1 ? clauses[0]! : `(${clauses.join(' OR ')})`;
 }
 
+/**
+ * SEC-009: `allowedProjectIds` ACL as SQL. `null`/absent = unrestricted; `[]` = only project-less items.
+ */
+function buildAllowedProjectsWhereClause(
+  allowedProjectIds: readonly string[] | null | undefined,
+  params: unknown[],
+): string | null {
+  if (allowedProjectIds === undefined || allowedProjectIds === null) {
+    return null;
+  }
+  if (allowedProjectIds.length === 0) {
+    return 'm.project_id IS NULL';
+  }
+  const placeholders = allowedProjectIds.map(() => '?').join(', ');
+  params.push(...allowedProjectIds);
+  return `(m.project_id IS NULL OR m.project_id IN (${placeholders}))`;
+}
+
+/**
+ * SEC-009: excludes items whose `audience_json` contains any of the given tags, in SQL.
+ * Tags are normalized (trim + lowercase) exactly like the in-memory check in the compiler.
+ */
+function buildAudienceExclusionWhereClause(
+  excludeTags: readonly string[] | undefined,
+  params: unknown[],
+): string | null {
+  const normalized = [
+    ...new Set((excludeTags ?? []).map((tag) => tag.trim().toLowerCase()).filter((t) => t !== '')),
+  ];
+  if (normalized.length === 0) {
+    return null;
+  }
+  const placeholders = normalized.map(() => '?').join(', ');
+  params.push(...normalized);
+  return `NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.audience_json, '[]')) AS aud WHERE lower(trim(aud.value)) IN (${placeholders}))`;
+}
+
 function parseJsonColumn(raw: string, column: string): Result<unknown, StorageError> {
   try {
     return ok(JSON.parse(raw) as unknown);
@@ -585,7 +635,81 @@ function parseJsonColumn(raw: string, column: string): Result<unknown, StorageEr
   }
 }
 
+/**
+ * Memo of Zod-validated MemoryItems keyed by every raw column `mapRowToMemoryItem` reads.
+ * The validated output is a pure function of those columns, so an identical row always yields
+ * the identical output. Only successful validations are cached (failures re-run and fail closed),
+ * and callers always receive a fresh copy (the cached object is never exposed).
+ */
+const VALIDATED_ITEM_CACHE_MAX = 4096;
+const validatedItemCache = new Map<string, MemoryItem>();
+
+function validatedItemCacheKey(row: MemoryItemRow): string {
+  // Length-prefixed encoding: unambiguous for any text, and `null` has its own token.
+  const fields = [
+    row.id,
+    row.tenant_id,
+    row.project_id,
+    row.scope,
+    row.epistemic_type,
+    row.lifecycle,
+    row.origin,
+    row.title,
+    row.summary,
+    row.body_md,
+    row.valid_from,
+    row.valid_to,
+    row.replaces_id,
+    row.authority,
+    row.anchor,
+    row.audience_json,
+    row.related_paths_json,
+    row.commit_sha,
+    row.provenance_json,
+    row.version,
+    row.content_hash,
+    row.updated_at,
+  ];
+  let key = '';
+  for (const field of fields) {
+    if (field === null || field === undefined) {
+      key += 'n';
+    } else {
+      const text = String(field);
+      key += `${String(text.length)}:${text}`;
+    }
+  }
+  return key;
+}
+
+/** Copies every nested container of a MemoryItem (all nested values are flat strings/arrays). */
+function cloneMemoryItem(item: MemoryItem): MemoryItem {
+  return {
+    ...item,
+    related_paths: [...item.related_paths],
+    provenance: { ...item.provenance },
+    ...(item.audience !== undefined ? { audience: [...item.audience] } : {}),
+  };
+}
+
 function mapRowToMemoryItem(row: MemoryItemRow): Result<MemoryItem, StorageError> {
+  const key = validatedItemCacheKey(row);
+  const cached = validatedItemCache.get(key);
+  if (cached !== undefined) {
+    return ok(cloneMemoryItem(cached));
+  }
+  const mapped = mapRowToMemoryItemUncached(row);
+  if (mapped.ok) {
+    if (validatedItemCache.size >= VALIDATED_ITEM_CACHE_MAX) {
+      validatedItemCache.clear();
+    }
+    validatedItemCache.set(key, cloneMemoryItem(mapped.value));
+    return ok(cloneMemoryItem(mapped.value));
+  }
+  return mapped;
+}
+
+function mapRowToMemoryItemUncached(row: MemoryItemRow): Result<MemoryItem, StorageError> {
   const relatedPaths = parseJsonColumn(row.related_paths_json, 'related_paths_json');
   if (!relatedPaths.ok) {
     return relatedPaths;
@@ -1335,6 +1459,13 @@ export class LocalDatabase {
     if (input.projectId !== undefined) {
       if (input.projectId === null) {
         authWhereClauses.push('m.project_id IS NULL');
+      } else if (input.includeOrgScope === true) {
+        authParams.push(input.projectId);
+        const globalPersonal =
+          input.includeGlobalPersonal === true
+            ? " OR (m.scope = 'personal' AND m.project_id IS NULL)"
+            : '';
+        authWhereClauses.push(`(m.project_id = ? OR m.scope = 'org'${globalPersonal})`);
       } else if (input.includeGlobalPersonal === true) {
         authParams.push(input.projectId);
         // scopeTenantClause above already enforces allowed scopes & tenant_id in SQL WHERE.
@@ -1352,6 +1483,19 @@ export class LocalDatabase {
       const placeholders = uniqueTypes.map(() => '?').join(', ');
       authParams.push(...uniqueTypes);
       authWhereClauses.push(`m.epistemic_type IN (${placeholders})`);
+    }
+
+    const allowedProjectsClause = buildAllowedProjectsWhereClause(
+      input.allowedProjectIds,
+      authParams,
+    );
+    if (allowedProjectsClause !== null) {
+      authWhereClauses.push(allowedProjectsClause);
+    }
+
+    const audienceClause = buildAudienceExclusionWhereClause(input.excludeAudienceTags, authParams);
+    if (audienceClause !== null) {
+      authWhereClauses.push(audienceClause);
     }
 
     const authWhereSql = authWhereClauses.join(' AND ');
@@ -2291,14 +2435,23 @@ export class LocalDatabase {
       }
     }
 
-    if (filter.allowedProjectIds !== undefined && filter.allowedProjectIds !== null) {
-      if (filter.allowedProjectIds.length === 0) {
-        whereClauses.push('m.project_id IS NULL');
-      } else {
-        const projPlaceholders = filter.allowedProjectIds.map(() => '?').join(', ');
-        params.push(...filter.allowedProjectIds);
-        whereClauses.push(`(m.project_id IS NULL OR m.project_id IN (${projPlaceholders}))`);
+    const allowedProjectsClause = buildAllowedProjectsWhereClause(filter.allowedProjectIds, params);
+    if (allowedProjectsClause !== null) {
+      whereClauses.push(allowedProjectsClause);
+    }
+
+    const audienceClause = buildAudienceExclusionWhereClause(filter.excludeAudienceTags, params);
+    if (audienceClause !== null) {
+      whereClauses.push(audienceClause);
+    }
+
+    if (filter.ids !== undefined) {
+      if (filter.ids.length === 0) {
+        return ok([]);
       }
+      const idPlaceholders = filter.ids.map(() => '?').join(', ');
+      params.push(...filter.ids);
+      whereClauses.push(`m.id IN (${idPlaceholders})`);
     }
 
     params.push(limit);

@@ -22,6 +22,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "eval:consolidated": "node scripts/eval-consolidated-memory.mjs",
+    "eval:compile-latency": "node scripts/eval-compile-latency.mjs",
     "eval:blind-jury": "node scripts/eval-blind-jury.mjs",
     "eval:blind-jury:run": "node scripts/eval-blind-jury-run.mjs",
     "smoke:live": "node scripts/smoke-live-handoff.mjs"

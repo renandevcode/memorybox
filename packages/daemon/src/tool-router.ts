@@ -562,6 +562,8 @@ export class ToolRouter {
           external_transmission_allowed: true,
         },
       },
+      // `query` is forwarded independently of `objective` (task_summary takes precedence there).
+      input.query !== undefined ? { query: input.query } : undefined,
     );
 
     if (!compiled.ok) {
