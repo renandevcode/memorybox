@@ -17,6 +17,8 @@ import { DaemonError } from './errors.js';
 import type { ConstitutionHashProvider, HandoffMetadataProvider } from './repo-context.js';
 import { SyncClient, type SyncFetchFn } from './sync/index.js';
 import { LocalTelemetryService, TELEMETRY_CONFIG_FILENAME } from './telemetry/index.js';
+import type { EmbeddingProvider, QueryEmbedder } from './v2/embeddings/local-embedder.js';
+import { EmbeddingIndexer } from './v2/embeddings/embedding-indexer.js';
 import { ToolRouter } from './tool-router.js';
 import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
 
@@ -57,6 +59,13 @@ export function getDefaultDaemonPaths(baseDir?: string): DaemonPaths {
 export interface MemoryBoxDaemonOptions {
   readonly vaultDir: string;
   readonly dbPath: string;
+  /**
+   * Local query embedder (Etapa 1b). Injected by the process entrypoint (`bin.ts`), never created
+   * here: library/test construction stays free of model loading. Absent => FTS5/BM25 only.
+   */
+  readonly queryEmbedder?: QueryEmbedder | null;
+  /** Receives background embedding indexing failures (never swallowed). */
+  readonly onEmbeddingError?: (message: string) => void;
   readonly codeDbPath?: string | null;
   readonly repoPaths?: Readonly<Record<string, string>>;
   readonly continuityOnly?: boolean;
@@ -92,6 +101,7 @@ export class MemoryBoxDaemon {
   private codeIndex: CodeIndexDatabase | null = null;
   private udsServer: UdsServer | null = null;
   private toolRouter: ToolRouter | null = null;
+  private embeddingIndexer: EmbeddingIndexer | null = null;
   private telemetryService: LocalTelemetryService | null = null;
   private startedAtMs = 0;
 
@@ -141,6 +151,16 @@ export class MemoryBoxDaemon {
     return this.telemetryService;
   }
 
+  /** Called after the local model passed warmup: starts background indexing of active items. */
+  public enableEmbeddingIndexing(): void {
+    this.embeddingIndexer?.enable();
+  }
+
+  /** Test/shutdown helper: resolves when no background embedding pass is in flight. */
+  public async whenEmbeddingIndexIdle(): Promise<void> {
+    await this.embeddingIndexer?.whenIdle();
+  }
+
   public async start(): Promise<Result<void, DaemonError>> {
     if (this.udsServer !== null) {
       return ok(undefined);
@@ -188,7 +208,23 @@ export class MemoryBoxDaemon {
     await telemetryService.initialize();
     this.telemetryService = telemetryService;
 
+    const provider = this.options.queryEmbedder ?? null;
+    if (
+      provider !== null &&
+      typeof (provider as Partial<EmbeddingProvider>).embedPassage === 'function'
+    ) {
+      this.embeddingIndexer = new EmbeddingIndexer({
+        storage: this.storage,
+        embedder: provider as EmbeddingProvider,
+        nowIso: () => new Date().toISOString(),
+        onError: this.options.onEmbeddingError,
+      });
+      // Every active write (save or promotion) schedules a debounced, background pass.
+      this.storage.onActiveItemWritten(() => this.embeddingIndexer?.schedule());
+    }
+
     this.toolRouter = new ToolRouter({
+      queryEmbedder: this.options.queryEmbedder ?? undefined,
       skillPackCache: new SkillPackCache(path.dirname(path.resolve(this.options.dbPath)), nowFn),
       storage: storageResult.value,
       codeIndex: this.codeIndex,

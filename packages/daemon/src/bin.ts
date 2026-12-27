@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { MemoryBoxDaemon, getDefaultDaemonPaths } from './daemon.js';
 import { loadSyncConfig } from './sync/index.js';
+import { LocalEmbedder } from './v2/embeddings/local-embedder.js';
 
 interface PidFileRecord {
   readonly version: 1;
@@ -73,7 +74,18 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Etapa 1b: local query embedder. Warmup runs in the background so startup never waits for the
+  // model; until it is ready (or if it is not installed) compile degrades to FTS5/BM25 with a warning.
+  const embedderModelsDir =
+    process.env['MEMORYBOX_MODELS_DIR'] ?? path.join(defaults.baseDir, 'models');
+  const queryEmbedder = new LocalEmbedder({ modelsDir: embedderModelsDir });
+  const reportEmbeddingError = (message: string): void => {
+    process.stderr.write(`[memorybox-daemon] embeddings: ${message}\n`);
+  };
+
   const daemon = new MemoryBoxDaemon({
+    queryEmbedder,
+    onEmbeddingError: reportEmbeddingError,
     continuityOnly: process.env['MEMORYBOX_PILOT_CONTINUITY_ONLY'] === '1',
     vaultDir: process.env['MEMORYBOX_VAULT_DIR'] ?? defaults.vaultDir,
     dbPath: process.env['MEMORYBOX_DB_PATH'] ?? defaults.dbPath,
@@ -84,6 +96,15 @@ async function main(): Promise<void> {
     hubPublicKeyPem: syncConfigResult.value.hubPublicKeyPem,
     defaultTenantId: syncConfigResult.value.tenantId,
     defaultDeviceId: syncConfigResult.value.deviceId,
+  });
+  void queryEmbedder.warmup().then((warmupError) => {
+    if (warmupError !== null) {
+      reportEmbeddingError(
+        `local model unavailable (${warmupError.code}); compile uses FTS5/BM25 only`,
+      );
+      return;
+    }
+    daemon.enableEmbeddingIndexing();
   });
 
   const started = await daemon.start();

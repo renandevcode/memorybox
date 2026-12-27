@@ -134,6 +134,8 @@ import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
+import type { ContextCompileExtras } from './v2/context-compile.js';
+import type { QueryEmbedder } from './v2/embeddings/local-embedder.js';
 import { AsyncMutex, mapStorageErrorToDaemonError } from './tool-router-support.js';
 import {
   handleContextCompile,
@@ -150,6 +152,7 @@ interface DispatchRoute {
   readonly run: (
     session: SessionRecord,
     params: unknown,
+    extras?: ContextCompileExtras,
   ) => Result<unknown, DaemonError> | Promise<Result<unknown, DaemonError>>;
 }
 
@@ -163,6 +166,8 @@ function writeRoute(run: DispatchRoute['run']): DispatchRoute {
 
 export interface ToolRouterOptions {
   readonly storage: LocalStorage;
+  /** Local query embedder (Etapa 1b). Absent = FTS5/BM25 only, with no embedding warnings. */
+  readonly queryEmbedder?: QueryEmbedder;
   readonly codeIndex?: CodeIndexDatabase | null;
   readonly repoPaths?: Readonly<Record<string, string>>;
   readonly continuityOnly?: boolean;
@@ -187,6 +192,7 @@ export interface ToolRouterOptions {
 
 export class ToolRouter {
   private readonly storage: LocalStorage;
+  private readonly queryEmbedder: QueryEmbedder | undefined;
   private readonly codeIndex: CodeIndexDatabase | null;
   private readonly moduleMapResolver = new ModuleMapResolver();
   private readonly repoPaths: Readonly<Record<string, string>>;
@@ -214,6 +220,7 @@ export class ToolRouter {
 
   public constructor(options: ToolRouterOptions) {
     this.storage = options.storage;
+    this.queryEmbedder = options.queryEmbedder;
     this.codeIndex = options.codeIndex ?? null;
     this.repoPaths = options.repoPaths ?? {};
     this.continuityOnly = options.continuityOnly ?? false;
@@ -322,7 +329,35 @@ export class ToolRouter {
     if (route.serialized) {
       return this.writeMutex.runExclusive(async () => route.run(session, params));
     }
-    return route.run(session, params);
+    // Async pre-step (per call, no shared state): the query embedding is computed here so the
+    // compile itself stays synchronous.
+    const extras =
+      method === 'context_compile' ? await this.resolveCompileExtras(params) : undefined;
+    return route.run(session, params, extras);
+  }
+
+  /**
+   * Resolves the optional query embedding for `context_compile`. Never throws: any model problem
+   * becomes `embeddingUnavailableReason`, and the compile degrades to FTS5/BM25 with a warning.
+   */
+  private async resolveCompileExtras(params: unknown): Promise<ContextCompileExtras | undefined> {
+    const embedder = this.queryEmbedder;
+    if (embedder === undefined || typeof params !== 'object' || params === null) {
+      return undefined;
+    }
+    const query = (params as { query?: unknown }).query;
+    if (typeof query !== 'string' || query.trim().length === 0) {
+      return undefined;
+    }
+    try {
+      const vector = await embedder.embedQuery(query);
+      return { query, queryEmbedding: { modelId: embedder.modelId, vector } };
+    } catch (cause) {
+      return {
+        query,
+        embeddingUnavailableReason: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
   }
 
   /**
@@ -361,7 +396,7 @@ export class ToolRouter {
       telemetry_reset: writeRoute((s) => this.handleTelemetryReset(s)),
       metrics_summary: readRoute((s, p) => this.handleMetricsSummary(s, p)),
       context_bootstrap: readRoute((s, p) => this.handleContextBootstrap(s, p)),
-      context_compile: readRoute((s, p) => this.handleMcpContextCompile(s, p)),
+      context_compile: readRoute((s, p, x) => this.handleMcpContextCompile(s, p, x)),
       memory_search: readRoute((s, p) => this.handleMemorySearch(s, p)),
       memory_get: readRoute((s, p) => this.handleMemoryGet(s, p)),
       memory_propose: writeRoute((s, p) => this.handleMemoryPropose(s, p)),
@@ -445,6 +480,7 @@ export class ToolRouter {
   private handleMcpContextCompile(
     session: SessionRecord,
     params: unknown,
+    extras?: ContextCompileExtras,
   ): Result<McpContextCompileOutput, DaemonError> {
     const parsed = McpContextCompileInputSchema.safeParse(params);
     if (!parsed.success) {
@@ -562,8 +598,9 @@ export class ToolRouter {
           external_transmission_allowed: true,
         },
       },
-      // `query` is forwarded independently of `objective` (task_summary takes precedence there).
-      input.query !== undefined ? { query: input.query } : undefined,
+      // `query` (and its optional embedding) is forwarded independently of `objective`
+      // (task_summary takes precedence there).
+      extras ?? (input.query !== undefined ? { query: input.query } : undefined),
     );
 
     if (!compiled.ok) {

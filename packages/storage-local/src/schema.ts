@@ -266,4 +266,18 @@ CREATE TABLE IF NOT EXISTS compiled_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_compiled_snapshots_created
   ON compiled_snapshots (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_item_embeddings (
+  item_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (item_id, model_id),
+  FOREIGN KEY (item_id) REFERENCES memory_items (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_item_embeddings_model
+  ON memory_item_embeddings (model_id);
 `;

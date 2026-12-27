@@ -59,6 +59,7 @@ import {
   type IsolatedBm25CorpusStats,
   type SearchQueryTerm,
 } from './fts-query.js';
+import { cosineSimilarity, float32FromBlob, float32ToBlob } from './embeddings.js';
 import { runSchemaMigrations } from './migrations.js';
 import { LOCAL_SCHEMA_DDL } from './schema.js';
 import { validateTenantId, type LeaseStateRecord } from './security/index.js';
@@ -112,6 +113,34 @@ export interface MemorySearchQuery {
 
 export interface ScoredMemoryCard {
   readonly card: MemoryCard;
+  readonly score: number;
+}
+
+export interface EmbeddingCandidate {
+  readonly id: string;
+  readonly content_hash: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly body_md: string;
+}
+
+export interface EmbeddingUpsertInput {
+  readonly item_id: string;
+  readonly model_id: string;
+  readonly content_hash: string;
+  readonly vector: Float32Array;
+  readonly updated_at: string;
+}
+
+export interface CompileEmbeddingSearchInput extends CompileAclFilter {
+  readonly modelId: string;
+  readonly queryVector: Float32Array;
+  readonly minCosine: number;
+  readonly limit: number;
+}
+
+export interface ScoredItemId {
+  readonly id: string;
   readonly score: number;
 }
 
@@ -623,6 +652,62 @@ function buildAudienceExclusionWhereClause(
   const placeholders = normalized.map(() => '?').join(', ');
   params.push(...normalized);
   return `NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.audience_json, '[]')) AS aud WHERE lower(trim(aud.value)) IN (${placeholders}))`;
+}
+
+/**
+ * SEC-009: the single source of compile-time ACL clauses (shared by the structural listing,
+ * id hydration and vector search so their visibility rules cannot drift apart).
+ * Returns `null` when no row can be visible (empty scopes or empty tenant clause).
+ */
+export type CompileAclFilter = Pick<
+  ActiveItemsForCompileFilter,
+  | 'scopes'
+  | 'tenantId'
+  | 'projectId'
+  | 'allowedProjectIds'
+  | 'includeGlobalPersonal'
+  | 'excludeAudienceTags'
+  | 'asOf'
+>;
+
+function buildCompileAclWhereClauses(filter: CompileAclFilter, params: unknown[]): string[] | null {
+  if (filter.scopes.length === 0) {
+    return null;
+  }
+  const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
+  if (scopeTenantClause === null) {
+    return null;
+  }
+
+  params.push(filter.asOf, filter.asOf);
+  const whereClauses: string[] = [
+    "m.lifecycle = 'active'",
+    scopeTenantClause,
+    'm.valid_from <= ?',
+    '(m.valid_to IS NULL OR m.valid_to > ?)',
+  ];
+
+  if (filter.projectId !== undefined && filter.projectId !== null) {
+    params.push(filter.projectId);
+    if (filter.includeGlobalPersonal === true) {
+      whereClauses.push(
+        "(m.project_id = ? OR m.scope = 'org' OR (m.scope = 'personal' AND m.project_id IS NULL))",
+      );
+    } else {
+      whereClauses.push("(m.project_id = ? OR m.scope = 'org')");
+    }
+  }
+
+  const allowedProjectsClause = buildAllowedProjectsWhereClause(filter.allowedProjectIds, params);
+  if (allowedProjectsClause !== null) {
+    whereClauses.push(allowedProjectsClause);
+  }
+
+  const audienceClause = buildAudienceExclusionWhereClause(filter.excludeAudienceTags, params);
+  if (audienceClause !== null) {
+    whereClauses.push(audienceClause);
+  }
+  return whereClauses;
 }
 
 function parseJsonColumn(raw: string, column: string): Result<unknown, StorageError> {
@@ -2406,43 +2491,10 @@ export class LocalDatabase {
     filter: ActiveItemsForCompileFilter,
   ): Result<MemoryItem[], StorageError> {
     const limit = Math.max(1, Math.min(filter.limit ?? 500, 2000));
-    if (filter.scopes.length === 0) {
-      return ok([]);
-    }
-
     const params: unknown[] = [];
-    const scopeTenantClause = buildScopeTenantWhereClause(filter.scopes, filter.tenantId, params);
-    if (scopeTenantClause === null) {
+    const whereClauses = buildCompileAclWhereClauses(filter, params);
+    if (whereClauses === null) {
       return ok([]);
-    }
-
-    params.push(filter.asOf, filter.asOf);
-    const whereClauses: string[] = [
-      "m.lifecycle = 'active'",
-      scopeTenantClause,
-      'm.valid_from <= ?',
-      '(m.valid_to IS NULL OR m.valid_to > ?)',
-    ];
-
-    if (filter.projectId !== undefined && filter.projectId !== null) {
-      params.push(filter.projectId);
-      if (filter.includeGlobalPersonal === true) {
-        whereClauses.push(
-          "(m.project_id = ? OR m.scope = 'org' OR (m.scope = 'personal' AND m.project_id IS NULL))",
-        );
-      } else {
-        whereClauses.push("(m.project_id = ? OR m.scope = 'org')");
-      }
-    }
-
-    const allowedProjectsClause = buildAllowedProjectsWhereClause(filter.allowedProjectIds, params);
-    if (allowedProjectsClause !== null) {
-      whereClauses.push(allowedProjectsClause);
-    }
-
-    const audienceClause = buildAudienceExclusionWhereClause(filter.excludeAudienceTags, params);
-    if (audienceClause !== null) {
-      whereClauses.push(audienceClause);
     }
 
     if (filter.ids !== undefined) {
@@ -2496,6 +2548,126 @@ export class LocalDatabase {
         new StorageError('SQLITE_ERROR', 'Failed to list active items for context.compile()', {
           cause,
         }),
+      );
+    }
+  }
+
+  /**
+   * Active items whose embedding is missing for `modelId` or stale (content_hash changed).
+   * Only `active` rows are candidates; the compile never calls this (indexing is explicit).
+   */
+  public listEmbeddingCandidates(
+    modelId: string,
+    limit: number,
+  ): Result<EmbeddingCandidate[], StorageError> {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.id, m.content_hash, m.title, m.summary, m.body_md
+           FROM memory_items AS m
+           LEFT JOIN memory_item_embeddings AS e
+             ON e.item_id = m.id AND e.model_id = ?
+           WHERE m.lifecycle = 'active'
+             AND (e.item_id IS NULL OR e.content_hash <> m.content_hash)
+           ORDER BY m.updated_at DESC, m.id DESC
+           LIMIT ?`,
+        )
+        .all(modelId, Math.max(1, Math.min(limit, 10000))) as EmbeddingCandidate[];
+      return ok(rows);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list embedding candidates', { cause }),
+      );
+    }
+  }
+
+  /** Upserts embeddings atomically (one transaction for the whole batch). */
+  public upsertMemoryItemEmbeddings(
+    rows: readonly EmbeddingUpsertInput[],
+  ): Result<number, StorageError> {
+    try {
+      const statement = this.db.prepare(
+        `INSERT INTO memory_item_embeddings (item_id, model_id, dims, content_hash, vector, updated_at)
+         VALUES (@item_id, @model_id, @dims, @content_hash, @vector, @updated_at)
+         ON CONFLICT(item_id, model_id) DO UPDATE SET
+           dims = excluded.dims,
+           content_hash = excluded.content_hash,
+           vector = excluded.vector,
+           updated_at = excluded.updated_at`,
+      );
+      const write = this.db.transaction((batch: readonly EmbeddingUpsertInput[]) => {
+        for (const row of batch) {
+          statement.run({
+            item_id: row.item_id,
+            model_id: row.model_id,
+            dims: row.vector.length,
+            content_hash: row.content_hash,
+            vector: float32ToBlob(row.vector),
+            updated_at: row.updated_at,
+          });
+        }
+        return batch.length;
+      });
+      return ok(write(rows));
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to upsert memory item embeddings', { cause }),
+      );
+    }
+  }
+
+  /** Removes every embedding stored for `modelId` (forced reindex). */
+  public deleteMemoryItemEmbeddings(modelId: string): Result<number, StorageError> {
+    try {
+      return ok(
+        this.db.prepare('DELETE FROM memory_item_embeddings WHERE model_id = ?').run(modelId)
+          .changes,
+      );
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to delete memory item embeddings', { cause }),
+      );
+    }
+  }
+
+  /**
+   * Vector similarity over ONLY the rows admitted by the compile ACL (SEC-009): the visibility
+   * predicate is the same SQL used by `listActiveItemsForCompile`, applied before any cosine is
+   * computed. Results are cosine >= `minCosine`, sorted by score desc then id asc.
+   */
+  public searchEmbeddingsForCompile(
+    input: CompileEmbeddingSearchInput,
+  ): Result<ScoredItemId[], StorageError> {
+    const params: unknown[] = [input.modelId];
+    const aclClauses = buildCompileAclWhereClauses(input, params);
+    if (aclClauses === null) {
+      return ok([]);
+    }
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT e.item_id AS item_id, e.dims AS dims, e.vector AS vector
+           FROM memory_item_embeddings AS e
+           INNER JOIN memory_items AS m ON m.id = e.item_id
+           WHERE e.model_id = ? AND ${aclClauses.join(' AND ')}`,
+        )
+        .all(...params) as Array<{ item_id: string; dims: number; vector: Buffer }>;
+
+      const scored: ScoredItemId[] = [];
+      for (const row of rows) {
+        if (row.dims !== input.queryVector.length) {
+          continue;
+        }
+        const score = cosineSimilarity(float32FromBlob(row.vector), input.queryVector);
+        if (score >= input.minCosine) {
+          scored.push({ id: row.item_id, score });
+        }
+      }
+      scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.id.localeCompare(b.id)));
+      return ok(scored.slice(0, Math.max(0, input.limit)));
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Vector search over embeddings failed', { cause }),
       );
     }
   }

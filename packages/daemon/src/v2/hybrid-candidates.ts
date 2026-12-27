@@ -86,3 +86,58 @@ export const SCOPE_PRECEDENCE: Readonly<Record<Scope, number>> = {
 export function scopePrecedenceRank(scope: Scope): number {
   return SCOPE_PRECEDENCE[scope];
 }
+
+/** Standard RRF constant (Cormack et al.); damps the influence of top ranks. */
+export const RRF_K = 60;
+/** Max vector hits admitted per compile (before fusion). */
+export const VECTOR_CANDIDATE_LIMIT = 20;
+/**
+ * Minimum cosine similarity for a vector hit to be admitted (paraphrase-multilingual-MiniLM-L12-v2).
+ * Calibrated ONLY on out-of-domain negatives (evals/hybrid-recall-ood-negatives.json): their highest
+ * top-1 cosine is 0.261, so 0.30 rejects all of them with margin. The lowest cosine of any relevant
+ * in-domain item in the recall set is 0.356, so no relevant hit is cut by this value (verification,
+ * not a fit). In-domain near-miss negatives are reported separately, not used for calibration.
+ */
+export const EMBEDDING_MIN_COSINE = 0.3;
+
+export interface FusedRank {
+  readonly id: string;
+  readonly score: number;
+}
+
+/**
+ * Reciprocal Rank Fusion: score(id) = sum over lists of 1 / (k + rank), rank 1-based.
+ * Pure and deterministic: ties break by best single-list rank, then by id (ascending).
+ * With a single list the output order equals that list's order.
+ */
+export function reciprocalRankFusion(
+  rankings: ReadonlyArray<readonly string[]>,
+  k: number = RRF_K,
+): FusedRank[] {
+  const scores = new Map<string, number>();
+  const bestRank = new Map<string, number>();
+  for (const ranking of rankings) {
+    const seenInList = new Set<string>();
+    ranking.forEach((id, index) => {
+      if (seenInList.has(id)) {
+        return;
+      }
+      seenInList.add(id);
+      const rank = index + 1;
+      scores.set(id, (scores.get(id) ?? 0) + 1 / (k + rank));
+      const previous = bestRank.get(id);
+      if (previous === undefined || rank < previous) {
+        bestRank.set(id, rank);
+      }
+    });
+  }
+  return [...scores.entries()]
+    .map(([id, score]) => ({ id, score }))
+    .sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      const rankA = bestRank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const rankB = bestRank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.id.localeCompare(b.id);
+    });
+}
