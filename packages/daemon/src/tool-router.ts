@@ -105,7 +105,6 @@ import {
   type CodeIndexDatabase,
   type CorporateCache,
   type LocalStorage,
-  type StorageError,
 } from '@memorybox/storage-local';
 import * as path from 'node:path';
 import {
@@ -135,6 +134,7 @@ import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
+import { AsyncMutex, mapStorageErrorToDaemonError } from './tool-router-support.js';
 import {
   handleContextCompile,
   handleEventsAppend,
@@ -144,54 +144,6 @@ import {
   mirrorHandoffToWorkCheckpoint,
   type V2ServiceContext,
 } from './v2/index.js';
-
-function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
-  const details = error.details !== undefined ? { ...error.details } : undefined;
-  switch (error.code) {
-    case 'NOT_FOUND':
-      return new DaemonError('NOT_FOUND', error.message, { cause: error, details });
-    case 'SCOPE_VIOLATION':
-      return new DaemonError('SCOPE_VIOLATION', error.message, { cause: error, details });
-    case 'INVALID_LIFECYCLE_TRANSITION':
-      return new DaemonError('INVALID_LIFECYCLE_TRANSITION', error.message, {
-        cause: error,
-        details,
-      });
-    case 'CONFLICT_RESOLUTION_REQUIRED':
-      return new DaemonError('CONFLICT_RESOLUTION_REQUIRED', error.message, {
-        cause: error,
-        details,
-      });
-    case 'SECRET_DETECTED':
-      return new DaemonError('SECRET_DETECTED', error.message, {
-        cause: error,
-        details,
-      });
-    case 'INVALID_QUERY':
-      return new DaemonError('INVALID_REQUEST', error.message, { cause: error, details });
-    default:
-      return new DaemonError('STORAGE_ERROR', error.message, { cause: error, details });
-  }
-}
-
-class AsyncMutex {
-  private chain: Promise<void> = Promise.resolve();
-
-  public async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const prev = this.chain;
-    this.chain = prev.then(() => next);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-}
 
 export interface ToolRouterOptions {
   readonly storage: LocalStorage;
