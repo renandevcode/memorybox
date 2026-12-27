@@ -118,6 +118,12 @@ async function main() {
   const judge = opt('--judge', mode === 'deterministic' ? 'fixture-judge' : undefined);
   if (!maker || !judge) throw new Error('--maker and --judge are required in live mode');
   const exogeneity = assertExogenous({ judge, maker, allowSameProviderDegraded: allowDegraded });
+  if (mode === 'live' && judge !== 'claude-code') {
+    // Falha fechada: o modo live só sabe chamar o juiz claude-code. Nunca gravar um recibo com juiz trocado.
+    throw new Error(
+      `live judge "${judge}" not implemented (only claude-code); recusado para não falsificar o recibo`,
+    );
+  }
 
   // Entradas: determinístico usa saídas fixas; live lê o diretório de saídas do maker.
   const tasks = mode === 'deterministic' ? ['T1', 'T2'] : [];
