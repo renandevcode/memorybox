@@ -22,6 +22,8 @@ import {
 import {
   LocalDatabase,
   type ActiveItemsForCompileFilter,
+  type CaptureJobInput,
+  type CaptureJobRow,
   type CompileEmbeddingSearchInput,
   type EmbeddingCandidate,
   type EmbeddingUpsertInput,
@@ -183,6 +185,44 @@ export class LocalStorage implements LeaseStateRepository {
     if (item.lifecycle === 'active' && this.activeItemListener !== null) {
       this.activeItemListener();
     }
+  }
+
+  public enqueueCaptureJob(job: CaptureJobInput, maxPending: number): Result<void, StorageError> {
+    return this.db.enqueueCaptureJob(job, maxPending);
+  }
+
+  public claimDueCaptureJob(nowIso: string): Result<CaptureJobRow | null, StorageError> {
+    return this.db.claimDueCaptureJob(nowIso);
+  }
+
+  public completeCaptureJob(id: string, nowIso: string): Result<void, StorageError> {
+    return this.db.completeCaptureJob(id, nowIso);
+  }
+
+  public failCaptureJob(
+    job: { readonly id: string; readonly attempts: number },
+    message: string,
+    nextAttemptIso: string,
+    maxAttempts: number,
+    nowIso: string,
+  ): Result<void, StorageError> {
+    return this.db.failCaptureJob(job, message, nextAttemptIso, maxAttempts, nowIso);
+  }
+
+  public purgeFinishedCaptureJobs(cutoffIso: string): Result<number, StorageError> {
+    return this.db.purgeFinishedCaptureJobs(cutoffIso);
+  }
+
+  public hasCaptureJobForHash(tokenId: string, sourceHash: string): Result<boolean, StorageError> {
+    return this.db.hasCaptureJobForHash(tokenId, sourceHash);
+  }
+
+  public listCaptureDedupCandidates(input: {
+    readonly tenantId: string | null;
+    readonly projectId: string;
+    readonly limit: number;
+  }): Result<MemoryItem[], StorageError> {
+    return this.db.listCaptureDedupCandidates(input);
   }
 
   public deleteMemoryItemEmbeddings(modelId: string): Result<number, StorageError> {

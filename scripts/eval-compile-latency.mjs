@@ -51,8 +51,13 @@ async function main() {
     path.join(root, 'packages/daemon/dist/v2/embeddings/index-embeddings.js')
   );
   const modelsDir = path.join(os.homedir(), '.memorybox', 'models');
-  const modelInstalled = fs.existsSync(
-    path.join(modelsDir, 'Xenova', 'multilingual-e5-small', 'onnx', 'model_quantized.onnx'),
+  // Model location comes from the pinned manifest, never hardcoded here (a stale path once made
+  // this gate skip the hybrid measurement silently).
+  const { EMBEDDING_MODEL_REPO, EMBEDDING_MODEL_FILES } = await import(
+    path.join(root, 'packages/daemon/dist/v2/embeddings/model-manifest.js')
+  );
+  const modelInstalled = EMBEDDING_MODEL_FILES.every((file) =>
+    fs.existsSync(path.join(modelsDir, EMBEDDING_MODEL_REPO, file.path)),
   );
 
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-compile-latency-'));
@@ -222,7 +227,11 @@ async function main() {
       report.hybrid = { skipped: 'pinned model not installed (run: pnpm embeddings:setup)' };
     }
 
-    report.pass = report.with_query.p95_ms <= BUDGET_MS && hybridOk;
+    // When the model is installed the hybrid section must exist: a skipped hybrid gate is a failure.
+    report.pass =
+      report.with_query.p95_ms <= BUDGET_MS &&
+      hybridOk &&
+      (modelInstalled || report.hybrid.skipped !== undefined);
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     process.exitCode = report.pass ? 0 : 1;
   } finally {

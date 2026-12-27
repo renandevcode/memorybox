@@ -116,6 +116,26 @@ export interface ScoredMemoryCard {
   readonly score: number;
 }
 
+export interface CaptureJobInput {
+  readonly id: string;
+  readonly token_id: string;
+  readonly client_kind: string;
+  readonly user_id: string;
+  readonly tenant_id: string | null;
+  readonly project_id: string;
+  readonly text_redacted: string;
+  readonly source_hash: string;
+  readonly captured_at: string;
+}
+
+export interface CaptureJobRow extends CaptureJobInput {
+  readonly status: 'pending' | 'done' | 'failed';
+  readonly attempts: number;
+  readonly last_error: string | null;
+  readonly next_attempt_at: string;
+  readonly updated_at: string;
+}
+
 export interface EmbeddingCandidate {
   readonly id: string;
   readonly content_hash: string;
@@ -2612,6 +2632,168 @@ export class LocalDatabase {
     } catch (cause) {
       return err(
         new StorageError('SQLITE_ERROR', 'Failed to upsert memory item embeddings', { cause }),
+      );
+    }
+  }
+
+  /**
+   * Enqueues one silent-capture job (already redacted by the caller). Refuses when the token already
+   * has `maxPending` pending jobs (anti-flood at the queue level).
+   */
+  public enqueueCaptureJob(job: CaptureJobInput, maxPending: number): Result<void, StorageError> {
+    try {
+      const pending = this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM capture_queue WHERE token_id = ? AND status = 'pending'",
+        )
+        .get(job.token_id) as { n: number };
+      if (pending.n >= maxPending) {
+        return err(
+          new StorageError(
+            'CAPTURE_QUEUE_FULL',
+            `Capture queue full for token (${String(maxPending)} pending)`,
+          ),
+        );
+      }
+      this.db
+        .prepare(
+          `INSERT INTO capture_queue (
+             id, token_id, client_kind, user_id, tenant_id, project_id, text_redacted,
+             source_hash, captured_at, status, attempts, last_error, next_attempt_at, updated_at
+           ) VALUES (
+             @id, @token_id, @client_kind, @user_id, @tenant_id, @project_id, @text_redacted,
+             @source_hash, @captured_at, 'pending', 0, NULL, @captured_at, @captured_at
+           )`,
+        )
+        .run(job);
+      return ok(undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to enqueue capture job', { cause }));
+    }
+  }
+
+  /** Claims the oldest due pending job (attempts + 1) inside one transaction. */
+  public claimDueCaptureJob(nowIso: string): Result<CaptureJobRow | null, StorageError> {
+    try {
+      const claim = this.db.transaction((): CaptureJobRow | null => {
+        const row = this.db
+          .prepare(
+            `SELECT * FROM capture_queue
+             WHERE status = 'pending' AND next_attempt_at <= ?
+             ORDER BY captured_at ASC, id ASC LIMIT 1`,
+          )
+          .get(nowIso) as CaptureJobRow | undefined;
+        if (row === undefined) return null;
+        this.db
+          .prepare('UPDATE capture_queue SET attempts = attempts + 1, updated_at = ? WHERE id = ?')
+          .run(nowIso, row.id);
+        return { ...row, attempts: row.attempts + 1 };
+      });
+      return ok(claim());
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to claim capture job', { cause }));
+    }
+  }
+
+  public completeCaptureJob(id: string, nowIso: string): Result<void, StorageError> {
+    try {
+      // Terminal: the raw (already redacted) transcript is dropped; source_hash stays for idempotency.
+      this.db
+        .prepare(
+          "UPDATE capture_queue SET status = 'done', text_redacted = '', last_error = NULL, updated_at = ? WHERE id = ?",
+        )
+        .run(nowIso, id);
+      return ok(undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to complete capture job', { cause }));
+    }
+  }
+
+  /** Records a failure. Retries with the given backoff until `maxAttempts`, then marks it failed. */
+  public failCaptureJob(
+    job: { readonly id: string; readonly attempts: number },
+    message: string,
+    nextAttemptIso: string,
+    maxAttempts: number,
+    nowIso: string,
+  ): Result<void, StorageError> {
+    try {
+      const status = job.attempts >= maxAttempts ? 'failed' : 'pending';
+      // Terminal failures drop the raw text too; retryable ones keep it for the next attempt.
+      this.db
+        .prepare(
+          `UPDATE capture_queue SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ?,
+             text_redacted = CASE WHEN ? = 'failed' THEN '' ELSE text_redacted END
+           WHERE id = ?`,
+        )
+        .run(status, message.slice(0, 500), nextAttemptIso, nowIso, status, job.id);
+      return ok(undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to record capture failure', { cause }));
+    }
+  }
+
+  /** Deletes finished (done/failed) jobs whose completion is older than the cutoff. Returns the count. */
+  public purgeFinishedCaptureJobs(cutoffIso: string): Result<number, StorageError> {
+    try {
+      const info = this.db
+        .prepare("DELETE FROM capture_queue WHERE status IN ('done', 'failed') AND updated_at < ?")
+        .run(cutoffIso);
+      return ok(info.changes);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to purge capture jobs', { cause }));
+    }
+  }
+
+  /** True when this token already produced a pending or done job for the same redacted transcript. */
+  public hasCaptureJobForHash(tokenId: string, sourceHash: string): Result<boolean, StorageError> {
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT 1 AS hit FROM capture_queue WHERE token_id = ? AND source_hash = ? AND status IN ('pending', 'done') LIMIT 1",
+        )
+        .get(tokenId, sourceHash) as { hit: number } | undefined;
+      return ok(row !== undefined);
+    } catch (cause) {
+      return err(new StorageError('SQLITE_ERROR', 'Failed to check capture job', { cause }));
+    }
+  }
+
+  /**
+   * Existing project-scope items (active or proposed) the capture planner compares against for
+   * exact and near-duplicate detection, and for supersession candidates. Read-only.
+   */
+  public listCaptureDedupCandidates(input: {
+    readonly tenantId: string | null;
+    readonly projectId: string;
+    readonly limit: number;
+  }): Result<MemoryItem[], StorageError> {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM memory_items
+           WHERE lifecycle IN ('active', 'proposed')
+             AND scope = 'project'
+             AND project_id = ?
+             AND COALESCE(tenant_id, '') = COALESCE(?, '')
+           ORDER BY updated_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(
+          input.projectId,
+          input.tenantId,
+          Math.max(1, Math.min(input.limit, 2000)),
+        ) as MemoryItemRow[];
+      const items: MemoryItem[] = [];
+      for (const row of rows) {
+        const mapped = mapRowToMemoryItem(row);
+        if (!mapped.ok) return mapped;
+        items.push(mapped.value);
+      }
+      return ok(items);
+    } catch (cause) {
+      return err(
+        new StorageError('SQLITE_ERROR', 'Failed to list capture dedup candidates', { cause }),
       );
     }
   }

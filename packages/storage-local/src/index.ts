@@ -46,6 +46,8 @@ export {
   LocalDatabase,
   MAX_SEARCH_LIMIT,
   type ActiveItemsForCompileFilter,
+  type CaptureJobInput,
+  type CaptureJobRow,
   type CompileEmbeddingSearchInput,
   type EmbeddingCandidate,
   type EmbeddingUpsertInput,
