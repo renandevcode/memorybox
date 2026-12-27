@@ -85,6 +85,7 @@ import {
   type WorkLinkInput,
   type WorkLinkOutput,
 } from '@memorybox/core';
+import { z } from 'zod';
 import type { ZodType, ZodTypeDef } from 'zod';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -389,6 +390,30 @@ export async function callDaemonHandoff(
     'cli_handoff',
     params,
     CliHandoffOutputSchema,
+    timeoutMs,
+  );
+}
+
+export const CliSessionCaptureOutputSchema = z.object({
+  queued: z.boolean(),
+  job_id: z.string().nullable(),
+  reason: z.enum(['queued', 'trivial', 'queue_full']),
+});
+export type CliSessionCaptureOutput = z.infer<typeof CliSessionCaptureOutputSchema>;
+
+/** Enqueues a Stop-hook transcript for background silent capture (returns right after enqueue). */
+export async function callDaemonCliSessionCapture(
+  socketPath: string,
+  token: string,
+  params: { readonly repo_path: string; readonly transcript_text: string },
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Result<CliSessionCaptureOutput, CliUdsError>> {
+  return sendDaemonRequest(
+    socketPath,
+    token,
+    'cli_session_capture',
+    params,
+    CliSessionCaptureOutputSchema,
     timeoutMs,
   );
 }

@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import { callDaemonCliSessionCapture } from '../uds-client.js';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
@@ -56,6 +57,7 @@ interface ParsedHookStdin {
   readonly error: string | null;
   readonly stopHookActive: boolean;
   readonly terminationReason: string | null;
+  readonly transcriptPath: string | null;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -143,6 +145,7 @@ export function parseHookStdinPayload(raw: string): ParsedHookStdin {
       error: null,
       stopHookActive: false,
       terminationReason: null,
+      transcriptPath: null,
     };
   }
 
@@ -155,6 +158,7 @@ export function parseHookStdinPayload(raw: string): ParsedHookStdin {
         error: null,
         stopHookActive: false,
         terminationReason: null,
+        transcriptPath: null,
       };
     }
 
@@ -183,12 +187,18 @@ export function parseHookStdinPayload(raw: string): ParsedHookStdin {
         ? parsed['terminationReason'].trim()
         : null;
 
+    const transcriptPath =
+      typeof parsed['transcript_path'] === 'string' && parsed['transcript_path'].trim().length > 0
+        ? parsed['transcript_path'].trim()
+        : null;
+
     return {
       cwd,
       workspacePaths,
       error,
       stopHookActive,
       terminationReason,
+      transcriptPath,
     };
   } catch {
     return {
@@ -197,6 +207,7 @@ export function parseHookStdinPayload(raw: string): ParsedHookStdin {
       error: null,
       stopHookActive: false,
       terminationReason: null,
+      transcriptPath: null,
     };
   }
 }
@@ -772,6 +783,23 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
       return failOpen();
     }
 
+    // Silent capture (Etapa 2a): enqueue only. Extraction and quarantine writes run later in the
+    // daemon's background worker, so this never waits on them. Fail-open.
+    if (stdinPayload.transcriptPath !== null) {
+      const transcriptText = await readTranscriptTail(stdinPayload.transcriptPath);
+      if (transcriptText !== null) {
+        const captured = await callDaemonCliSessionCapture(
+          socketPath,
+          cliTokenResult.value,
+          { repo_path: repoPath, transcript_text: transcriptText },
+          timeoutMs,
+        );
+        if (!captured.ok) {
+          debugHookLog(io, `Silent capture enqueue skipped: ${captured.error.message}`);
+        }
+      }
+    }
+
     const handoffResult = await callDaemonHandoff(
       socketPath,
       cliTokenResult.value,
@@ -797,5 +825,62 @@ export async function runHookCommand(args: readonly string[], io: CliIo): Promis
       `Unexpected hook error (failing open): ${cause instanceof Error ? cause.message : String(cause)}`,
     );
     return failOpen();
+  }
+}
+
+const TRANSCRIPT_TAIL_MAX_BYTES = 256 * 1024;
+const TRANSCRIPT_MAX_FILE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Reads the tail of a Claude Code transcript (JSONL) and returns the user/assistant text, bounded.
+ * Only `.jsonl` files are accepted. Returns null for anything unexpected (fail-open).
+ */
+export async function readTranscriptTail(transcriptPath: string): Promise<string | null> {
+  try {
+    if (!transcriptPath.endsWith('.jsonl')) return null;
+    const stat = await fs.stat(transcriptPath);
+    if (!stat.isFile() || stat.size > TRANSCRIPT_MAX_FILE_BYTES) return null;
+    const handle = await fs.open(transcriptPath, 'r');
+    try {
+      const length = Math.min(stat.size, TRANSCRIPT_TAIL_MAX_BYTES);
+      const buffer = Buffer.alloc(length);
+      await handle.read(buffer, 0, length, stat.size - length);
+      let raw = buffer.toString('utf8');
+      if (length < stat.size) {
+        raw = raw.slice(raw.indexOf('\n') + 1);
+      }
+      const parts: string[] = [];
+      for (const line of raw.split('\n')) {
+        if (line.trim().length === 0) continue;
+        let entry: unknown;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!isPlainRecord(entry)) continue;
+        const message = isPlainRecord(entry['message']) ? entry['message'] : entry;
+        const content = message['content'];
+        if (typeof content === 'string') {
+          parts.push(content);
+        } else if (Array.isArray(content)) {
+          for (const block of content) {
+            if (
+              isPlainRecord(block) &&
+              block['type'] === 'text' &&
+              typeof block['text'] === 'string'
+            ) {
+              parts.push(block['text']);
+            }
+          }
+        }
+      }
+      const text = parts.join('\n').trim();
+      return text.length > 0 ? text : null;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
   }
 }

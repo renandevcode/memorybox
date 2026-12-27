@@ -19,6 +19,11 @@ import { SyncClient, type SyncFetchFn } from './sync/index.js';
 import { LocalTelemetryService, TELEMETRY_CONFIG_FILENAME } from './telemetry/index.js';
 import type { EmbeddingProvider, QueryEmbedder } from './v2/embeddings/local-embedder.js';
 import { EmbeddingIndexer } from './v2/embeddings/embedding-indexer.js';
+import {
+  HeuristicCandidateExtractor,
+  type CandidateExtractor,
+} from './v2/silent-capture/candidate-extractor.js';
+import { SessionCaptureWorker } from './v2/silent-capture/capture-worker.js';
 import { ToolRouter } from './tool-router.js';
 import { MAX_UDS_FRAME_BYTES, UdsServer } from './uds-server.js';
 
@@ -64,6 +69,10 @@ export interface MemoryBoxDaemonOptions {
    * here: library/test construction stays free of model loading. Absent => FTS5/BM25 only.
    */
   readonly queryEmbedder?: QueryEmbedder | null;
+  /** Extractor for silent capture (Etapa 2a). Default: deterministic heuristic (no network, no LLM). */
+  readonly captureExtractor?: CandidateExtractor;
+  /** Receives background silent-capture failures (never swallowed). */
+  readonly onCaptureError?: (message: string) => void;
   /** Receives background embedding indexing failures (never swallowed). */
   readonly onEmbeddingError?: (message: string) => void;
   readonly codeDbPath?: string | null;
@@ -102,6 +111,7 @@ export class MemoryBoxDaemon {
   private udsServer: UdsServer | null = null;
   private toolRouter: ToolRouter | null = null;
   private embeddingIndexer: EmbeddingIndexer | null = null;
+  private sessionCapture: SessionCaptureWorker | null = null;
   private telemetryService: LocalTelemetryService | null = null;
   private startedAtMs = 0;
 
@@ -223,7 +233,17 @@ export class MemoryBoxDaemon {
       this.storage.onActiveItemWritten(() => this.embeddingIndexer?.schedule());
     }
 
+    this.sessionCapture = new SessionCaptureWorker({
+      storage: this.storage,
+      extractor: this.options.captureExtractor ?? new HeuristicCandidateExtractor(),
+      nowIso: () => new Date().toISOString(),
+      onError: this.options.onCaptureError,
+    });
+    // Process leftovers from a previous run in the background (never on the request path).
+    this.sessionCapture.schedule();
+
     this.toolRouter = new ToolRouter({
+      sessionCapture: this.sessionCapture,
       queryEmbedder: this.options.queryEmbedder ?? undefined,
       skillPackCache: new SkillPackCache(path.dirname(path.resolve(this.options.dbPath)), nowFn),
       storage: storageResult.value,

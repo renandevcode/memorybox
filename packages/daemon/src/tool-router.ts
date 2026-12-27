@@ -135,6 +135,11 @@ import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
 import type { ContextCompileExtras } from './v2/context-compile.js';
+import {
+  handleCliSessionCapture,
+  type CliSessionCaptureOutput,
+} from './v2/silent-capture/session-capture.js';
+import type { SessionCaptureWorker } from './v2/silent-capture/capture-worker.js';
 import type { QueryEmbedder } from './v2/embeddings/local-embedder.js';
 import { AsyncMutex, mapStorageErrorToDaemonError } from './tool-router-support.js';
 import {
@@ -166,6 +171,8 @@ function writeRoute(run: DispatchRoute['run']): DispatchRoute {
 
 export interface ToolRouterOptions {
   readonly storage: LocalStorage;
+  /** Background silent-capture worker (Etapa 2a); `cli_session_capture` only enqueues. */
+  readonly sessionCapture?: SessionCaptureWorker;
   /** Local query embedder (Etapa 1b). Absent = FTS5/BM25 only, with no embedding warnings. */
   readonly queryEmbedder?: QueryEmbedder;
   readonly codeIndex?: CodeIndexDatabase | null;
@@ -193,6 +200,7 @@ export interface ToolRouterOptions {
 export class ToolRouter {
   private readonly storage: LocalStorage;
   private readonly queryEmbedder: QueryEmbedder | undefined;
+  private readonly sessionCapture: SessionCaptureWorker | undefined;
   private readonly codeIndex: CodeIndexDatabase | null;
   private readonly moduleMapResolver = new ModuleMapResolver();
   private readonly repoPaths: Readonly<Record<string, string>>;
@@ -221,6 +229,7 @@ export class ToolRouter {
   public constructor(options: ToolRouterOptions) {
     this.storage = options.storage;
     this.queryEmbedder = options.queryEmbedder;
+    this.sessionCapture = options.sessionCapture;
     this.codeIndex = options.codeIndex ?? null;
     this.repoPaths = options.repoPaths ?? {};
     this.continuityOnly = options.continuityOnly ?? false;
@@ -340,6 +349,18 @@ export class ToolRouter {
    * Resolves the optional query embedding for `context_compile`. Never throws: any model problem
    * becomes `embeddingUnavailableReason`, and the compile degrades to FTS5/BM25 with a warning.
    */
+  private handleCliSessionCapture(
+    session: SessionRecord,
+    params: unknown,
+  ): Result<CliSessionCaptureOutput, DaemonError> {
+    if (this.sessionCapture === undefined) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Silent capture is not enabled on this daemon'),
+      );
+    }
+    return handleCliSessionCapture(this.sessionCapture, session, params);
+  }
+
   private async resolveCompileExtras(params: unknown): Promise<ContextCompileExtras | undefined> {
     const embedder = this.queryEmbedder;
     if (embedder === undefined || typeof params !== 'object' || params === null) {
@@ -381,6 +402,7 @@ export class ToolRouter {
       cli_notify_list: readRoute((s, p) => this.handleCliNotifyList(s, p)),
       cli_notify_ack: writeRoute((s, p) => this.handleCliNotifyAck(s, p)),
       cli_summary: readRoute((s, p) => this.handleCliSummary(s, p)),
+      cli_session_capture: writeRoute((s, p) => this.handleCliSessionCapture(s, p)),
       review_list: readRoute((s, p) => this.handleReviewList(s, p)),
       review_approve: writeRoute((s, p) => this.handleReviewApprove(s, p)),
       review_reject: writeRoute((s, p) => this.handleReviewReject(s, p)),

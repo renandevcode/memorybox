@@ -907,6 +907,7 @@ export const DAEMON_METHODS = [
   'cli_notify_list',
   'cli_notify_ack',
   'cli_summary',
+  'cli_session_capture',
   'review_list',
   'review_approve',
   'review_reject',

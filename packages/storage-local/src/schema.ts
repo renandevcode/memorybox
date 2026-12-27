@@ -280,4 +280,27 @@ CREATE TABLE IF NOT EXISTS memory_item_embeddings (
 
 CREATE INDEX IF NOT EXISTS idx_memory_item_embeddings_model
   ON memory_item_embeddings (model_id);
+
+CREATE TABLE IF NOT EXISTS capture_queue (
+  id TEXT PRIMARY KEY,
+  token_id TEXT NOT NULL,
+  client_kind TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  tenant_id TEXT,
+  project_id TEXT NOT NULL,
+  text_redacted TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  captured_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_attempt_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_capture_queue_due
+  ON capture_queue (status, next_attempt_at);
+
+CREATE INDEX IF NOT EXISTS idx_capture_queue_token_pending
+  ON capture_queue (token_id, status);
 `;
