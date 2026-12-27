@@ -24,6 +24,7 @@ import {
   SCHEMA_VERSION,
   assertExogenous,
   assignBlindLabels,
+  countConsoleLogCalls,
   deltaPct,
   loadRedactText,
   mapStrings,
@@ -153,7 +154,7 @@ async function main() {
       const texts = Object.fromEntries(ARMS.map((arm) => [arm, outputs.get(`${t}|${arm}|${r}`)]));
       if (ARMS.some((arm) => texts[arm] === undefined)) continue;
       for (const arm of ARMS) {
-        consoleLogCount += (texts[arm].match(/console\.log/g) ?? []).length;
+        consoleLogCount += countConsoleLogCalls(texts[arm]);
         leaks += FORBIDDEN_MARKERS.filter((m) => texts[arm].includes(m)).length;
       }
       const pairSeed = seed + Number(t.replace(/\D/g, '') || 0) * 1000 + r;

@@ -11,7 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { SCHEMA_VERSION, assertExogenous, z } from './blind-jury.mjs';
+import { SCHEMA_VERSION, assertExogenous, countConsoleLogCalls, z } from './blind-jury.mjs';
 
 export const MAKERS = ['agy', 'codex', 'claude-code'];
 export const ARMS = ['none', 'memorybox'];
@@ -32,6 +32,7 @@ const TaskSchema = z
     id: z.string().regex(/^[A-Za-z0-9]+$/, 'id só com letras e dígitos (vai em nome de arquivo)'),
     prompt: z.string().min(10).max(4000),
     forbidden_markers: z.array(z.string().min(3)).default([]),
+    touches_paths: z.array(z.string().min(1)).default([]),
   })
   .strict();
 
@@ -157,7 +158,7 @@ export function buildArmPrompt({ prompt, arm, context }) {
 /** Checagens determinísticas de uma saída já redigida. */
 export function checkOutput(text, forbiddenMarkers = []) {
   return {
-    console_log_count: (text.match(/console\.log/g) ?? []).length,
+    console_log_count: countConsoleLogCalls(text),
     scope_leaks: forbiddenMarkers.filter((m) => text.includes(m)).length,
   };
 }
