@@ -43,6 +43,10 @@ const ITERATIONS = 30;
 
 const receiptArg = process.argv.indexOf('--receipt');
 const receiptPath = receiptArg >= 0 ? process.argv[receiptArg + 1] : null;
+// --emit-context <path>: grava o contexto compilado por branch e o da sessão só-projeto (entrada do smoke ao vivo).
+const emitArg = process.argv.indexOf('--emit-context');
+const emitPath = emitArg >= 0 ? process.argv[emitArg + 1] : null;
+const emitted = { branches: [], project_only: null };
 
 const checks = [];
 function check(name, ok, detail) {
@@ -227,6 +231,12 @@ async function main() {
         if (!res.ok) throw new Error(`compile failed on ${sw.branch}: ${res.error.message}`);
         const out = res.value;
         const serialized = JSON.stringify(out);
+        emitted.branches.push({
+          branch: sw.branch,
+          expect: sw.expect,
+          other: sw.other,
+          context: serialized,
+        });
         check(
           `troca para antigravity em ${sw.branch} recupera o handoff da própria branch`,
           serialized.includes(sw.expect) && out.handoff?.branch === sw.branch,
@@ -273,6 +283,7 @@ async function main() {
       });
       if (!projOnly.ok) throw new Error(`project-only compile failed: ${projOnly.error.message}`);
       const projJson = JSON.stringify(projOnly.value);
+      emitted.project_only = { context: projJson, persona_marker: personalSecret };
       check(
         'persona (personal) não vaza para sessão sem escopo personal',
         !projJson.includes(personalSecret),
@@ -323,6 +334,7 @@ async function main() {
     `\nGATE: ${receipt.gate} (${checks.length - failed.length}/${checks.length} checagens)\n`,
   );
   if (receiptPath) fs.writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+  if (emitPath) fs.writeFileSync(emitPath, `${JSON.stringify(emitted, null, 2)}\n`);
   process.exitCode = failed.length === 0 ? 0 : 1;
 }
 
