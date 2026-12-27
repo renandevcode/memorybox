@@ -44,6 +44,23 @@ const STOPWORDS = new Set<string>([
   'porque',
   'pq',
   'quem',
+  'posso',
+  'acontece',
+  'acontecer',
+  'nunca',
+  'devo',
+  'preciso',
+  'deixar',
+  'qualquer',
+  'cada',
+  'todo',
+  'toda',
+  'todos',
+  'todas',
+  'algum',
+  'alguma',
+  'alguns',
+  'algumas',
   'quanto',
   'quanta',
   'quantos',
@@ -232,7 +249,13 @@ export interface RelaxedFts5Query {
   readonly ftsQuery: string;
   readonly terms: readonly SearchQueryTerm[];
   readonly minMatchedTerms: number;
+  readonly minWeightedCoverage: number;
 }
+
+/** Piso de termos casados no fallback relaxado (um termo genérico sozinho não basta). */
+export const RELAXED_MIN_MATCHED_TERMS = 2;
+/** Cobertura mínima, ponderada por IDF, dos termos da consulta no fallback relaxado. */
+export const RELAXED_MIN_WEIGHTED_COVERAGE = 0.34;
 
 export interface SearchableDocumentFields {
   readonly title: string;
@@ -378,7 +401,9 @@ export function buildRelaxedFts5Query(rawQuery: string): RelaxedFts5Query | null
   return {
     ftsQuery: clauses.join(' OR '),
     terms,
-    minMatchedTerms: Math.max(2, Math.ceil(terms.length * 0.5)),
+    // Regra por contagem (contrato anterior: metade dos termos, piso de 2).
+    minMatchedTerms: Math.max(RELAXED_MIN_MATCHED_TERMS, Math.ceil(terms.length * 0.5)),
+    minWeightedCoverage: RELAXED_MIN_WEIGHTED_COVERAGE,
   };
 }
 
@@ -503,35 +528,36 @@ export function scoreDocumentIsolatedBm25(
   return Math.round(score * 1e12) / 1e12;
 }
 
-export function countMatchedSearchTerms(
+/** Chaves normalizadas dos termos casados no texto (mesma semântica de casamento de antes). */
+export function matchedSearchTermKeys(
   searchableText: string,
   terms: readonly SearchQueryTerm[],
-): number {
+): Set<string> {
+  const matchedKeys = new Set<string>();
   if (terms.length === 0) {
-    return 0;
+    return matchedKeys;
   }
 
   const normalizedDoc = normalizeSearchText(searchableText);
   const words = normalizedDoc.match(WORD_SPLIT_REGEX) ?? [];
   const wordSet = new Set<string>(words);
 
-  let matched = 0;
   for (const term of terms) {
     if (term.hasUnderscore) {
       const spacePhrase = term.normalized.replace(/_+/g, ' ');
       if (normalizedDoc.includes(term.normalized) || normalizedDoc.includes(spacePhrase)) {
-        matched += 1;
+        matchedKeys.add(term.normalized);
         continue;
       }
       const parts = term.normalized.split('_').filter((part) => part.length > 0);
       if (parts.length > 0 && parts.every((part) => wordSet.has(part))) {
-        matched += 1;
+        matchedKeys.add(term.normalized);
       }
       continue;
     }
 
     if (wordSet.has(term.normalized)) {
-      matched += 1;
+      matchedKeys.add(term.normalized);
       continue;
     }
 
@@ -545,10 +571,64 @@ export function countMatchedSearchTerms(
         }
       }
       if (prefixHit) {
-        matched += 1;
+        matchedKeys.add(term.normalized);
       }
     }
   }
 
-  return matched;
+  return matchedKeys;
+}
+
+export function countMatchedSearchTerms(
+  searchableText: string,
+  terms: readonly SearchQueryTerm[],
+): number {
+  return matchedSearchTermKeys(searchableText, terms).size;
+}
+
+/**
+ * Aceite do fallback relaxado (união de duas regras, ambas com piso de 2 termos casados):
+ *  - contagem: casa pelo menos `minMatchedTerms` (metade dos termos) — contrato anterior;
+ *  - cobertura ponderada por IDF >= `minWeightedCoverage` — recupera consultas longas em que
+ *    poucos termos reais casam, sem que termo ausente do corpus dilua a cobertura do resto.
+ */
+export function relaxedMatchAccepted(
+  relaxed: RelaxedFts5Query,
+  matchedCount: number,
+  coverage: number,
+): boolean {
+  if (matchedCount < RELAXED_MIN_MATCHED_TERMS) {
+    return false;
+  }
+  if (matchedCount >= relaxed.minMatchedTerms) {
+    return true;
+  }
+  return coverage >= relaxed.minWeightedCoverage;
+}
+
+/** IDF estilo BM25 (sempre positivo). df = documentos autorizados que contêm o termo. */
+export function idfWeight(df: number, totalDocs: number): number {
+  return Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
+}
+
+/**
+ * Fração do peso IDF total da consulta coberta pelos termos casados. Termo ausente do corpus
+ * tem peso alto e conta como não coberto: palavra rara sem casamento derruba a cobertura.
+ */
+export function weightedCoverage(
+  terms: readonly SearchQueryTerm[],
+  matchedKeys: ReadonlySet<string>,
+  termDocFrequencies: ReadonlyMap<string, number>,
+  totalDocs: number,
+): number {
+  let total = 0;
+  let hit = 0;
+  for (const term of terms) {
+    const weight = idfWeight(termDocFrequencies.get(term.normalized) ?? 0, totalDocs);
+    total += weight;
+    if (matchedKeys.has(term.normalized)) {
+      hit += weight;
+    }
+  }
+  return total > 0 ? hit / total : 0;
 }

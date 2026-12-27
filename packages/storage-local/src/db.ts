@@ -50,8 +50,10 @@ import {
   buildFts5Query,
   buildFts5TermClause,
   buildRelaxedFts5Query,
+  matchedSearchTermKeys,
+  relaxedMatchAccepted,
+  weightedCoverage,
   countDocumentSearchTokens,
-  countMatchedSearchTerms,
   extractSearchTerms,
   scoreDocumentIsolatedBm25,
   type IsolatedBm25CorpusStats,
@@ -1430,23 +1432,8 @@ export class LocalDatabase {
         return ok([]);
       }
 
-      const candidateRows = this.db
-        .prepare(candidateSql)
-        .all(relaxed.ftsQuery, ...authParams) as SearchCandidateRow[];
-
-      const matchedCandidates: Array<{ row: SearchCandidateRow; matched: number }> = [];
-      for (const row of candidateRows) {
-        const searchableText = `${row.title}\n${row.summary}\n${row.body_md}\n${row.related_paths_json}`;
-        const matched = countMatchedSearchTerms(searchableText, relaxed.terms);
-        if (matched >= relaxed.minMatchedTerms) {
-          matchedCandidates.push({ row, matched });
-        }
-      }
-
-      if (matchedCandidates.length === 0) {
-        return ok([]);
-      }
-
+      // Estatísticas do corpus JÁ autorizado (mesmo escopo/tenant/projeto do estágio 1): alimentam o
+      // peso IDF da cobertura. Nunca leem bm25()/IDF global do FTS5 (SEC-009).
       const relaxedStats = this.computeIsolatedCorpusStats(
         authWhereSql,
         ftsWhereSql,
@@ -1454,6 +1441,29 @@ export class LocalDatabase {
         relaxed.terms,
         true,
       );
+
+      const candidateRows = this.db
+        .prepare(candidateSql)
+        .all(relaxed.ftsQuery, ...authParams) as SearchCandidateRow[];
+
+      const matchedCandidates: Array<{ row: SearchCandidateRow; matched: number }> = [];
+      for (const row of candidateRows) {
+        const searchableText = `${row.title}\n${row.summary}\n${row.body_md}\n${row.related_paths_json}`;
+        const matchedKeys = matchedSearchTermKeys(searchableText, relaxed.terms);
+        const coverage = weightedCoverage(
+          relaxed.terms,
+          matchedKeys,
+          relaxedStats.termDocFrequencies,
+          relaxedStats.totalDocs,
+        );
+        if (relaxedMatchAccepted(relaxed, matchedKeys.size, coverage)) {
+          matchedCandidates.push({ row, matched: matchedKeys.size });
+        }
+      }
+
+      if (matchedCandidates.length === 0) {
+        return ok([]);
+      }
 
       const scored = matchedCandidates.map(({ row, matched }) => ({
         row,
