@@ -177,7 +177,7 @@ describe('labeled dataset (hand-authored)', () => {
       const warnings =
         c.surface === 'shell_command'
           ? evaluateShellCommandGuardrails({
-              command: c.command,
+              command: c.command ?? '',
               hasPackageJson: c.hasPackageJson,
               env: {},
             }).warnings
