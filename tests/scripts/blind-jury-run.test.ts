@@ -314,3 +314,36 @@ describe('runner — execução ponta a ponta (determinística)', () => {
     fs.rmSync(base, { recursive: true, force: true });
   });
 });
+
+describe('fixture de fatos — pré-condição do context_compile', () => {
+  it('gate 6/6 PASS no fixture isolado (fact_ids > 0, fato esperado, zero vazamento) e grava compile_ms real', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-fixture-test-'));
+    const ctx = path.join(base, 'ctx');
+    const res = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, 'scripts', 'eval-fact-fixture.mjs'),
+        '--out-ctx',
+        ctx,
+        '--samples',
+        '3',
+        '--db-dir',
+        path.join(base, 'db'),
+        '--receipt-dir',
+        path.join(base, 'receipts'),
+      ],
+      { encoding: 'utf8', timeout: 240_000 },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toContain('PRECONDICAO: PASS (6/6 tarefas)');
+    for (const t of ['T1', 'T2', 'T3', 'T4', 'T5', 'T6']) {
+      const sidecar = JSON.parse(fs.readFileSync(path.join(ctx, `${t}.compile.json`), 'utf8'));
+      expect(sidecar.compile_ms).toBeGreaterThan(0);
+      expect(sidecar.fact_count).toBeGreaterThan(0);
+      const briefing = fs.readFileSync(path.join(ctx, `${t}.txt`), 'utf8');
+      expect(briefing).not.toContain('FX-PROPOSTA-VETORIAL');
+      expect(briefing).not.toContain('FX-OUTRO-PROJETO');
+    }
+    fs.rmSync(base, { recursive: true, force: true });
+  }, 240_000);
+});

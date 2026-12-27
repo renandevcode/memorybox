@@ -32,6 +32,7 @@ const TaskSchema = z
     id: z.string().regex(/^[A-Za-z0-9]+$/, 'id só com letras e dígitos (vai em nome de arquivo)'),
     prompt: z.string().min(10).max(4000),
     forbidden_markers: z.array(z.string().min(3)).default([]),
+    touches_paths: z.array(z.string().min(1)).default([]),
   })
   .strict();
 

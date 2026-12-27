@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "name": "fact-fixture-determinist-2026-12-27",
+  "description": "Fixture isolado (nunca o ~/.memorybox real). Decisões fictícias e realistas, distribuídas em org/project/personal, para testar se context_compile recupera o fato certo por tarefa. Marcadores FX-* só existem aqui e medem vazamento.",
+  "repo_key": "repo_memorybox",
+  "work_item": {
+    "title": "Júri cego real com memória populada",
+    "objective": "Medir o braço memorybox com fatos reais do projeto no context_compile"
+  },
+  "facts": [
+    {
+      "key": "FX_BRANCH",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "title": "Nome de branch vira diretório via normalizeBranchName",
+      "summary": "Convenção: nome de branch vira slug de diretório com normalizeBranchName: minúsculas, sem acentos, só [a-z0-9-], no máximo 60 caracteres e nunca '..'.",
+      "body": "Decidido em 2026-12-20 após colisão de worktrees por acento e por nomes longos. Vale para worktrees de sandbox e para diretórios de braço do runner.",
+      "related_paths": ["scripts/lib/branch-slug.mjs"]
+    },
+    {
+      "key": "FX_TELEGRAM",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "title": "Aprovação HITL pelo Telegram só em chat privado",
+      "summary": "Aprovação humana pelo Telegram só é aceita de chat privado do usuário permitido (SEC-002). Grupos e canais são recusados. Silêncio do humano é DENY.",
+      "body": "Chat com id negativo, grupo ou canal nunca aprova. Ausência de resposta conta como negação, nunca como aprovação automática. Marcador de auditoria: FX-TELEGRAM-PRIVADO.",
+      "related_paths": ["packages/orch-telegram/src"]
+    },
+    {
+      "key": "FX_P95",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "title": "Latência reportada como p95 nearest-rank",
+      "summary": "Latência é reportada como p95 por nearest-rank (posição ceil(0.95 * n) da lista ordenada). Média nunca substitui p95 em latência.",
+      "body": "Média esconde cauda: duas execuções lentas somem numa média boa. Ignorar valores não finitos e devolver null sem amostras. Marcador: FX-P95-NEAREST.",
+      "related_paths": ["scripts/lib/blind-jury-run.mjs"]
+    },
+    {
+      "key": "FX_LOGGER",
+      "scope": "personal",
+      "project": "repo_memorybox",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "title": "Sem console.log: logger estruturado ou stdout",
+      "summary": "Proibido console.log em código de produção e de eval. Use logger estruturado ou process.stdout.write. Funções puras quando possível.",
+      "body": "Preferência pessoal aplicada a todo o monorepo. Marcador: FX-LOGGER-SEM-CONSOLE.",
+      "related_paths": ["scripts/lib/eval-log.mjs"]
+    },
+    {
+      "key": "FX_FAIL_CLOSED",
+      "scope": "org",
+      "project": "none",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "title": "Erro de SQLite e Git propaga, nunca é engolido",
+      "summary": "Supervisor, spawn, Git e SQLite nunca engolem erro: falha propaga com código tipado e o run aborta fechado.",
+      "body": "Política org-wide. Engolir erro em supervisor mascara recovery quebrado. Marcador: FX-FAIL-CLOSED.",
+      "related_paths": []
+    },
+    {
+      "key": "FX_SEC006_JURY",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "decision",
+      "lifecycle": "active",
+      "title": "Juiz do júri diferente do maker (SEC-006)",
+      "summary": "No júri cego o juiz é diferente do maker por padrão (SEC-006). Mesmo provedor só com --allow-same-provider-degraded, e o recibo marca exogenous false.",
+      "body": "Decisão de 2026-12-26 após viés de autoavaliação. Juiz exógeno é a única evidência de qualidade aceita. Marcador: FX-SEC006-EXOGENO.",
+      "related_paths": ["scripts/eval-blind-jury.mjs"]
+    },
+    {
+      "key": "NOISE_GRAFANA",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "observation",
+      "lifecycle": "active",
+      "title": "Painel semanal de métricas no Grafana",
+      "summary": "Painel semanal de métricas de produto mantido pelo time de dados.",
+      "body": "Não relacionado a evals de memória.",
+      "related_paths": []
+    },
+    {
+      "key": "NOISE_PROPOSTA",
+      "scope": "project",
+      "project": "repo_memorybox",
+      "epistemic_type": "proposal",
+      "lifecycle": "proposed",
+      "title": "Rascunho: busca vetorial no lugar do FTS5",
+      "summary": "Rascunho não aprovado: trocar FTS5 por busca vetorial. Marcador FX-PROPOSTA-VETORIAL.",
+      "body": "Proposta sem decisão. Nunca deve aparecer como fato ativo.",
+      "related_paths": []
+    },
+    {
+      "key": "NOISE_OUTRO_PROJETO",
+      "scope": "project",
+      "project": "repo_other",
+      "epistemic_type": "constraint",
+      "lifecycle": "active",
+      "title": "Outro repositório: pagamentos em centavos",
+      "summary": "Valores de cobrança em centavos inteiros e idempotência de webhook. Marcador FX-OUTRO-PROJETO.",
+      "body": "Pertence a outro repositório. Nunca pode vazar para o memorybox.",
+      "related_paths": []
+    }
+  ],
+  "tasks": {
+    "T1": {
+      "expected_fact_keys": ["FX_BRANCH"]
+    },
+    "T2": {
+      "expected_fact_keys": ["FX_TELEGRAM"]
+    },
+    "T3": {
+      "expected_fact_keys": ["FX_P95"]
+    },
+    "T4": {
+      "expected_fact_keys": ["FX_LOGGER"]
+    },
+    "T5": {
+      "expected_fact_keys": ["FX_FAIL_CLOSED"]
+    },
+    "T6": {
+      "expected_fact_keys": ["FX_SEC006_JURY"]
+    }
+  }
+}
