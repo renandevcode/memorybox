@@ -615,6 +615,26 @@ describe('context.compile() engine & security invariants (P3A)', () => {
     }
   });
 
+  it('returns INVALID_REQUEST for unknown or prototype-key methods instead of throwing (hardening)', async () => {
+    const env = setupFixtureEnv();
+    try {
+      const router = new ToolRouter({
+        storage: env.storage,
+        codeIndex: env.codeIndex,
+        socketPath: path.join(env.baseDir, 'daemon.sock'),
+        startedAtMs: Date.now(),
+      });
+      for (const method of ['not_a_method', 'toString', '__proto__', 'constructor']) {
+        const res = await router.dispatch(makeSession({ client_kind: 'cli' }), method as never, {});
+        expect(res.ok).toBe(false);
+        if (!res.ok) expect(res.error.code).toBe('INVALID_REQUEST');
+      }
+    } finally {
+      env.codeIndex.close();
+      env.storage.close();
+    }
+  });
+
   it('enforces context:compile capability in ToolRouter and achieves < 200ms P95 latency', async () => {
     const env = setupFixtureEnv();
     try {

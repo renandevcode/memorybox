@@ -88,6 +88,8 @@ export {
   CheckerEvidenceSchema,
   CheckerModeSchema,
   CheckerResultSchema,
+  AmbiguityCategorySchema,
+  type AmbiguityCategory,
   CheckerVerdictSchema,
   DecisionRequestSchema,
   GATE_ID_REGEX,

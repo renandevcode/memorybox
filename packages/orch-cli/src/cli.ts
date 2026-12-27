@@ -230,6 +230,7 @@ function printHelp(io: OrchCliIO): void {
       '  orch eval replay --input <artifact.json> --output <candidate.json> [--checker auto|codex|agy]',
       '  orch learn report [--since <iso>] [--output-dir <dir>] [--emit-proposals] [--db <path>] [--home <dir>] [--json]',
       '  orch mcp [--db <path>] [--home <dir>]',
+      '  orch council resolve --session <id> --choice <text> --justification <text> [--db <path>]   (TTY only; fora de banda)',
       '  orch lint <plan.json|plan.yaml> [--json]',
       '  orch import <plan.json|plan.yaml> [--db <path>] [--home <dir>] [--json]',
       '  orch daemon start|stop|status|run-foreground|systemd-unit|watchdog-unit|notify-failure [--home <dir>] [--db <path>] [--policy <path>]',
@@ -960,6 +961,40 @@ export async function runOrchCli(
           lock.release();
         }
       }
+    }
+
+    if (command === 'council') {
+      if (process.env['MEMORYBOX_ROLE'] === 'executor') return 1;
+      if (parsed.positionals[0] !== 'resolve') {
+        io.stderr(
+          '[orch] Usage: orch council resolve --session <id> --choice <text> --justification <text> [--db <path>]\n',
+        );
+        return 2;
+      }
+      const sessionId = getStringFlag(parsed.flags, '--session');
+      const choice = getStringFlag(parsed.flags, '--choice');
+      const justification = getStringFlag(parsed.flags, '--justification');
+      if (sessionId === undefined || choice === undefined || justification === undefined) {
+        io.stderr('[orch] Missing --session, --choice or --justification\n');
+        return 2;
+      }
+      const { dbPath } = resolvePaths(parsed.flags);
+      const { runCouncilResolveCli } = await import('./council-resolve.js');
+      const outcome = await runCouncilResolveCli({
+        dbPath,
+        sessionId,
+        choice,
+        justification,
+        isInteractive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        input: process.stdin,
+        output: process.stdout,
+      });
+      if (outcome.status === 'refused') {
+        io.stderr(`[orch] ${outcome.message}\n`);
+        return outcome.exitCode;
+      }
+      io.stdout(`${JSON.stringify(outcome.resolution, null, 2)}\n`);
+      return 0;
     }
 
     if (command === 'cancel') {

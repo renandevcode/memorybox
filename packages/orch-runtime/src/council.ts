@@ -67,7 +67,24 @@ export class CouncilService {
     private readonly models: readonly CouncilModel[],
     private readonly checkerCapacityReserved: () => boolean = () =>
       repo.hasCheckerCapacityReserved(),
+    /**
+     * Teto (ms) em que o Conselho aguarda a reserva de capacidade do Checker liberar antes de
+     * registrar WAITING_CAPACITY. Evita starvation indefinida sem furar a reserva.
+     */
+    private readonly capacityWaitMs: number = 30_000,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+      new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
+
+  /** Polls the Checker reservation until it clears or the bounded wait elapses. */
+  private async checkerCapacityStillReservedAfterWait(deadlineAt: string): Promise<boolean> {
+    const until = Math.min(Date.now() + this.capacityWaitMs, Date.parse(deadlineAt));
+    while (this.checkerCapacityReserved()) {
+      if (Date.now() >= until) return true;
+      await this.sleep(Math.min(500, Math.max(1, until - Date.now())));
+    }
+    return false;
+  }
 
   async convene(input: {
     readonly brief: unknown;
@@ -102,7 +119,7 @@ export class CouncilService {
       payload: { brief_digest: digest },
     });
 
-    if (this.checkerCapacityReserved()) {
+    if (await this.checkerCapacityStillReservedAfterWait(deadlineAt)) {
       const waiting = this.repo.transitionCouncil({
         sessionId,
         toState: 'WAITING_CAPACITY',

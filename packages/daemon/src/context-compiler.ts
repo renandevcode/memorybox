@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import {
   BOOTSTRAP_MAX_TOKENS,
   ContextBootstrapOutputSchema,
@@ -241,8 +242,26 @@ export interface PendingNotificationsProvider {
   ): Promise<readonly TeamNotificationCard[]> | readonly TeamNotificationCard[];
 }
 
+/** Resolves the current Git branch of a repo path, or null when unknown (never throws). */
+export type BranchResolver = (repoPath: string) => Promise<string | null>;
+
+export const defaultBranchResolver: BranchResolver = (repoPath) =>
+  new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'],
+      { timeout: 500, maxBuffer: 4096 },
+      (error, stdout) => {
+        if (error) return resolve(null);
+        const branch = stdout.trim();
+        resolve(branch.length > 0 && branch !== 'HEAD' ? branch : null);
+      },
+    );
+  });
+
 export interface ContextCompilerOptions {
   readonly storage: LocalStorage;
+  readonly branchResolver?: BranchResolver;
   readonly tokenStore?: TokenStore;
   readonly constitutionHashProvider?: ConstitutionHashProvider;
   readonly pendingNotificationsProvider?: PendingNotificationsProvider;
@@ -625,6 +644,7 @@ function deduplicateAndSortNotifications(
 
 export class ContextCompiler {
   private readonly storage: LocalStorage;
+  private readonly branchResolver: BranchResolver;
   private readonly tokenStore?: TokenStore;
   private readonly constitutionHashProvider: ConstitutionHashProvider;
   private readonly pendingNotificationsProvider?: PendingNotificationsProvider;
@@ -634,6 +654,7 @@ export class ContextCompiler {
 
   public constructor(options: ContextCompilerOptions) {
     this.storage = options.storage;
+    this.branchResolver = options.branchResolver ?? defaultBranchResolver;
     this.tokenStore = options.tokenStore;
     this.constitutionHashProvider =
       options.constitutionHashProvider ?? new DefaultConstitutionHashProvider();
@@ -738,7 +759,15 @@ export class ContextCompiler {
     if (resolvedHandoff !== undefined) {
       latestHandoffPacket = resolvedHandoff;
     } else {
-      const latestHandoffResult = this.storage.getLatestHandoffPacket(repoId);
+      // Handoff por (repo_id, branch): prefere a branch atual; fallback para o último do repo.
+      const currentBranch = await this.branchResolver(input.repo_path);
+      let latestHandoffResult =
+        currentBranch !== null
+          ? this.storage.getLatestHandoffPacketForBranch(repoId, currentBranch)
+          : this.storage.getLatestHandoffPacket(repoId);
+      if (latestHandoffResult.ok && latestHandoffResult.value === null && currentBranch !== null) {
+        latestHandoffResult = this.storage.getLatestHandoffPacket(repoId);
+      }
       if (!latestHandoffResult.ok) {
         return err(
           new DaemonError('STORAGE_ERROR', latestHandoffResult.error.message, {

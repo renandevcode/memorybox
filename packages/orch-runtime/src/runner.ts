@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { QuotaSlots, validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
@@ -46,6 +47,8 @@ import {
   type ModelIdentity,
   type TaskBudgets,
   type WorktreeFileChange,
+  evaluateConsultPreflight,
+  triageAutoUnlockForCheckerResult,
 } from '@memorybox/orch-core';
 import type {
   AttemptRecord,
@@ -107,23 +110,8 @@ import {
 } from './skill-packs.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { deriveOrchestratorRepoId } from './uds-transport.js';
-
-function sanitizeModelIdentity(identity: ModelIdentity): ModelIdentity {
-  const modelProvider = redactText(identity.model_provider).redacted;
-  const modelId = redactText(identity.model_id).redacted;
-  const quotaPoolId = redactText(identity.quota_pool_id).redacted;
-  return {
-    adapter: identity.adapter,
-    model_provider: modelProvider,
-    model_id: modelId,
-    quota_pool_id: quotaPoolId,
-    identity_verified:
-      identity.identity_verified &&
-      modelProvider === identity.model_provider &&
-      modelId === identity.model_id &&
-      quotaPoolId === identity.quota_pool_id,
-  };
-}
+import { buildCheckpointRecordedEnvelope, isCheckpointEligible } from './checkpoint-outbox.js';
+import { prospectiveDiffAuthorsFor, sanitizeModelIdentity } from './prospective-authors.js';
 
 export type MakerOutcomeKind =
   | 'COMPLETED'
@@ -208,6 +196,33 @@ export type CheckerOutcomeKind =
  * Structurally contains ONLY `PlanSpec`, `PlanTask`, altered file list, redacted real diff,
  * and deterministic `gate_runs` outputs — NEVER Maker self-justification prose.
  */
+/** Registro da consulta exógena consultiva do HOLD de Nível 3 (F3.4). Nunca destrava. */
+export interface AdvisoryConsultRecord {
+  readonly status: 'DONE' | 'SKIPPED';
+  readonly reason?: string;
+  readonly estimateUsd?: number;
+  readonly executionId?: string;
+  readonly provider?: string;
+  readonly verdict?: string;
+  readonly summary?: string;
+  readonly costUsd?: number;
+  readonly durationMs?: number;
+  readonly withinCap?: boolean;
+}
+
+function isInsideDir(dir: string, file: string): boolean {
+  const rel = path.relative(path.resolve(dir), path.resolve(file));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function consultExecutionStatus(
+  kind: CheckerOutcomeKind,
+): 'EXITED' | 'TIMED_OUT' | 'INFRA_FAILURE' {
+  if (kind === 'COMPLETED') return 'EXITED';
+  if (kind === 'TIMEOUT_IDLE' || kind === 'TIMEOUT_WALL') return 'TIMED_OUT';
+  return 'INFRA_FAILURE';
+}
+
 export interface CheckerInvocationContext {
   readonly orchestratorHome?: string;
   readonly plan: PlanSpec;
@@ -229,6 +244,8 @@ export interface CheckerInvocationContext {
   readonly idleTimeoutMs: number;
   readonly supervisor: ProcessSupervisor;
   readonly onSpawned: (identity: ProcessIdentity) => void | Promise<void>;
+  /** Consulta consultiva read-only (F3.4): effort fixo e sem ferramentas. */
+  readonly consultMode?: { readonly effort: 'low' };
 }
 
 export interface CheckerInvocationResult {
@@ -257,6 +274,8 @@ export interface CheckerExecutor {
   readonly provider: Provider;
   readonly billingMode: string;
   inspectQuota?(): Promise<QuotaAvailability>;
+  /** Honra `consultMode` (read-only). Só checkers com esta flag entram na consulta consultiva. */
+  readonly supportsReadOnlyConsult?: boolean;
   review(ctx: CheckerInvocationContext): Promise<CheckerInvocationResult>;
 }
 
@@ -446,6 +465,34 @@ export class OrchestratorRunner {
   private readonly emptyRoDirOverride?: string;
   private readonly holderId: string;
   private readonly sourceId: string;
+
+  /**
+   * F3.2: builds a `checkpoint.recorded` envelope for an atomic outbox write in the same
+   * transaction as the TaskRun transition. Returns undefined (no emission) unless the plan has a
+   * WorkItem and the explicit processing policy allows external transmission.
+   */
+  private checkpointOutbox(input: {
+    readonly runId: string;
+    readonly fencingToken: number | undefined;
+    readonly workItemId: string | undefined;
+    readonly toState: string;
+  }): OutboxEventEnvelope | undefined {
+    if (input.workItemId === undefined) return undefined;
+    if (!isCheckpointEligible({ policy: this.processingPolicy, classification: 'project' })) {
+      return undefined;
+    }
+    return buildCheckpointRecordedEnvelope({
+      sourceId: this.sourceId,
+      runId: input.runId,
+      workItemId: input.workItemId,
+      checkpointId: generateUlid(),
+      seq: this.repo.peekNextStreamSeq(`run:${input.runId}`),
+      ...(input.fencingToken !== undefined ? { fencingToken: input.fencingToken } : {}),
+      occurredAt: new Date().toISOString(),
+      summary: `Run entrou em ${input.toState}; retomar pelo estado persistido.`,
+      nextSteps: [],
+    });
+  }
   private readonly allowEmptyDiff: boolean;
   private readonly allowDirectIntegration: boolean;
   private readonly decisionTtlMs: number;
@@ -949,6 +996,12 @@ export class OrchestratorRunner {
       this.repo.transitionTaskRun({
         runId: run.run_id,
         toState: 'WAITING_CAPACITY',
+        outboxEnvelope: this.checkpointOutbox({
+          runId: run.run_id,
+          fencingToken: undefined,
+          workItemId: run.work_item_id ?? undefined,
+          toState: 'WAITING_CAPACITY',
+        }),
         eventType: 'workers.waiting_capacity',
         updates: {
           capacity_resume_state: run.state === 'QUEUED' ? 'QUEUED' : 'RETRY_QUEUED',
@@ -1025,10 +1078,11 @@ export class OrchestratorRunner {
   }
 
   private prospectiveDiffAuthors(run: TaskRunRecord, maker: MakerExecutor): (string | null)[] {
-    const authors = this.repo.listDiffAuthors(run.run_id);
-    if (run.pending_review_hash !== null) return [...authors];
-    const makerIdentity = sanitizeModelIdentity(maker.modelIdentity);
-    return [...authors, makerIdentity.identity_verified ? makerIdentity.model_provider : null];
+    return prospectiveDiffAuthorsFor({
+      authors: this.repo.listDiffAuthors(run.run_id),
+      pendingReviewHash: run.pending_review_hash,
+      makerIdentity: maker.modelIdentity,
+    });
   }
 
   /**
@@ -1985,6 +2039,12 @@ export class OrchestratorRunner {
           return this.repo.transitionTaskRun({
             runId,
             toState: 'RETRY_QUEUED',
+            outboxEnvelope: this.checkpointOutbox({
+              runId,
+              fencingToken: undefined,
+              workItemId: plan.work_item_id,
+              toState: 'RETRY_QUEUED',
+            }),
             eventType: 'attempt.maker_cli_error_failover',
             eventPayload: {
               attempt_id: attempt.attempt_id,
@@ -2030,6 +2090,12 @@ export class OrchestratorRunner {
       return this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: undefined,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         eventType: 'attempt.infra_requeued',
         eventPayload: {
           attempt_id: attempt.attempt_id,
@@ -2044,6 +2110,135 @@ export class OrchestratorRunner {
     this.repo.recordProviderSuccess(makerResult.provider);
     this.repo.recordProviderSuccess('quota-pool:' + maker.modelIdentity.quota_pool_id);
     return { attempt, executionId, attemptArtifactDir };
+  }
+
+  /**
+   * Consulta exógena consultiva (F3.4, endurecida): um checker read-only, diferente do revisor,
+   * no máximo uma vez por card. Pré-check conservador ANTES da chamada, custo medido DEPOIS,
+   * execução registrada no mesmo mecanismo de supervisão da revisão, e artefatos redigidos por
+   * @memorybox/redaction (SEC-008) antes de ficarem em disco. Nunca destrava (CLAUDE.md).
+   */
+  private async runAdvisoryConsult(input: {
+    readonly capUsd: number;
+    readonly firstCheckerCostUsd: number;
+    readonly firstCheckerTokens: number;
+    readonly runId: string;
+    readonly attemptId: string;
+    readonly candidates: readonly CheckerExecutor[];
+    readonly diffRedacted: string;
+    readonly gateRuns: readonly GateCheckOutcome[];
+    readonly base: Omit<CheckerInvocationContext, 'artifactDir' | 'onSpawned' | 'consultMode'>;
+    readonly artifactRoot: string;
+  }): Promise<AdvisoryConsultRecord> {
+    const consultChecker = input.candidates[0];
+    if (consultChecker === undefined) {
+      return { status: 'SKIPPED', reason: 'NO_READ_ONLY_EXOGENOUS_CONSULTANT' };
+    }
+    const preflight = evaluateConsultPreflight({
+      capUsd: input.capUsd,
+      firstCheckerCostUsd: input.firstCheckerCostUsd,
+      firstCheckerTokens: input.firstCheckerTokens,
+      payloadChars: input.diffRedacted.length + JSON.stringify(input.gateRuns).length,
+    });
+    if (preflight.action === 'SKIP') {
+      return {
+        status: 'SKIPPED',
+        reason: preflight.reason,
+        ...(preflight.estimateUsd !== undefined ? { estimateUsd: preflight.estimateUsd } : {}),
+      };
+    }
+
+    const consultDir = path.join(input.artifactRoot, 'advisory-consult');
+    await fs.mkdir(consultDir, { recursive: true });
+    const executionId = `exec_${generateUlid()}`;
+    const started = Date.now();
+    let spawned = false;
+    let outcome: CheckerInvocationResult;
+    try {
+      outcome = await consultChecker.review({
+        ...input.base,
+        artifactDir: consultDir,
+        consultMode: { effort: 'low' },
+        onSpawned: (identity) => {
+          spawned = true;
+          this.repo.recordExecutionSpawned({
+            executionId,
+            attemptId: input.attemptId,
+            runId: input.runId,
+            provider: consultChecker.provider,
+            modelIdentity: sanitizeModelIdentity(consultChecker.modelIdentity),
+            billingMode: consultChecker.billingMode,
+            pid: identity.pid,
+            pgid: identity.pgid,
+            procStartTime: identity.procStartTime,
+          });
+        },
+      });
+    } catch (error: unknown) {
+      const message = redactText(error instanceof Error ? error.message : String(error)).redacted;
+      if (spawned) {
+        this.repo.recordExecutionFinished({
+          executionId,
+          status: 'INFRA_FAILURE',
+          durationMs: Math.max(0, Date.now() - started),
+          summary: message,
+          outcome: 'CONSULT_THREW',
+        });
+      }
+      return {
+        status: 'SKIPPED',
+        reason: 'CONSULT_FAILED',
+        provider: consultChecker.provider,
+        summary: message,
+      };
+    }
+
+    const durationMs = Math.max(0, Date.now() - started);
+    // SEC-008: artefatos da consulta são redigidos ANTES de ficarem em disco.
+    for (const artifact of [outcome.stdoutPath, outcome.stderrPath]) {
+      if (artifact && isInsideDir(consultDir, artifact)) {
+        const raw = await fs.readFile(artifact, 'utf8');
+        await fs.writeFile(artifact, redactText(raw).redacted, 'utf8');
+      }
+    }
+    const summary = redactText(outcome.summary).redacted;
+    const withinCap = outcome.costUsd <= input.capUsd;
+    if (spawned) {
+      this.repo.recordExecutionFinished({
+        executionId,
+        status: consultExecutionStatus(outcome.outcome),
+        exitCode: outcome.exitCode,
+        signal: outcome.signal,
+        inputTokens: outcome.inputTokens,
+        outputTokens: outcome.outputTokens,
+        costUsd: outcome.costUsd,
+        durationMs,
+        stdoutPath: outcome.stdoutPath,
+        stderrPath: outcome.stderrPath,
+        summary,
+        outcome: outcome.outcome,
+      });
+    }
+    const record: AdvisoryConsultRecord = {
+      status: 'DONE',
+      executionId,
+      provider: consultChecker.provider,
+      verdict:
+        outcome.outcome === 'COMPLETED'
+          ? (outcome.result?.verdict ?? 'UNAVAILABLE')
+          : outcome.outcome,
+      summary,
+      costUsd: outcome.costUsd,
+      durationMs,
+      withinCap,
+      ...(withinCap ? {} : { reason: 'CONSULT_COST_ABOVE_CAP' }),
+    };
+    await fs.writeFile(
+      path.join(consultDir, 'advisory-consult.json'),
+      JSON.stringify(record, null, 2),
+      'utf8',
+    );
+    return record;
   }
 
   private async reviewCandidate(input: {
@@ -2490,6 +2685,12 @@ export class OrchestratorRunner {
       return this.repo.transitionTaskRun({
         runId,
         toState: 'WAITING_QUOTA',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'WAITING_QUOTA',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'checker.waiting_quota',
         eventPayload: {
@@ -2623,6 +2824,46 @@ export class OrchestratorRunner {
     }
 
     if (decision.action === 'HOLD_FOR_HUMAN') {
+      const autoUnlock = triageAutoUnlockForCheckerResult(checkerResult);
+      const advisoryConsult: AdvisoryConsultRecord =
+        autoUnlock.action === 'CONSULT_TECHNICAL_ONCE'
+          ? await this.runAdvisoryConsult({
+              capUsd: autoUnlock.capUsd,
+              firstCheckerCostUsd: checkerInvocation.costUsd,
+              firstCheckerTokens: checkerInvocation.inputTokens + checkerInvocation.outputTokens,
+              runId,
+              attemptId: checkerAttempt.attempt_id,
+              candidates: this.checkerCandidates(
+                input.diffAuthors,
+                plan.checker_mode ?? 'exogenous',
+              ).filter(
+                (candidate) =>
+                  candidate.provider !== checker.provider &&
+                  candidate.supportsReadOnlyConsult === true,
+              ),
+              diffRedacted: gateResult.diffRedacted,
+              gateRuns: gateResult.checks,
+              artifactRoot: checkerArtifactDir,
+              base: {
+                orchestratorHome: this.orchestratorHome,
+                plan,
+                task,
+                runId,
+                attemptId: checkerAttempt.attempt_id,
+                worktreePath,
+                emptyRoDir,
+                baseSha: effectiveBaseSha,
+                skillGuidanceDir: skillGuidance?.directory,
+                validationGuidance: skillGuidance?.validationGuidance,
+                changes: gateResult.changes,
+                diffRedacted: gateResult.diffRedacted,
+                gateRuns: gateResult.checks,
+                wallTimeoutMs: budgets.max_wall_ms,
+                idleTimeoutMs: budgets.max_idle_ms,
+                supervisor: this.supervisor,
+              },
+            })
+          : { status: 'SKIPPED', reason: autoUnlock.reason };
       this.repo.finishAttempt({
         attemptId: checkerAttempt.attempt_id,
         status: checkerResult.verdict === 'UNAVAILABLE' ? 'FAILED' : 'COMPLETED',
@@ -2656,6 +2897,8 @@ export class OrchestratorRunner {
           reason: decision.reason,
           detail: decision.detail,
           concerns: checkerResult.concerns,
+          auto_unlock: autoUnlock,
+          advisory_consult: advisoryConsult,
         },
         updates: {
           blocked_reason: redactText(decision.detail).redacted,
@@ -2767,6 +3010,12 @@ export class OrchestratorRunner {
       const requeued = this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'checker.rejected_retry_queued',
         eventPayload: {
@@ -2943,6 +3192,12 @@ export class OrchestratorRunner {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'WAITING_CAPACITY',
+          outboxEnvelope: this.checkpointOutbox({
+            runId,
+            fencingToken: undefined,
+            workItemId: plan.work_item_id,
+            toState: 'WAITING_CAPACITY',
+          }),
           eventType: 'checker.waiting_capacity',
           updates: { capacity_resume_state: currentState },
         });
@@ -3260,6 +3515,12 @@ export class OrchestratorRunner {
       const requeued = this.repo.transitionTaskRun({
         runId,
         toState: 'RETRY_QUEUED',
+        outboxEnvelope: this.checkpointOutbox({
+          runId,
+          fencingToken: fencingToken,
+          workItemId: plan.work_item_id,
+          toState: 'RETRY_QUEUED',
+        }),
         expectedFencingToken: fencingToken,
         eventType: 'gate.failed_retry_queued',
         eventPayload: {
@@ -3445,6 +3706,12 @@ export class OrchestratorRunner {
         return this.repo.transitionTaskRun({
           runId,
           toState: 'WAITING_CAPACITY',
+          outboxEnvelope: this.checkpointOutbox({
+            runId,
+            fencingToken: fencingToken,
+            workItemId: plan.work_item_id,
+            toState: 'WAITING_CAPACITY',
+          }),
           expectedFencingToken: fencingToken,
           eventType: 'checker.waiting_capacity',
           updates: {

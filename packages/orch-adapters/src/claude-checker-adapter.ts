@@ -154,6 +154,8 @@ export function buildClaudeCheckerArgv(
 export class ClaudeCheckerAdapter implements CheckerAdapter {
   readonly name = 'claude-checker';
   readonly provider = 'claude-code' as const;
+  /** Honra `ctx.consultMode` (effort low + sem ferramentas) para a consulta consultiva. */
+  readonly supportsReadOnlyConsult = true as const;
   readonly modelIdentity: ModelIdentity;
   readonly billingMode: BillingMode;
   private readonly claudeBinary: string;
@@ -206,10 +208,14 @@ export class ClaudeCheckerAdapter implements CheckerAdapter {
     );
     const diffFitsInline =
       !changesInstructions && ctx.diffRedacted.length <= CLAUDE_CHECKER_MAX_INLINE_DIFF_CHARS;
-    const tools = this.toolsOverride ?? (diffFitsInline ? '' : 'Read,Glob,Grep');
+    // Consulta consultiva (ctx.consultMode): effort fixo e SEM ferramentas (read-only).
+    const tools =
+      ctx.consultMode !== undefined
+        ? ''
+        : (this.toolsOverride ?? (diffFitsInline ? '' : 'Read,Glob,Grep'));
     const claudeArgv = buildClaudeCheckerArgv(prompt, {
       model: this.model,
-      effort: this.effort,
+      effort: ctx.consultMode !== undefined ? ctx.consultMode.effort : this.effort,
       tools,
       useJsonSchema: this.useJsonSchema,
     });

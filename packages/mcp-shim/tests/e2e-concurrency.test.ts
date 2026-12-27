@@ -234,6 +234,7 @@ describe('packages/mcp-shim structural isolation, config, and E2E concurrency', 
       'memory_handoff',
       'memory_propose',
       'memory_search',
+      'notes_capture',
       'skills_resolve',
     ]);
 

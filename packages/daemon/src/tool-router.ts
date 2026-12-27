@@ -105,7 +105,6 @@ import {
   type CodeIndexDatabase,
   type CorporateCache,
   type LocalStorage,
-  type StorageError,
 } from '@memorybox/storage-local';
 import * as path from 'node:path';
 import {
@@ -135,6 +134,7 @@ import { generateLocalSprintSummary } from './summary/index.js';
 import { resolveOrCreateDeviceId, type SyncClient } from './sync/index.js';
 import type { LocalTelemetryService } from './telemetry/index.js';
 import { deriveSummaryFromBody } from './token-budget.js';
+import { AsyncMutex, mapStorageErrorToDaemonError } from './tool-router-support.js';
 import {
   handleContextCompile,
   handleEventsAppend,
@@ -145,52 +145,20 @@ import {
   type V2ServiceContext,
 } from './v2/index.js';
 
-function mapStorageErrorToDaemonError(error: StorageError): DaemonError {
-  const details = error.details !== undefined ? { ...error.details } : undefined;
-  switch (error.code) {
-    case 'NOT_FOUND':
-      return new DaemonError('NOT_FOUND', error.message, { cause: error, details });
-    case 'SCOPE_VIOLATION':
-      return new DaemonError('SCOPE_VIOLATION', error.message, { cause: error, details });
-    case 'INVALID_LIFECYCLE_TRANSITION':
-      return new DaemonError('INVALID_LIFECYCLE_TRANSITION', error.message, {
-        cause: error,
-        details,
-      });
-    case 'CONFLICT_RESOLUTION_REQUIRED':
-      return new DaemonError('CONFLICT_RESOLUTION_REQUIRED', error.message, {
-        cause: error,
-        details,
-      });
-    case 'SECRET_DETECTED':
-      return new DaemonError('SECRET_DETECTED', error.message, {
-        cause: error,
-        details,
-      });
-    case 'INVALID_QUERY':
-      return new DaemonError('INVALID_REQUEST', error.message, { cause: error, details });
-    default:
-      return new DaemonError('STORAGE_ERROR', error.message, { cause: error, details });
-  }
+interface DispatchRoute {
+  readonly serialized: boolean;
+  readonly run: (
+    session: SessionRecord,
+    params: unknown,
+  ) => Result<unknown, DaemonError> | Promise<Result<unknown, DaemonError>>;
 }
 
-class AsyncMutex {
-  private chain: Promise<void> = Promise.resolve();
+function readRoute(run: DispatchRoute['run']): DispatchRoute {
+  return { serialized: false, run };
+}
 
-  public async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const prev = this.chain;
-    this.chain = prev.then(() => next);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
+function writeRoute(run: DispatchRoute['run']): DispatchRoute {
+  return { serialized: true, run };
 }
 
 export interface ToolRouterOptions {
@@ -241,6 +209,7 @@ export class ToolRouter {
   private readonly now: () => Date;
   private readonly clockMs?: () => number;
   private readonly writeMutex = new AsyncMutex();
+  private routes: Record<DaemonMethod, DispatchRoute> | undefined;
   private readonly lastRepoPathByTokenId = new Map<string, string>();
 
   public constructor(options: ToolRouterOptions) {
@@ -339,95 +308,72 @@ export class ToolRouter {
       return tgHitlCheck;
     }
 
-    switch (method) {
-      case 'health':
-        return ok(this.handleHealth());
-      case 'reindex':
-        return this.writeMutex.runExclusive(() => this.handleReindex(session, params));
-      case 'code_index':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(this.handleCodeIndex(session, params)),
-        );
-      case 'cli_handoff':
-        return this.handleCliHandoff(session, params);
-      case 'cli_note':
-        return this.writeMutex.runExclusive(() => this.handleCliNote(session, params));
-      case 'cli_notify_send':
-        return this.writeMutex.runExclusive(() => this.handleCliNotifySend(session, params));
-      case 'cli_notify_list':
-        return this.handleCliNotifyList(session, params);
-      case 'cli_notify_ack':
-        return this.writeMutex.runExclusive(() => this.handleCliNotifyAck(session, params));
-      case 'cli_summary':
-        return this.handleCliSummary(session, params);
-      case 'review_list':
-        return this.handleReviewList(session, params);
-      case 'review_approve':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(this.handleReviewApprove(session, params)),
-        );
-      case 'review_reject':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(this.handleReviewReject(session, params)),
-        );
-      case 'session_status':
-        return this.handleSessionStatus(session, params);
-      case 'session_taint':
-        return this.handleSessionTaint(session, params);
-      case 'session_untaint':
-        return this.handleSessionUntaint(session, params);
-      case 'receipt_list':
-        return this.handleReceiptList(session, params);
-      case 'receipt_get':
-        return this.handleReceiptGet(session, params);
-      case 'lint_repo':
-        return this.handleLintRepo(session, params);
-      case 'sync_run':
-        return this.writeMutex.runExclusive(() => this.handleSyncRun(session, params));
-      case 'telemetry_status':
-        return this.handleTelemetryStatus(session);
-      case 'telemetry_set':
-        return this.writeMutex.runExclusive(() => this.handleTelemetrySet(session, params));
-      case 'telemetry_reset':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(this.handleTelemetryReset(session)),
-        );
-      case 'metrics_summary':
-        return this.handleMetricsSummary(session, params);
-      case 'context_bootstrap':
-        return this.handleContextBootstrap(session, params);
-      case 'context_compile':
-        return this.handleMcpContextCompile(session, params);
-      case 'memory_search':
-        return this.handleMemorySearch(session, params);
-      case 'memory_get':
-        return this.handleMemoryGet(session, params);
-      case 'memory_propose':
-        return this.writeMutex.runExclusive(() => this.handleMemoryPropose(session, params));
-      case 'memory_handoff':
-        return this.writeMutex.runExclusive(() => this.handleMemoryHandoff(session, params));
-      case 'skills_resolve':
-        return this.handleMcpSkillsResolve(session, params);
-      case 'events.append':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(handleEventsAppend(this.getV2Context(), session, params)),
-        );
-      case 'work.link':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(handleWorkLink(this.getV2Context(), session, params)),
-        );
-      case 'work.checkpoint':
-        return this.writeMutex.runExclusive(() =>
-          Promise.resolve(handleWorkCheckpoint(this.getV2Context(), session, params)),
-        );
-      case 'notes.capture':
-        return this.writeMutex.runExclusive(() =>
-          handleNotesCapture(this.getV2Context(), session, params),
-        );
-      case 'skills.resolve':
-        return this.handleSkillsResolve(session, params);
-      case 'context.compile':
-        return handleContextCompile(
+    // Guarda explícita (hardening): método fora da tabela, inclusive chaves de protótipo
+    // (ex.: "toString"), responde erro seguro em vez de lançar TypeError.
+    const table = this.routeTable();
+    if (!Object.hasOwn(table, method)) {
+      return err(
+        new DaemonError('INVALID_REQUEST', 'Unknown daemon method', {
+          details: { method: String(method) },
+        }),
+      );
+    }
+    const route = table[method];
+    if (route.serialized) {
+      return this.writeMutex.runExclusive(async () => route.run(session, params));
+    }
+    return route.run(session, params);
+  }
+
+  /**
+   * Tabela declarativa método -> rota (F1). `Record<DaemonMethod, ...>` obriga o compilador a
+   * exigir uma rota para cada método, como o switch antigo fazia sem `default`.
+   * `serialized: true` mantém a exclusão mútua de escrita original.
+   */
+  private routeTable(): Record<DaemonMethod, DispatchRoute> {
+    this.routes ??= this.buildRouteTable();
+    return this.routes;
+  }
+
+  private buildRouteTable(): Record<DaemonMethod, DispatchRoute> {
+    return {
+      health: readRoute(() => ok(this.handleHealth())),
+      reindex: writeRoute((s, p) => this.handleReindex(s, p)),
+      code_index: writeRoute((s, p) => this.handleCodeIndex(s, p)),
+      cli_handoff: readRoute((s, p) => this.handleCliHandoff(s, p)),
+      cli_note: writeRoute((s, p) => this.handleCliNote(s, p)),
+      cli_notify_send: writeRoute((s, p) => this.handleCliNotifySend(s, p)),
+      cli_notify_list: readRoute((s, p) => this.handleCliNotifyList(s, p)),
+      cli_notify_ack: writeRoute((s, p) => this.handleCliNotifyAck(s, p)),
+      cli_summary: readRoute((s, p) => this.handleCliSummary(s, p)),
+      review_list: readRoute((s, p) => this.handleReviewList(s, p)),
+      review_approve: writeRoute((s, p) => this.handleReviewApprove(s, p)),
+      review_reject: writeRoute((s, p) => this.handleReviewReject(s, p)),
+      session_status: readRoute((s, p) => this.handleSessionStatus(s, p)),
+      session_taint: readRoute((s, p) => this.handleSessionTaint(s, p)),
+      session_untaint: readRoute((s, p) => this.handleSessionUntaint(s, p)),
+      receipt_list: readRoute((s, p) => this.handleReceiptList(s, p)),
+      receipt_get: readRoute((s, p) => this.handleReceiptGet(s, p)),
+      lint_repo: readRoute((s, p) => this.handleLintRepo(s, p)),
+      sync_run: writeRoute((s, p) => this.handleSyncRun(s, p)),
+      telemetry_status: readRoute((s) => this.handleTelemetryStatus(s)),
+      telemetry_set: writeRoute((s, p) => this.handleTelemetrySet(s, p)),
+      telemetry_reset: writeRoute((s) => this.handleTelemetryReset(s)),
+      metrics_summary: readRoute((s, p) => this.handleMetricsSummary(s, p)),
+      context_bootstrap: readRoute((s, p) => this.handleContextBootstrap(s, p)),
+      context_compile: readRoute((s, p) => this.handleMcpContextCompile(s, p)),
+      memory_search: readRoute((s, p) => this.handleMemorySearch(s, p)),
+      memory_get: readRoute((s, p) => this.handleMemoryGet(s, p)),
+      memory_propose: writeRoute((s, p) => this.handleMemoryPropose(s, p)),
+      memory_handoff: writeRoute((s, p) => this.handleMemoryHandoff(s, p)),
+      skills_resolve: readRoute((s, p) => this.handleMcpSkillsResolve(s, p)),
+      'events.append': writeRoute((s, p) => handleEventsAppend(this.getV2Context(), s, p)),
+      'work.link': writeRoute((s, p) => handleWorkLink(this.getV2Context(), s, p)),
+      'work.checkpoint': writeRoute((s, p) => handleWorkCheckpoint(this.getV2Context(), s, p)),
+      'notes.capture': writeRoute((s, p) => handleNotesCapture(this.getV2Context(), s, p)),
+      'skills.resolve': readRoute((s, p) => this.handleSkillsResolve(s, p)),
+      'context.compile': readRoute((s, p) =>
+        handleContextCompile(
           {
             storage: this.storage,
             codeIndex: this.codeIndex,
@@ -438,10 +384,11 @@ export class ToolRouter {
             now: this.now,
             clockMs: this.clockMs,
           },
-          session,
-          params,
-        );
-    }
+          s,
+          p,
+        ),
+      ),
+    };
   }
 
   private async handleSkillsResolve(

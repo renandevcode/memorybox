@@ -11,6 +11,7 @@ import {
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ShimError } from './errors.js';
+import { McpNotesCaptureInputSchema } from './notes-capture-input.js';
 import type { DaemonUdsClient } from './uds-client.js';
 
 export interface McpShimServerOptions {
@@ -116,6 +117,16 @@ export function createMcpShimServer(options: McpShimServerOptions): McpServer {
     McpContextCompileInputSchema.shape,
     async (args) => {
       const result = await client.contextCompile(args);
+      return toMcpToolResult(result);
+    },
+  );
+
+  server.tool(
+    'notes_capture',
+    'Capture a personal observation note (redacted, scope personal). Agents cannot declare authority, channel or human approval; notes are observations only (SEC-003).',
+    McpNotesCaptureInputSchema.shape,
+    async (args) => {
+      const result = await client.notesCapture(args);
       return toMcpToolResult(result);
     },
   );
