@@ -20,7 +20,8 @@
     "eval": "node packages/daemon/dist/eval-bin.js",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "eval:consolidated": "node scripts/eval-consolidated-memory.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
