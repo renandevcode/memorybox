@@ -125,21 +125,21 @@ async function main() {
     );
   }
 
-  // Entradas: determinístico usa saídas fixas; live lê o diretório de saídas do maker.
-  const tasks = mode === 'deterministic' ? ['T1', 'T2'] : [];
-  const reps = mode === 'deterministic' ? [1, 2] : [];
+  // Entradas: --outputs-dir (qualquer modo) lê as saídas reais do maker; sem ele, o determinístico
+  // usa fixtures e o live exige o diretório.
+  const outputsDir = opt('--outputs-dir', undefined);
   let outputs;
-  if (mode === 'deterministic') {
+  if (outputsDir) {
+    outputs = loadLiveOutputs(outputsDir);
+  } else if (mode === 'deterministic') {
     outputs = new Map();
-    for (const t of tasks)
-      for (const r of reps) {
+    for (const t of ['T1', 'T2'])
+      for (const r of [1, 2]) {
         outputs.set(`${t}|none|${r}`, `resposta sem memória ${t}`);
         outputs.set(`${t}|memorybox|${r}`, `FIXTURE_GOOD resposta com memória ${t}`);
       }
   } else {
-    const dir = opt('--outputs-dir', undefined);
-    if (!dir) throw new Error('--outputs-dir is required in live mode');
-    outputs = loadLiveOutputs(dir);
+    throw new Error('--outputs-dir is required in live mode');
   }
   const taskIds = [...new Set([...outputs.keys()].map((k) => k.split('|')[0]))].sort();
   const repIds = [...new Set([...outputs.keys()].map((k) => Number(k.split('|')[2])))].sort();
@@ -199,8 +199,11 @@ async function main() {
 
   const metrics = loadMetrics(opt('--metrics', undefined));
   const perArm = (arm) => metrics.filter((m) => m.arm === arm);
-  const mean = (xs) =>
-    xs.length ? Math.round((xs.reduce((a, b) => a + b, 0) / xs.length) * 100) / 100 : null;
+  // Valores nulos (provedor sem uso reportado) ficam fora da média, nunca viram zero.
+  const mean = (xs) => {
+    const v = xs.filter((x) => Number.isFinite(x));
+    return v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 100) / 100 : null;
+  };
   const armWins = (arm) => pairs.filter((p) => p.winner_arm === arm).length;
   const tokens = (arm) => mean(perArm(arm).map((m) => m.total_tokens));
   const latency = (arm) => mean(perArm(arm).map((m) => m.latency_ms));
