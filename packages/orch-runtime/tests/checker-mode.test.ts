@@ -334,6 +334,183 @@ describe('checker_mode: exogenous vs opt-in same_provider_clean_session', () => 
     }
   });
 
+  it('emits checkpoint.recorded atomically on WAITING_CAPACITY only with an explicit cross-provider ProcessingPolicy (F3.2)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-checkpoint-outbox-'));
+    tempDirs.push(dir);
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home, { recursive: true });
+    const { repoPath, baseSha } = await initTempRepo(dir);
+
+    const exoLint = lintPlanSpec(makePlan(repoPath, baseSha, 'plan-exo-strict', 'exogenous'));
+    const exoPlanWithWorkItem = {
+      ...exoLint.plan!,
+      work_item_id: '01HZZZZZZZZZZZZZZZZZZZZZZZ',
+    } as typeof exoLint.plan;
+    expect(exoLint.valid).toBe(true);
+
+    const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const imported = repo.importPlan(
+        exoPlanWithWorkItem!,
+        exoLint.spec_hash!,
+        exoLint.task_risks,
+      );
+      const run = imported.runs[0]!;
+
+      let agyCheckerCalls = 0;
+      let codexExhausted = false;
+      const agyMaker = makeFakeMaker('agy');
+      const agyChecker = makeFakeChecker('agy', {
+        onReview: () => {
+          agyCheckerCalls += 1;
+        },
+      });
+      const codexChecker: CheckerExecutor = {
+        ...makeFakeChecker('codex'),
+        async inspectQuota() {
+          return codexExhausted
+            ? { status: 'exhausted', resetAt: Date.now() + 60_000 }
+            : { status: 'available' };
+        },
+        async review() {
+          // Simulate exogenous Checker hitting quota during REVIEWING after Maker succeeded
+          codexExhausted = true;
+          return {
+            outcome: 'QUOTA_EXHAUSTED',
+            provider: 'codex',
+            model: 'gpt-6.2-sol',
+            billingMode: 'subscription',
+            exitCode: 1,
+            signal: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            durationMs: 5,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: 'quota exhausted',
+            retryAfterMs: 60_000,
+          };
+        },
+      };
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: home,
+        maker: agyMaker,
+        makers: [agyMaker],
+        checkerPool: { version: 1, checkers: [codexChecker, agyChecker] },
+        processingPolicy: {
+          allowed_providers: ['codex', 'agy'],
+          local_only: false,
+          external_transmission_allowed: true,
+        },
+      });
+
+      await runner.runAll({ planId: exoLint.plan!.plan_id });
+      const pausedRun = repo.getTaskRun(run.run_id)!;
+      expect(pausedRun.state).toBe('WAITING_CAPACITY');
+      expect(pausedRun.pending_review_hash).toBeTruthy();
+      // Same-provider agyChecker MUST NOT have been invoked on an exogenous plan!
+      expect(agyCheckerCalls).toBe(0);
+      const outboxRows = handle.db
+        .prepare("SELECT envelope_json FROM outbox WHERE event_type = 'checkpoint.recorded'")
+        .all() as Array<{ envelope_json: string }>;
+      expect(outboxRows.length).toBeGreaterThan(0);
+      const envelope = JSON.parse(outboxRows[0]!.envelope_json) as {
+        payload: { work_item_id: string };
+      };
+      expect(envelope.payload.work_item_id).toBe('01HZZZZZZZZZZZZZZZZZZZZZZZ');
+    } finally {
+      handle.close();
+    }
+  });
+
+  it('emits no checkpoint.recorded without an explicit ProcessingPolicy, even with a WorkItem (F3.2 fail-closed)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-checkpoint-outbox-'));
+    tempDirs.push(dir);
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home, { recursive: true });
+    const { repoPath, baseSha } = await initTempRepo(dir);
+
+    const exoLint = lintPlanSpec(makePlan(repoPath, baseSha, 'plan-exo-strict', 'exogenous'));
+    const exoPlanWithWorkItem = {
+      ...exoLint.plan!,
+      work_item_id: '01HZZZZZZZZZZZZZZZZZZZZZZZ',
+    } as typeof exoLint.plan;
+    expect(exoLint.valid).toBe(true);
+
+    const handle = openOrchestratorDb({ dbPath: path.join(home, 'state.sqlite') });
+    try {
+      const repo = new OrchestratorRepository(handle.db);
+      const imported = repo.importPlan(
+        exoPlanWithWorkItem!,
+        exoLint.spec_hash!,
+        exoLint.task_risks,
+      );
+      const run = imported.runs[0]!;
+
+      let agyCheckerCalls = 0;
+      let codexExhausted = false;
+      const agyMaker = makeFakeMaker('agy');
+      const agyChecker = makeFakeChecker('agy', {
+        onReview: () => {
+          agyCheckerCalls += 1;
+        },
+      });
+      const codexChecker: CheckerExecutor = {
+        ...makeFakeChecker('codex'),
+        async inspectQuota() {
+          return codexExhausted
+            ? { status: 'exhausted', resetAt: Date.now() + 60_000 }
+            : { status: 'available' };
+        },
+        async review() {
+          // Simulate exogenous Checker hitting quota during REVIEWING after Maker succeeded
+          codexExhausted = true;
+          return {
+            outcome: 'QUOTA_EXHAUSTED',
+            provider: 'codex',
+            model: 'gpt-6.2-sol',
+            billingMode: 'subscription',
+            exitCode: 1,
+            signal: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            durationMs: 5,
+            stdoutPath: null,
+            stderrPath: null,
+            summary: 'quota exhausted',
+            retryAfterMs: 60_000,
+          };
+        },
+      };
+
+      const runner = new OrchestratorRunner({
+        repo,
+        orchestratorHome: home,
+        maker: agyMaker,
+        makers: [agyMaker],
+        checkerPool: { version: 1, checkers: [codexChecker, agyChecker] },
+      });
+
+      await runner.runAll({ planId: exoLint.plan!.plan_id });
+      const pausedRun = repo.getTaskRun(run.run_id)!;
+      expect(pausedRun.state).toBe('WAITING_CAPACITY');
+      expect(pausedRun.pending_review_hash).toBeTruthy();
+      // Same-provider agyChecker MUST NOT have been invoked on an exogenous plan!
+      expect(agyCheckerCalls).toBe(0);
+      const outboxRows = handle.db
+        .prepare("SELECT envelope_json FROM outbox WHERE event_type = 'checkpoint.recorded'")
+        .all() as Array<{ envelope_json: string }>;
+      expect(outboxRows).toHaveLength(0);
+    } finally {
+      handle.close();
+    }
+  });
+
   it('blocks in BLOCKED_ON_HUMAN after 3 identical Maker failures when the alternate Maker only has a cooling-down exogenous Checker (no WAITING_CAPACITY loop)', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orch-no-failover-loop-'));
     tempDirs.push(dir);
