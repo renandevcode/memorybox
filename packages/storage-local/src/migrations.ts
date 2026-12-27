@@ -190,4 +190,21 @@ export function runSchemaMigrations(db: BetterSqlite3.Database): void {
     });
     migrateTelemetryTable();
   }
+  // Stage F1 (consolidação): vínculo de WorkItem por branch e handoff por work_item_id.
+  // ADD COLUMN apenas (sem rebuild de tabela, sem tocar FTS5). Índice único parcial impede
+  // dois WorkItems ativos na mesma (repo_id, branch); NULLs não conflitam (legado).
+  const workItemColumns = getTableColumns(db, 'work_items');
+  if (!workItemColumns.includes('branch')) {
+    db.exec('ALTER TABLE work_items ADD COLUMN branch TEXT');
+  }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_items_active_branch ON work_items (repo_id, branch) WHERE status = 'active' AND branch IS NOT NULL",
+  );
+  const handoffColumns = getTableColumns(db, 'handoff_packets');
+  if (!handoffColumns.includes('work_item_id')) {
+    db.exec('ALTER TABLE handoff_packets ADD COLUMN work_item_id TEXT');
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_handoff_work_item_created ON handoff_packets (work_item_id, created_at DESC)',
+  );
 }
