@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { QuotaSlots, validateConcurrency, type ConcurrencyLimits } from './worker-pool.js';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   WorkerQuestionSchema,
@@ -194,6 +195,17 @@ export type CheckerOutcomeKind =
  * Structurally contains ONLY `PlanSpec`, `PlanTask`, altered file list, redacted real diff,
  * and deterministic `gate_runs` outputs — NEVER Maker self-justification prose.
  */
+/** Registro da consulta exógena consultiva do HOLD de Nível 3 (F3.4). Nunca destrava. */
+export interface AdvisoryConsultRecord {
+  readonly status: 'DONE' | 'SKIPPED';
+  readonly reason?: string;
+  readonly provider?: string;
+  readonly verdict?: string;
+  readonly summary?: string;
+  readonly costUsd?: number;
+  readonly withinCap?: boolean;
+}
+
 export interface CheckerInvocationContext {
   readonly orchestratorHome?: string;
   readonly plan: PlanSpec;
@@ -2079,6 +2091,53 @@ export class OrchestratorRunner {
     return { attempt, executionId, attemptArtifactDir };
   }
 
+  /**
+   * Consulta exógena consultiva (F3.4): um checker diferente do revisor, read-only, no máximo
+   * uma vez por card. O resultado é REGISTRO para o humano: nunca destrava o HOLD (CLAUDE.md:
+   * nenhum modelo aprova Nível 3). Falha fechada: custo medido acima do teto ou erro = registrado
+   * e descartado.
+   */
+  private async runAdvisoryConsult(input: {
+    readonly capUsd: number;
+    readonly firstCheckerCostUsd: number;
+    readonly candidates: readonly CheckerExecutor[];
+    readonly buildContext: () => CheckerInvocationContext;
+  }): Promise<AdvisoryConsultRecord> {
+    // Estimativa: custo medido da revisão original (mesmo modelo de tarefa). Acima do teto = não consulta.
+    if (input.firstCheckerCostUsd > input.capUsd) {
+      return { status: 'SKIPPED', reason: 'CONSULT_COST_ABOVE_CAP' };
+    }
+    const consultChecker = input.candidates[0];
+    if (consultChecker === undefined) {
+      return { status: 'SKIPPED', reason: 'NO_EXOGENOUS_CONSULTANT' };
+    }
+    try {
+      const context = input.buildContext();
+      await fs.mkdir(context.artifactDir, { recursive: true });
+      const outcome = await consultChecker.review(context);
+      const withinCap = outcome.costUsd <= input.capUsd;
+      return {
+        status: 'DONE',
+        provider: consultChecker.provider,
+        verdict:
+          outcome.outcome === 'COMPLETED'
+            ? (outcome.result?.verdict ?? 'UNAVAILABLE')
+            : outcome.outcome,
+        summary: redactText(outcome.summary).redacted,
+        costUsd: outcome.costUsd,
+        withinCap,
+        ...(withinCap ? {} : { reason: 'CONSULT_COST_ABOVE_CAP' }),
+      };
+    } catch (error: unknown) {
+      return {
+        status: 'SKIPPED',
+        reason: 'CONSULT_FAILED',
+        provider: consultChecker.provider,
+        summary: redactText(error instanceof Error ? error.message : String(error)).redacted,
+      };
+    }
+  }
+
   private async reviewCandidate(input: {
     readonly checker: CheckerExecutor;
     readonly failoverCount: number;
@@ -2662,6 +2721,38 @@ export class OrchestratorRunner {
     }
 
     if (decision.action === 'HOLD_FOR_HUMAN') {
+      const autoUnlock = triageAutoUnlockForCheckerResult(checkerResult);
+      const advisoryConsult: AdvisoryConsultRecord =
+        autoUnlock.action === 'CONSULT_TECHNICAL_ONCE'
+          ? await this.runAdvisoryConsult({
+              capUsd: autoUnlock.capUsd,
+              firstCheckerCostUsd: checkerInvocation.costUsd,
+              candidates: this.checkerCandidates(
+                input.diffAuthors,
+                plan.checker_mode ?? 'exogenous',
+              ).filter((candidate) => candidate.provider !== checker.provider),
+              buildContext: () => ({
+                orchestratorHome: this.orchestratorHome,
+                plan,
+                task,
+                runId,
+                attemptId: checkerAttempt.attempt_id,
+                worktreePath,
+                artifactDir: path.join(checkerArtifactDir, 'advisory-consult'),
+                emptyRoDir,
+                baseSha: effectiveBaseSha,
+                skillGuidanceDir: skillGuidance?.directory,
+                validationGuidance: skillGuidance?.validationGuidance,
+                changes: gateResult.changes,
+                diffRedacted: gateResult.diffRedacted,
+                gateRuns: gateResult.checks,
+                wallTimeoutMs: budgets.max_wall_ms,
+                idleTimeoutMs: budgets.max_idle_ms,
+                supervisor: this.supervisor,
+                onSpawned: () => undefined,
+              }),
+            })
+          : { status: 'SKIPPED', reason: autoUnlock.reason };
       this.repo.finishAttempt({
         attemptId: checkerAttempt.attempt_id,
         status: checkerResult.verdict === 'UNAVAILABLE' ? 'FAILED' : 'COMPLETED',
@@ -2695,7 +2786,8 @@ export class OrchestratorRunner {
           reason: decision.reason,
           detail: decision.detail,
           concerns: checkerResult.concerns,
-          auto_unlock: triageAutoUnlockForCheckerResult(checkerResult),
+          auto_unlock: autoUnlock,
+          advisory_consult: advisoryConsult,
         },
         updates: {
           blocked_reason: redactText(decision.detail).redacted,
