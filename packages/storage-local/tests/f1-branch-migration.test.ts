@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type BetterSqlite3 from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { generateUlid } from '@memorybox/core';
 import { LocalStorage } from '../src/index.js';
 
 const require = createRequire(import.meta.url);
@@ -133,6 +134,63 @@ describe('Stage F1 migrations: work_items.branch and handoff_packets.work_item_i
       expect(integrity).toBe('ok');
     } finally {
       check.close();
+    }
+  });
+});
+
+describe('Stage F1: handoff lookup by (repo_id, branch)', () => {
+  it('returns the latest handoff of the requested branch, indexed, without leaking other branches', async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, 'index.sqlite');
+    const vaultDir = path.join(dir, 'personal');
+    const opened = LocalStorage.open({ vaultDir, dbPath });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const storage = opened.value;
+    try {
+      const sha = 'a'.repeat(40);
+      const checksum = 'sha256:' + '0'.repeat(64);
+      const insertHandoff = (id: string, branch: string, createdAt: string): void => {
+        const raw = new DatabaseConstructor(dbPath);
+        try {
+          raw
+            .prepare(
+              `INSERT INTO handoff_packets (id, repo_id, agent_from, branch, head_sha, diff_stat,
+                modified_files_json, summary, checksum, created_at)
+               VALUES (?, 'repo-1', 'claude-code', ?, ?, '', '[]', 'resumo', ?, ?)`,
+            )
+            .run(id, branch, sha, checksum, createdAt);
+        } finally {
+          raw.close();
+        }
+      };
+      const idMain = generateUlid();
+      const idFeatOld = generateUlid();
+      const idFeatNew = generateUlid();
+      insertHandoff(idMain, 'main', '2026-12-01T00:00:00.000Z');
+      insertHandoff(idFeatOld, 'feat/x', '2026-12-02T00:00:00.000Z');
+      insertHandoff(idFeatNew, 'feat/x', '2026-12-03T00:00:00.000Z');
+
+      const feat = storage.getLatestHandoffPacketForBranch('repo-1', 'feat/x');
+      expect(feat.ok).toBe(true);
+      if (feat.ok) expect(feat.value?.id).toBe(idFeatNew);
+
+      const main = storage.getLatestHandoffPacketForBranch('repo-1', 'main');
+      expect(main.ok).toBe(true);
+      if (main.ok) expect(main.value?.id).toBe(idMain);
+
+      const none = storage.getLatestHandoffPacketForBranch('repo-1', 'nope');
+      expect(none.ok).toBe(true);
+      if (none.ok) expect(none.value).toBeNull();
+
+      const plan = new DatabaseConstructor(dbPath)
+        .prepare(
+          'EXPLAIN QUERY PLAN SELECT * FROM handoff_packets WHERE repo_id = ? AND branch = ? ORDER BY created_at DESC, id DESC LIMIT 1',
+        )
+        .all('repo-1', 'feat/x') as Array<{ detail: string }>;
+      expect(plan.some((row) => row.detail.includes('idx_handoff_repo_branch_created'))).toBe(true);
+    } finally {
+      storage.close();
     }
   });
 });

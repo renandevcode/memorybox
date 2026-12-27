@@ -289,6 +289,13 @@ export class LocalStorage implements LeaseStateRepository {
     return this.db.getLatestHandoffPacket(repoId);
   }
 
+  public getLatestHandoffPacketForBranch(
+    repoId: string,
+    branch: string,
+  ): Result<HandoffPacket | null, StorageError> {
+    return this.db.getLatestHandoffPacketForBranch(repoId, branch);
+  }
+
   public saveMemoryReceipt(receipt: MemoryReceipt): Result<void, StorageError> {
     return this.db.saveMemoryReceipt(receipt);
   }

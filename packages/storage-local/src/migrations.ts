@@ -207,4 +207,7 @@ export function runSchemaMigrations(db: BetterSqlite3.Database): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_handoff_work_item_created ON handoff_packets (work_item_id, created_at DESC)',
   );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_handoff_repo_branch_created ON handoff_packets (repo_id, branch, created_at DESC)',
+  );
 }

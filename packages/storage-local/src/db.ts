@@ -1931,6 +1931,32 @@ export class LocalDatabase {
     }
   }
 
+  /** Latest handoff for a (repo_id, branch) pair; indexed by idx_handoff_repo_branch_created. */
+  public getLatestHandoffPacketForBranch(
+    repoId: string,
+    branch: string,
+  ): Result<HandoffPacket | null, StorageError> {
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT * FROM handoff_packets WHERE repo_id = ? AND branch = ? ORDER BY created_at DESC, id DESC LIMIT 1',
+        )
+        .get(repoId, branch) as HandoffPacketRow | undefined;
+      if (row === undefined) {
+        return ok(null);
+      }
+      return mapRowToHandoffPacket(row);
+    } catch (cause) {
+      return err(
+        new StorageError(
+          'SQLITE_ERROR',
+          'Failed to read latest HandoffPacket for "' + repoId + '" on branch "' + branch + '"',
+          { cause },
+        ),
+      );
+    }
+  }
+
   public getLatestHandoffPacket(repoId: string): Result<HandoffPacket | null, StorageError> {
     try {
       const row = this.db
