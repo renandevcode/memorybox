@@ -24,6 +24,9 @@ import {
   type MemoryGetInput,
   type MemoryGetOutput,
   type MemoryHandoffInput,
+  type NotesCaptureInput,
+  type NotesCaptureOutput,
+  NotesCaptureOutputSchema,
   type MemoryHandoffOutput,
   type MemoryProposeInput,
   type MemoryProposeOutput,
@@ -76,6 +79,10 @@ export class DaemonUdsClient {
 
   public memoryHandoff(input: MemoryHandoffInput): Promise<Result<MemoryHandoffOutput, ShimError>> {
     return this.call('memory_handoff', input, MemoryHandoffOutputSchema);
+  }
+
+  public notesCapture(input: NotesCaptureInput): Promise<Result<NotesCaptureOutput, ShimError>> {
+    return this.call('notes.capture', input, NotesCaptureOutputSchema);
   }
 
   public contextCompile(
