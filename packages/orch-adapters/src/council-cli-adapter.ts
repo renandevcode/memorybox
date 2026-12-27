@@ -10,6 +10,24 @@ import { buildExecutorSandboxCommand, resolveSandboxEmptyDir } from '@memorybox/
 import { redactText } from '@memorybox/redaction';
 import { AgyCheckerAdapter, DEFAULT_AGY_CHECKER_MODEL } from './agy-checker-adapter.js';
 
+import { accessSync, constants as fsConstants } from 'node:fs';
+
+function isExecutableFile(file: string): boolean {
+  try {
+    accessSync(file, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when `binary` resolves to an executable on PATH (or is an executable absolute path). */
+function binaryOnPath(binary: string): boolean {
+  if (path.isAbsolute(binary)) return isExecutableFile(binary);
+  const dirs = (process.env['PATH'] ?? '').split(path.delimiter).filter((d) => d.length > 0);
+  return dirs.some((dir) => isExecutableFile(path.join(dir, binary)));
+}
+
 const execFile = promisify(execFileCallback);
 const COUNCIL_SCHEMA = JSON.stringify({
   type: 'object',
@@ -129,7 +147,8 @@ export class CouncilCliAdapter implements CouncilModel {
   }
 
   async available(): Promise<boolean> {
-    if (this.provider === 'anthropic') return (process.env['ANTHROPIC_API_KEY'] ?? '').length > 0;
+    // Claude Council uses the authenticated `claude` CLI (--safe-mode), like Maker/Checker: no API key.
+    if (this.provider === 'anthropic') return binaryOnPath(this.options.claudeBinary ?? 'claude');
     if (this.provider === 'google') {
       const quota = await this.quotaAdapter!.inspectQuota();
       return quota.status !== 'exhausted';
@@ -262,17 +281,11 @@ export class CouncilCliAdapter implements CouncilModel {
           agyRuntime: { reviewSource: source, tokenFiles },
         });
       } else {
-        const apiKey = process.env['ANTHROPIC_API_KEY'];
-        if (!apiKey) throw new Error('Claude Council API credential unavailable');
-        const credentialFile = path.join(root, 'anthropic-credential');
-        await fs.writeFile(credentialFile, apiKey, { mode: 0o600 });
+        // Claude Council via the authenticated CLI in safe mode (no ANTHROPIC_API_KEY, no credential file).
         command = [
-          '/bin/sh',
-          '-ec',
-          'export ANTHROPIC_API_KEY="$(cat /tmp/council-credential)"; exec "$@"',
-          'council-claude',
           this.options.claudeBinary ?? 'claude',
           '-p',
+          '--safe-mode',
           '--strict-mcp-config',
           '--no-session-persistence',
           '--output-format',
@@ -299,7 +312,6 @@ export class CouncilCliAdapter implements CouncilModel {
           bwrapBinary: this.options.bwrapBinary,
           maskDirs: existingMasks,
           homeDir: '/tmp',
-          readonlyFiles: [{ source: credentialFile, target: '/tmp/council-credential' }],
         });
       }
       const invocation = execFile(sandbox.executable, [...sandbox.argv], {
