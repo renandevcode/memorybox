@@ -347,3 +347,24 @@ describe('fixture de fatos — pré-condição do context_compile', () => {
     fs.rmSync(base, { recursive: true, force: true });
   }, 240_000);
 });
+
+describe('checagem de console.log — só chamadas reais de código', () => {
+  it('menção em prosa não conta; chamada real conta', () => {
+    expect(jury.countConsoleLogCalls('Criei o módulo (sem uso de `console.log`) e a suíte.')).toBe(
+      0,
+    );
+    expect(jury.countConsoleLogCalls('console.log(x);')).toBe(1);
+    expect(jury.countConsoleLogCalls('console.log (x);')).toBe(1);
+    expect(jury.countConsoleLogCalls('myconsole.log(x)')).toBe(0);
+    expect(jury.countConsoleLogCalls('console.log(a); console.log(b)')).toBe(2);
+  });
+
+  it('runner e júri usam a mesma regra (mesmo número para o mesmo texto)', () => {
+    const prose = 'sem uso de `console.log` em produção';
+    const code = 'function f() { console.log(1); }';
+    expect(run.checkOutput(prose).console_log_count).toBe(jury.countConsoleLogCalls(prose));
+    expect(run.checkOutput(code).console_log_count).toBe(jury.countConsoleLogCalls(code));
+    expect(run.checkOutput(prose).console_log_count).toBe(0);
+    expect(run.checkOutput(code).console_log_count).toBe(1);
+  });
+});

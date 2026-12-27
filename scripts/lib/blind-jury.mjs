@@ -125,3 +125,13 @@ export async function loadRedactText() {
 }
 
 export const SCHEMA_VERSION = 1;
+
+/**
+ * Conta chamadas REAIS `console.log(` em código. Menções em prosa ("sem uso de `console.log`")
+ * não contam: a checagem exige o parêntese logo após o nome, e `\b` impede casar identificadores
+ * que terminam em `console.log` (ex.: `myconsole.log(`).
+ */
+const CONSOLE_LOG_CALL = /\bconsole\.log\s*\(/g;
+export function countConsoleLogCalls(text) {
+  return (String(text).match(CONSOLE_LOG_CALL) ?? []).length;
+}

@@ -11,7 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { SCHEMA_VERSION, assertExogenous, z } from './blind-jury.mjs';
+import { SCHEMA_VERSION, assertExogenous, countConsoleLogCalls, z } from './blind-jury.mjs';
 
 export const MAKERS = ['agy', 'codex', 'claude-code'];
 export const ARMS = ['none', 'memorybox'];
@@ -158,7 +158,7 @@ export function buildArmPrompt({ prompt, arm, context }) {
 /** Checagens determinísticas de uma saída já redigida. */
 export function checkOutput(text, forbiddenMarkers = []) {
   return {
-    console_log_count: (text.match(/console\.log/g) ?? []).length,
+    console_log_count: countConsoleLogCalls(text),
     scope_leaks: forbiddenMarkers.filter((m) => text.includes(m)).length,
   };
 }
